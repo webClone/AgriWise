@@ -124,6 +124,7 @@ def filter_causal_daily_weather_at_cutoff(
     out: Dict[str, Dict[str, Any]] = {}
     excluded_valid_cutoff = 0
     excluded_lag_k = 0
+    excluded_invalid_avail = 0
     reanalysis_days = 0
     observed_days = 0
     max_lag_days = 0
@@ -136,20 +137,28 @@ def filter_causal_daily_weather_at_cutoff(
             ts_tag = w.get("observed_before") or w.get("issued_at") or w.get("as_of")
             if ts_tag:
                 try:
-                    allow_same_day = _parse_utc_iso(ts_tag) <= cutoff_dt
+                    parsed_same = _parse_utc_iso(ts_tag)
+                    allow_same_day = (parsed_same is not None and parsed_same <= cutoff_dt)
                 except Exception:
                     allow_same_day = False
         if not (d_clean <= prev_complete_iso or allow_same_day):
             excluded_valid_cutoff += 1
             continue
         avail_tag = w.get("available_at")
-        if enforce_publication_lag and knowledge_cutoff_dt is not None and avail_tag:
+        if avail_tag is not None and str(avail_tag).strip() != "":
             try:
-                if _parse_utc_iso(avail_tag) > knowledge_cutoff_dt:
-                    excluded_lag_k += 1
-                    continue
+                avail_dt = _parse_utc_iso(avail_tag)
             except Exception:
-                pass
+                avail_dt = None
+            # Fail-closed on unparseable publication availability regardless of lag toggle
+            if avail_dt is None:
+                excluded_invalid_avail += 1
+                excluded_lag_k += 1
+                continue
+            k_eff = knowledge_cutoff_dt if knowledge_cutoff_dt is not None else cutoff_dt
+            if enforce_publication_lag and k_eff is not None and avail_dt > k_eff:
+                excluded_lag_k += 1
+                continue
         row = dict(w)
         reality = str(row.get("source_reality") or "")
         if reality == "reanalysis_archive":
@@ -165,6 +174,7 @@ def filter_causal_daily_weather_at_cutoff(
             "admitted_days": len(out),
             "excluded_after_valid_cutoff": excluded_valid_cutoff,
             "excluded_reanalysis_lag_count": excluded_lag_k,
+            "excluded_invalid_availability_count": excluded_invalid_avail,
             "reanalysis_days": reanalysis_days,
             "observed_days": observed_days,
             "max_reanalysis_lag_days": max_lag_days,
@@ -186,15 +196,19 @@ def summarize_weather_provenance(
     observed_cnt = sum(1 for w in rows if w.get("source_reality") == "observed_archive")
     max_lag = max((int(w.get("reanalysis_lag_days") or 0) for w in rows), default=0)
     lag_exposed = 0
+    invalid_avail = 0
     if knowledge_cutoff_dt is not None:
         for w in rows:
             av = w.get("available_at")
-            if av:
+            if av is not None and str(av).strip() != "":
                 try:
-                    if _parse_utc_iso(av) > knowledge_cutoff_dt:
-                        lag_exposed += 1
+                    av_dt = _parse_utc_iso(av)
                 except Exception:
-                    pass
+                    av_dt = None
+                if av_dt is None:
+                    invalid_avail += 1
+                elif av_dt > knowledge_cutoff_dt:
+                    lag_exposed += 1
     return {
         "total_days": len(rows),
         "source_realities": realities,
@@ -203,6 +217,7 @@ def summarize_weather_provenance(
         "observed_station_days": observed_cnt,
         "max_reanalysis_lag_days": max_lag,
         "days_beyond_reanalysis_lag_at_k": lag_exposed,
+        "invalid_availability_days": invalid_avail,
         "weather_availability_note": (
             f"ERA5 reanalysis records carry {max_lag}d publication lag metadata (`available_at`); historical replay assumes full historical availability unless `enforce_publication_lag=True`."
             if reanalysis_cnt > 0
@@ -247,18 +262,22 @@ def build_prospective_weather_series(
         if not isinstance(w, dict):
             continue
         avail_tag = w.get("available_at")
-        if enforce_publication_lag and k_eff is not None and avail_tag:
+        if avail_tag is not None and str(avail_tag).strip() != "":
             try:
-                if _parse_utc_iso(avail_tag) > k_eff:
-                    continue
+                avail_dt = _parse_utc_iso(avail_tag)
             except Exception:
-                pass
+                avail_dt = None
+            if avail_dt is None:
+                continue
+            if enforce_publication_lag and k_eff is not None and avail_dt > k_eff:
+                continue
         allow_same_day = False
         if d_clean == issue_iso and d_clean > realized_cutoff_iso:
             ts_tag = w.get("observed_before") or w.get("issued_at") or w.get("as_of")
             if ts_tag:
                 try:
-                    allow_same_day = _parse_utc_iso(ts_tag) <= issue_dt
+                    parsed_same = _parse_utc_iso(ts_tag)
+                    allow_same_day = (parsed_same is not None and parsed_same <= issue_dt)
                 except Exception:
                     allow_same_day = False
         if d_clean <= realized_cutoff_iso or allow_same_day:
@@ -3568,6 +3587,55 @@ class HistoricalStateReconstructor:
             else {}
         )
 
+        # Build strictly causal channel history (obs <= fc_known_cutoff, committed <= fc_known_cutoff) for frozen baselines
+        from .prospective_forecast_ledger import predeclare_verification_window
+
+        fc_known_cutoff = min(t_dt, k_dt)
+        prior_channel_history: Dict[str, List[Tuple[datetime, float]]] = {}
+        seen_hist_keys: set[Tuple[str, str]] = set()
+        for st_step in replayed_steps:
+            st_obs_dt = _parse_utc_iso(st_step.get("acquisition_time"))
+            st_comm_dt = _parse_utc_iso(st_step.get("committed_at") or st_step.get("acquisition_time"))
+            if st_obs_dt is None or st_obs_dt > fc_known_cutoff:
+                continue
+            if st_comm_dt is not None and st_comm_dt > fc_known_cutoff:
+                continue
+            for ch_name, ch_v in (st_step.get("obs_channels") or {}).items():
+                if isinstance(ch_v, (int, float)) and not isinstance(ch_v, bool) and math.isfinite(float(ch_v)):
+                    k_pair = (str(ch_name), st_obs_dt.isoformat())
+                    if k_pair not in seen_hist_keys:
+                        seen_hist_keys.add(k_pair)
+                        prior_channel_history.setdefault(str(ch_name), []).append((st_obs_dt, float(ch_v)))
+        obs_dts_present = {k[1] for k in seen_hist_keys}
+        for ev in eligible_events:
+            ev_obs_dt = _parse_utc_iso(ev.get("observation_or_valid_time") or ev.get("effective_at"))
+            ev_comm_dt = _parse_utc_iso(ev.get("committed_at") or ev.get("effective_at"))
+            if ev_obs_dt is None or ev_obs_dt > fc_known_cutoff:
+                continue
+            if ev_comm_dt is not None and ev_comm_dt > fc_known_cutoff:
+                continue
+            pay_oq = (ev.get("payload") or {}).get("observation_qualified") or {}
+            ev_chans = (
+                _load_scene_raster_observations(
+                    pay_oq, self.scene_store, plot_id, polygon_geojson, canonical_grid=None, return_grids=False,
+                )
+                if ev_obs_dt.isoformat() not in obs_dts_present
+                else {}
+            )
+            for ch_name, ch_v in (ev_chans or {}).items():
+                if isinstance(ch_v, (int, float)) and not isinstance(ch_v, bool) and math.isfinite(float(ch_v)):
+                    k_pair = (str(ch_name), ev_obs_dt.isoformat())
+                    if k_pair not in seen_hist_keys:
+                        seen_hist_keys.add(k_pair)
+                        prior_channel_history.setdefault(str(ch_name), []).append((ev_obs_dt, float(ch_v)))
+        for ch_hist in prior_channel_history.values():
+            ch_hist.sort(key=lambda item: item[0])
+
+        surf_res_by_ch = {}
+        if has_spatial_obs and canonical_grid is not None:
+            can_res = float(canonical_grid.get("resolution_m", 10.0) or 10.0)
+            surf_res_by_ch = {"ndvi": can_res, "ndmi": 20.0, "ndre": 20.0, "sar_vv": 30.0, "sar_vh": 30.0}
+
         # Causal multi-horizon forward forecast issued at T using strict D-1 issuance weather + dynamic crop horizon context (known <= min(T, K))
         sorted_horizons = sorted({int(h) for h in forecast_horizons_days if int(h) > 0})
         max_h = max(sorted_horizons) if sorted_horizons else 28
@@ -3577,13 +3645,13 @@ class HistoricalStateReconstructor:
             knowledge_cutoff_dt=k_dt,
             enforce_publication_lag=enforce_weather_publication_lag,
         )
-        fc_known_cutoff = min(t_dt, k_dt)
         causal_forecasts: List[Dict[str, Any]] = []
         fc_ens = copy.deepcopy(ensemble)
         fc_rng = make_rng("asmae_causal_fc", plot_id, geometry_hash, t_dt.isoformat())
         cur_fc_dt = t_dt
         for h_days in sorted_horizons:
             target_fc_dt = t_dt + timedelta(days=h_days)
+            win_start_dt, win_end_dt, win_meta = predeclare_verification_window(t_dt, target_fc_dt, int(h_days))
             fc_step_crop = crop_ctx
             if crop_fusion is not None or domain_chronology is not None:
                 from .historical_crop_fusion import crop_context_as_of
@@ -3618,9 +3686,91 @@ class HistoricalStateReconstructor:
                 elapsed_days=float(h_days),
                 obs_dt=target_fc_dt,
             )
+            t_doy = target_fc_dt.timetuple().tm_yday
+            frozen_channels: Dict[str, Any] = {}
+            max_w_clim = 0.0
+            for ch, p in fc_preds.items():
+                ch_hist = prior_channel_history.get(ch) or []
+                y_pers = round(float(ch_hist[-1][1]), 6) if ch_hist else None
+                y_pers_ts = ch_hist[-1][0].isoformat() if ch_hist else None
+                clim_vals = [
+                    v_o for d_o, v_o in ch_hist
+                    if d_o.year < target_fc_dt.year
+                    and abs((t_doy - d_o.timetuple().tm_yday + 182) % 365 - 182) <= 21
+                ]
+                y_clim = round(float(np.median(clim_vals)), 6) if clim_vals else None
+                w_clim = min(0.35, 0.015 * max(0.0, float(h_days) - 5.0)) if y_clim is not None else 0.0
+                max_w_clim = max(max_w_clim, w_clim)
+                y_cal = float(p["y_pred_calibrated"])
+                y_raw = float(p["y_pred_raw"])
+                sigma_cal = max(1e-4, float(p["pred_sigma"]))
+                sigma_raw = max(1e-4, float(p.get("raw_pred_sigma", sigma_cal)))
+                lo_b, hi_b = _CHANNEL_BOUNDS.get(ch, (-1.0, 1.0))
+                bma_val = round(float(np.clip((1.0 - w_clim) * y_cal + w_clim * (y_clim if y_clim is not None else y_cal), lo_b, hi_b)), 6)
+                if y_clim is not None and w_clim > 0.0:
+                    w_cal = 1.0 - w_clim
+                    sigma_clim = max(sigma_cal, float(np.std(clim_vals, ddof=1))) if len(clim_vals) >= 2 else sigma_cal
+                    bma_var = (
+                        w_cal * (sigma_cal ** 2 + (y_cal - bma_val) ** 2)
+                        + w_clim * (sigma_clim ** 2 + (y_clim - bma_val) ** 2)
+                    )
+                    bma_sigma = round(max(1e-4, math.sqrt(bma_var)), 6)
+                else:
+                    bma_sigma = round(sigma_cal, 6)
+                frozen_channels[ch] = {
+                    "mean": y_cal,
+                    "raw_mean": y_raw,
+                    "bma_mean": bma_val,
+                    "sigma": round(sigma_cal, 6),
+                    "raw_sigma": round(sigma_raw, 6),
+                    "bma_sigma": bma_sigma,
+                    "y_pers": y_pers,
+                    "y_pers_observed_at": y_pers_ts,
+                    "y_clim": y_clim,
+                    "unit": "normalized_backscatter" if ch.startswith("sar_") else "dimensionless_index",
+                    "prediction_mode": "calibrated_plus_causal_bma",
+                    "bma_horizon_weights": {
+                        "asmae_causal_calibrated": round(1.0 - w_clim, 4),
+                        "causal_doy_climatology": round(w_clim, 4),
+                    },
+                    "effective_resolution_m": surf_res_by_ch.get(ch),
+                }
+            issue_day_iso = t_dt.date().isoformat()
+            target_day_iso = target_fc_dt.date().isoformat()
+            forcing_series = {
+                d_iso: copy.deepcopy(w_row)
+                for d_iso, w_row in sorted(causal_fc_weather.items())
+                if issue_day_iso <= d_iso <= target_day_iso
+            }
+            forcing_sha = hashlib.sha256(
+                json.dumps(forcing_series, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+            ).hexdigest()
+            weather_fc_receipt = {
+                "horizon_days": h_days,
+                "issued_cutoff": t_dt.isoformat(),
+                "knowledge_cutoff_time": fc_known_cutoff.isoformat(),
+                "target_valid_time": target_fc_dt.isoformat(),
+                "strict_previous_complete_day": True,
+                "enforce_publication_lag": bool(enforce_weather_publication_lag),
+                "forcing_day_count": len(forcing_series),
+                "weather_forcing_sha256": forcing_sha,
+                "daily_forcing": forcing_series,
+                "provenance_summary": summarize_weather_provenance(
+                    forcing_series, knowledge_cutoff_dt=fc_known_cutoff,
+                ),
+            }
             causal_forecasts.append({
                 "horizon_days": h_days,
                 "target_valid_time": target_fc_dt.isoformat(),
+                "target_window_start": win_start_dt.isoformat(),
+                "target_window_end": win_end_dt.isoformat(),
+                "target_window_policy": win_meta["target_window_policy"],
+                "window_half_width_hours": win_meta["window_half_width_hours"],
+                "bma_weights": {
+                    "asmae_causal_calibrated": round(1.0 - max_w_clim, 4),
+                    "causal_doy_climatology": round(max_w_clim, 4),
+                },
+                "weather_forecast": weather_fc_receipt,
                 "crop_context": {
                     "crop": fc_step_crop.get("crop"),
                     "physical_regime": fc_step_crop.get("physical_regime"),
@@ -3628,14 +3778,7 @@ class HistoricalStateReconstructor:
                 },
                 "predicted_states": {k: fc_means[k] for k in ("vigor", "lai", "canopy_water", "root_zone_water", "stress_memory")},
                 "predicted_state_stds": {k: fc_stds[k] for k in ("vigor", "lai", "canopy_water", "root_zone_water", "stress_memory")},
-                "predicted_channels": {
-                    ch: {
-                        "mean": p["y_pred_calibrated"],
-                        "raw_mean": p["y_pred_raw"],
-                        "sigma": p["pred_sigma"],
-                    }
-                    for ch, p in fc_preds.items()
-                },
+                "predicted_channels": frozen_channels,
             })
 
         q_hashes_T = _compute_causal_input_lineage_hashes(

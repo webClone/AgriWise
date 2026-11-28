@@ -31,7 +31,9 @@ from fastapi import FastAPI, HTTPException, BackgroundTasks, Depends, Request, H
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from typing import Optional, Dict, Any, List, Union, Tuple
+from typing import Optional, Dict, Any, List, Mapping, Union, Tuple
+import hashlib
+import inspect
 import json
 from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
@@ -699,6 +701,105 @@ _HIST_INTEL_RESPONSE_CACHE: Dict[Tuple[str, str, str, str, str], bytes] = {}
 _HIST_INTEL_RESPONSE_CACHE_LOCK = _threading.Lock()
 
 
+def _call_with_supported_kwargs(fn: Any, **kwargs: Any) -> Any:
+    """Invoke `fn` passing only keyword arguments accepted by its current signature."""
+    try:
+        params = inspect.signature(fn).parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return fn(**kwargs)
+        supported = {k: v for k, v in kwargs.items() if k in params}
+        return fn(**supported)
+    except (TypeError, ValueError):
+        return fn(**kwargs)
+
+
+def _filter_crop_fusion_as_of(
+    cached_crop_fusion: Optional[Mapping[str, Any]],
+    *,
+    t_dt: datetime,
+    k_dt: datetime,
+    effective_cutoff_dt: datetime,
+    is_tail_query: bool,
+    parse_iso_fn: Any,
+) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], int]:
+    """Filter cached crop fusion strictly to (T, K) without leaking post-cutoff timelines or posteriors."""
+    if not isinstance(cached_crop_fusion, Mapping):
+        return None, [], 0
+
+    from services.agribrain.layer05_asmae.history.historical_crop_fusion import (
+        _obs_time_utc,
+        _select_eligible_product_version_as_of,
+    )
+
+    filtered = dict(cached_crop_fusion)
+    filtered.pop("_causal_prefix_cache", None)
+
+    raw_timeline = list(cached_crop_fusion.get("seasonal_timeline") or [])
+    filtered_timeline: List[Dict[str, Any]] = []
+    withheld_reprocessed_after_k = int(cached_crop_fusion.get("withheld_reprocessed_after_k_count") or 0)
+    dropped_any_timeline = False
+
+    for item in raw_timeline:
+        if not isinstance(item, dict):
+            continue
+        start_raw = item.get("start_time")
+        end_raw = item.get("evidence_end_time") or item.get("end_time")
+        try:
+            start_ok = not start_raw or parse_iso_fn(start_raw) <= effective_cutoff_dt
+            end_ok = not end_raw or parse_iso_fn(end_raw) <= effective_cutoff_dt
+        except Exception:
+            start_ok = False
+            end_ok = False
+        if not start_ok or not end_ok:
+            dropped_any_timeline = True
+            continue
+        try:
+            kc_raw = item.get("knowledge_cutoff_K")
+            kf_raw = item.get("known_from")
+            known_ok = (not kc_raw or parse_iso_fn(kc_raw) <= k_dt) and (not kf_raw or parse_iso_fn(kf_raw) <= k_dt)
+            max_avail_raw = item.get("max_product_available_at")
+            avail_ok = not max_avail_raw or parse_iso_fn(max_avail_raw) <= k_dt
+        except Exception:
+            known_ok = False
+            avail_ok = False
+        if not avail_ok:
+            dropped_any_timeline = True
+            withheld_reprocessed_after_k += int(item.get("observation_count") or 1)
+            continue
+        if not known_ok:
+            dropped_any_timeline = True
+            continue
+        withheld_reprocessed_after_k += int(item.get("withheld_reprocessed_after_k_count") or 0)
+        filtered_timeline.append(item)
+
+    filtered["seasonal_timeline"] = filtered_timeline
+
+    raw_canon = cached_crop_fusion.get("canonical_observations")
+    if isinstance(raw_canon, list):
+        filtered_canon: List[Dict[str, Any]] = []
+        for obs in raw_canon:
+            if not isinstance(obs, Mapping):
+                continue
+            obs_t = _obs_time_utc(obs)
+            if obs_t is None or obs_t > t_dt:
+                continue
+            elig, _, reason = _select_eligible_product_version_as_of(
+                obs, valid_time_T=t_dt, knowledge_cutoff_K=k_dt
+            )
+            if not elig:
+                if reason == "reprocessed_or_late_version_unavailable_at_k":
+                    withheld_reprocessed_after_k += 1
+                continue
+            filtered_canon.append(dict(obs))
+        filtered["canonical_observations"] = filtered_canon
+
+    if not is_tail_query or dropped_any_timeline:
+        filtered.pop("latest_crop_posterior", None)
+        filtered.pop("full_segmentation_receipt", None)
+
+    return filtered, filtered_timeline, withheld_reprocessed_after_k
+
+
 @app.get("/v2/plots/{plot_id}/historical-intelligence")
 def api_v2_historical_intelligence(
     plot_id: str,
@@ -724,44 +825,95 @@ def api_v2_historical_intelligence(
     if clean_kc and len(clean_kc) == 10 and "T" not in clean_kc:
         clean_kc = f"{clean_kc}T23:59:59+00:00"
 
+    from services.agribrain.geometry_contract import compute_geometry_hash
     from services.agribrain.layer0.asmae_scene_products.scene_product_store import SceneProductStore
+    from services.agribrain.layer05_asmae.history.domain_chronology import (
+        build_domain_chronology,
+        filter_domain_chronology_as_of,
+        validate_domain_cache_scope,
+    )
     from services.agribrain.layer05_asmae.history.historical_event_memory import HistoricalEventMemory
     from services.agribrain.layer05_asmae.history.historical_retrovalidation import HistoricalRetrovalidator
     from services.agribrain.layer05_asmae.history.historical_state_reconstructor import (
+        CALIBRATION_VERSION,
+        RECONSTRUCTOR_MODEL_VERSION,
         HistoricalStateReconstructor,
         filter_causal_daily_weather_at_cutoff,
     )
+    from services.agribrain.layer05_asmae.history.independent_field_validation import (
+        build_soil_and_crop_context_from_domain,
+        evaluate_independent_field_evidence,
+    )
+    from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import ProspectiveForecastLedger
+    from services.agribrain.layer05_asmae.history.world_model_contracts import canonical_domain_cache_path
     from services.agribrain.scripts.run_archive_pilot import COHORT_GEOMETRIES, _wkt_to_geojson_and_centroid
     from services.agribrain.world_model.canonical_worldline import CanonicalWorldlineService, _parse_utc_iso
 
-    artifacts_dir = Path(__file__).resolve().parents[1] / "artifacts"
+    try:
+        t_dt = _parse_utc_iso(target_T)
+        k_dt = _parse_utc_iso(clean_kc) if clean_kc else datetime.now(timezone.utc)
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid ISO-8601 as_of or knowledge_cutoff timestamp",
+        ) from None
+
+    artifacts_dir = Path(os.getenv("AGRIBRAIN_ARTIFACTS_DIR") or (Path(__file__).resolve().parents[1] / "artifacts"))
     ns_name = "default"
     scoped_report_dir = artifacts_dir / "archive_pilot_reports" / namespace.tenant_id / namespace.farm_id / plot_id
     alt_scoped_dir = artifacts_dir / "archive_pilot_reports" / namespace.tenant_id / ns_name / plot_id
     legacy_report_dir = artifacts_dir / "archive_pilot_reports" / plot_id
-    if (scoped_report_dir / "historical_state_intelligence_summary.json").is_file():
-        report_dir = scoped_report_dir
-    elif (alt_scoped_dir / "historical_state_intelligence_summary.json").is_file():
-        report_dir = alt_scoped_dir
-    else:
-        report_dir = legacy_report_dir
-    summary_path = report_dir / "historical_state_intelligence_summary.json"
-    weather_cache_path = report_dir / "historical_weather_cache.json"
+    allow_legacy_unscoped = (
+        os.getenv("AGRIBRAIN_ALLOW_LEGACY_UNSCOPED_REPORTS", "").strip().lower() == "true"
+    )
 
+    report_dir = scoped_report_dir
+    summary_path = scoped_report_dir / "historical_state_intelligence_summary.json"
     summary_data: Dict[str, Any] = {}
-    if summary_path.is_file():
+    summary_rejected = False
+
+    def _try_admit_report(cand_dir: Path, *, legacy_mode: bool) -> Tuple[Optional[Dict[str, Any]], bool]:
+        cand_path = cand_dir / "historical_state_intelligence_summary.json"
+        if not cand_path.is_file():
+            return None, False
         try:
-            loaded_sum = json.loads(summary_path.read_text(encoding="utf-8"))
-            # Enforce strict tenant/farm/plot scope before accepting any persisted report
-            loaded_farm = loaded_sum.get("farm_id")
-            if (
-                str(loaded_sum.get("tenant_id") or "") == namespace.tenant_id
-                and str(loaded_sum.get("plot_id") or "") == plot_id
-                and (loaded_farm is None or str(loaded_farm) == namespace.farm_id)
-            ):
-                summary_data = loaded_sum
+            loaded = json.loads(cand_path.read_text(encoding="utf-8"))
         except Exception:
-            summary_data = {}
+            return None, True
+        if not isinstance(loaded, dict):
+            return None, True
+        loaded_tenant = str(loaded.get("tenant_id") or "").strip()
+        loaded_farm = str(loaded.get("farm_id") or "").strip()
+        loaded_plot = str(loaded.get("plot_id") or "").strip()
+        if loaded_tenant != namespace.tenant_id or loaded_plot != plot_id:
+            return None, True
+        if legacy_mode:
+            if loaded.get("legacy_migration_authorized") is not True:
+                return None, True
+            if loaded_farm and loaded_farm != namespace.farm_id:
+                return None, True
+            return loaded, False
+        if not loaded_farm or loaded_farm != namespace.farm_id:
+            return None, True
+        return loaded, False
+
+    admitted_sum, scoped_rej = _try_admit_report(scoped_report_dir, legacy_mode=False)
+    if admitted_sum is not None:
+        summary_data = admitted_sum
+        report_dir = scoped_report_dir
+        summary_path = scoped_report_dir / "historical_state_intelligence_summary.json"
+    else:
+        summary_rejected = scoped_rej
+        if allow_legacy_unscoped:
+            for cand_dir in (alt_scoped_dir, legacy_report_dir):
+                admitted_leg, leg_rej = _try_admit_report(cand_dir, legacy_mode=True)
+                if admitted_leg is not None:
+                    summary_data = admitted_leg
+                    report_dir = cand_dir
+                    summary_path = cand_dir / "historical_state_intelligence_summary.json"
+                    summary_rejected = False
+                    break
+                summary_rejected = summary_rejected or leg_rej
 
     worldline = CanonicalWorldlineService(
         root=artifacts_dir / "historical_intelligence_worldlines",
@@ -773,19 +925,28 @@ def api_v2_historical_intelligence(
         scene_store=SceneProductStore(plot_id),
     )
 
+    if summary_data and summary_data.get("polygon_geojson") is not None and summary_data.get("geometry_hash"):
+        try:
+            poly_gh = compute_geometry_hash(summary_data["polygon_geojson"])
+            if poly_gh != str(summary_data.get("geometry_hash") or "").strip():
+                summary_data = {}
+                summary_rejected = True
+        except Exception:
+            summary_data = {}
+            summary_rejected = True
+
     polygon_geojson: Optional[Dict[str, Any]] = summary_data.get("polygon_geojson")
     if polygon_geojson is None and plot_id in COHORT_GEOMETRIES:
         polygon_geojson, _, _ = _wkt_to_geojson_and_centroid(COHORT_GEOMETRIES[plot_id])
 
-    geometry_hash = str(summary_data.get("geometry_hash") or "")
+    geometry_hash = str(summary_data.get("geometry_hash") or "").strip()
     if not geometry_hash and polygon_geojson is not None:
-        from services.agribrain.geometry_contract import compute_geometry_hash
         geometry_hash = compute_geometry_hash(polygon_geojson)
     if not geometry_hash:
         try:
             head_snap = _plot_snapshot_store.load_snapshot(namespace=namespace, plot_id=plot_id)
             if isinstance(head_snap, dict):
-                geometry_hash = str(head_snap.get("geometry_hash") or "")
+                geometry_hash = str(head_snap.get("geometry_hash") or "").strip()
         except Exception:
             geometry_hash = ""
     if not geometry_hash:
@@ -793,31 +954,78 @@ def api_v2_historical_intelligence(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Historical intelligence archive not initialized for this plot",
         )
-    if summary_data and str(summary_data.get("geometry_hash") or "") != geometry_hash:
+    if summary_data and str(summary_data.get("geometry_hash") or "").strip() != geometry_hash:
         summary_data = {}
+        summary_rejected = True
+    if not summary_data and report_dir != scoped_report_dir:
+        report_dir = scoped_report_dir
+        summary_path = scoped_report_dir / "historical_state_intelligence_summary.json"
 
-    # Version cache strictly by immutable worldline head + checkpoint chain + report mtime (P1-C)
+    # Strict canonical + fallback domain cache scoping (tenant/farm/plot/geometry)
+    scoped_dom_cache = canonical_domain_cache_path(
+        artifacts_dir,
+        tenant_id=namespace.tenant_id,
+        farm_id=namespace.farm_id,
+        plot_id=plot_id,
+        geometry_hash=geometry_hash,
+    )
+    legacy_dom_cache = artifacts_dir / "multiplot_meta" / f"{plot_id}_domain.json"
+    dom_cache_candidate: Optional[Path] = (
+        scoped_dom_cache if scoped_dom_cache.is_file() else (legacy_dom_cache if legacy_dom_cache.is_file() else None)
+    )
+    dom_file_found = dom_cache_candidate is not None
+    dom_scope_ok = False
+    dom_scope_reason = "domain_cache_absent"
+    raw_dom_json: Optional[Dict[str, Any]] = None
+    dom_mtime = 0
+    if dom_cache_candidate is not None:
+        try:
+            dom_mtime = int(dom_cache_candidate.stat().st_mtime_ns)
+            loaded_dom = json.loads(dom_cache_candidate.read_text(encoding="utf-8"))
+            dom_scope_ok, dom_scope_reason = validate_domain_cache_scope(
+                loaded_dom,
+                expected_tenant_id=namespace.tenant_id,
+                expected_farm_id=namespace.farm_id,
+                expected_plot_id=plot_id,
+                expected_geometry_hash=geometry_hash,
+                geometry_hash_fn=compute_geometry_hash,
+            )
+            if dom_scope_ok:
+                raw_dom_json = loaded_dom
+        except Exception:
+            dom_scope_ok = False
+            dom_scope_reason = "domain_cache_parse_error"
+            raw_dom_json = None
+
+    # Version cache strictly by immutable worldline head + checkpoint chain + report mtime + domain scope (P1-C)
     wl_events = worldline.load_all_events(plot_id, tenant_id=namespace.tenant_id, namespace=ns_name)
     wl_head_id = str(wl_events[-1].get("event_id") or "") if wl_events else "none"
     cp_idx = reconstructor.load_checkpoint_index(plot_id, namespace.tenant_id, ns_name)
     cp_sig = f"{cp_idx.get('latest_worldline_posterior_event_id') or ''}:{cp_idx.get('updated_at') or ''}:{len(cp_idx.get('active_chain') or [])}"
     rpt_mtime = int(summary_path.stat().st_mtime_ns) if (summary_data and summary_path.is_file()) else 0
-    dom_meta_cache = artifacts_dir / "multiplot_meta" / f"{plot_id}_domain.json"
-    dom_mtime = int(dom_meta_cache.stat().st_mtime_ns) if dom_meta_cache.is_file() else 0
+    dom_scope_sig = hashlib.sha256(
+        f"{dom_mtime}:{geometry_hash}:{namespace.tenant_id}:{namespace.farm_id}:{int(dom_scope_ok)}:{dom_scope_reason}".encode("utf-8")
+    ).hexdigest()[:12]
     ledger_root = artifacts_dir / "prospective_forecast_ledger"
-    from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import ProspectiveForecastLedger
-
-    prospective_ledger = ProspectiveForecastLedger(ledger_root)
-    iss_path = prospective_ledger._issuance_path(plot_id=plot_id, tenant_id=namespace.tenant_id)
-    scr_path = prospective_ledger._scores_path(plot_id=plot_id, tenant_id=namespace.tenant_id)
-    ledger_sig = f"{int(iss_path.stat().st_mtime_ns) if iss_path.is_file() else 0}:{int(scr_path.stat().st_mtime_ns) if scr_path.is_file() else 0}"
-    from services.agribrain.layer05_asmae.history.historical_state_reconstructor import (
-        CALIBRATION_VERSION,
-        RECONSTRUCTOR_MODEL_VERSION,
+    prospective_ledger = ProspectiveForecastLedger(ledger_root, require_worldline_proof=True)
+    iss_path = _call_with_supported_kwargs(
+        prospective_ledger._issuance_path,
+        plot_id=plot_id,
+        tenant_id=namespace.tenant_id,
+        farm_id=namespace.farm_id,
+        geometry_hash=geometry_hash,
     )
+    scr_path = _call_with_supported_kwargs(
+        prospective_ledger._scores_path,
+        plot_id=plot_id,
+        tenant_id=namespace.tenant_id,
+        farm_id=namespace.farm_id,
+        geometry_hash=geometry_hash,
+    )
+    ledger_sig = f"{int(iss_path.stat().st_mtime_ns) if iss_path.is_file() else 0}:{int(scr_path.stat().st_mtime_ns) if scr_path.is_file() else 0}"
     archive_state_version = (
         f"wl={len(wl_events)}:{wl_head_id[:12]}|cp={cp_sig}|rpt={rpt_mtime}|dom={dom_mtime}|ldgr={ledger_sig}"
-        f"|gh={geometry_hash[:12]}|wm=v2.1|rm={RECONSTRUCTOR_MODEL_VERSION}|cal={CALIBRATION_VERSION}"
+        f"|gh={geometry_hash[:12]}|dscope={dom_scope_sig}|wm=v2.1|rm={RECONSTRUCTOR_MODEL_VERSION}|cal={CALIBRATION_VERSION}"
     )
     cache_key = (namespace.stable_key(), plot_id, target_T, clean_kc, archive_state_version)
 
@@ -827,39 +1035,218 @@ def api_v2_historical_intelligence(
         return Response(content=cached, media_type="application/json", headers={"Cache-Control": "no-cache"})
 
     daily_weather: Dict[str, Dict[str, Any]] = {}
-    if summary_data and weather_cache_path.is_file():
-        try:
-            wc = json.loads(weather_cache_path.read_text(encoding="utf-8"))
-            daily_weather = dict(wc.get("daily_weather") or {})
-        except Exception:
-            daily_weather = {}
+    if summary_data or (report_dir == scoped_report_dir and not summary_rejected):
+        geom_wx_name = f"historical_weather_cache_{geometry_hash.replace(':', '_')}.json"
+        for cand_wx_path in (report_dir / geom_wx_name, report_dir / "historical_weather_cache.json"):
+            if not cand_wx_path.is_file():
+                continue
+            try:
+                wc = json.loads(cand_wx_path.read_text(encoding="utf-8"))
+                if not isinstance(wc, dict):
+                    continue
+                if wc.get("tenant_id") and str(wc.get("tenant_id")).strip() != namespace.tenant_id:
+                    continue
+                if wc.get("farm_id") and str(wc.get("farm_id")).strip() != namespace.farm_id:
+                    continue
+                if wc.get("plot_id") and str(wc.get("plot_id")).strip() != plot_id:
+                    continue
+                if wc.get("geometry_hash") and str(wc.get("geometry_hash")).strip() != geometry_hash:
+                    continue
+                daily_weather = dict(wc.get("daily_weather") or {})
+                if daily_weather:
+                    break
+            except Exception:
+                daily_weather = {}
 
-    crop_ctx = dict(summary_data.get("crop_context") or {"crop_type": "unknown", "crop_coefficient": 0.80})
-    soil_ctx = dict(summary_data.get("soil_context") or {})
-    cached_crop_fusion = summary_data.get("crop_fusion") if isinstance(summary_data, dict) else None
+    def _record_visible_at_tk(rec: Mapping[str, Any], valid_keys: Tuple[str, ...], known_keys: Tuple[str, ...]) -> bool:
+        v_dt: Optional[datetime] = None
+        for k in valid_keys:
+            if rec.get(k) not in (None, ""):
+                try:
+                    v_dt = _parse_utc_iso(rec[k])
+                    break
+                except Exception:
+                    return False
+        k_rec: Optional[datetime] = None
+        for k in known_keys:
+            if rec.get(k) not in (None, ""):
+                try:
+                    k_rec = _parse_utc_iso(rec[k])
+                    break
+                except Exception:
+                    return False
+        if v_dt is not None and v_dt > t_dt:
+            return False
+        eff_known = k_rec or v_dt
+        if eff_known is not None and eff_known > k_dt:
+            return False
+        return True
+
     dom_chronology_api = None
-    raw_dom_json: Optional[Dict[str, Any]] = None
-    dom_identity_api = dict(summary_data.get("domain_identity") or {}) if isinstance(summary_data, dict) else {}
-    if dom_meta_cache.is_file():
+    dom_identity_api: Dict[str, Any] = {}
+    soil_ctx_tk: Dict[str, Any] = {}
+    crop_ctx_tk: Dict[str, Any] = {"crop": "unknown", "crop_type": "unknown", "crop_identity_verified": False, "crop_coefficient": 0.80}
+    sa_tk: List[Dict[str, Any]] = []
+    sr_tk: List[Dict[str, Any]] = []
+    co_tk: List[Dict[str, Any]] = []
+    ct_tk: List[Dict[str, Any]] = []
+
+    if dom_scope_ok and isinstance(raw_dom_json, dict):
         try:
-            from services.agribrain.layer05_asmae.history.domain_chronology import build_domain_chronology
-            raw_dom_json = json.loads(dom_meta_cache.read_text(encoding="utf-8"))
-            id_obj, dom_chronology_api = build_domain_chronology(
+            sr_tk = [
+                r for r in (raw_dom_json.get("sensor_readings") or [])
+                if isinstance(r, dict) and _record_visible_at_tk(r, ("timestamp", "date"), ("createdAt", "ingestedAt"))
+            ]
+            sa_tk = [
+                r for r in (raw_dom_json.get("soil_analyses") or [])
+                if isinstance(r, dict) and _record_visible_at_tk(r, ("validFrom", "date", "sampledAt", "createdAt"), ("knownFrom", "createdAt", "updatedAt"))
+            ]
+            co_tk = [
+                r for r in (raw_dom_json.get("crop_observations") or [])
+                if isinstance(r, dict) and _record_visible_at_tk(r, ("observedAt", "observed_at", "timestamp", "createdAt"), ("confirmedAt", "createdAt"))
+            ]
+            ct_tk = [
+                r for r in (raw_dom_json.get("crop_tasks") or [])
+                if isinstance(r, dict) and _record_visible_at_tk(r, ("completedAt", "executedAt", "appliedDate", "dueDate", "createdAt"), ("updatedAt", "createdAt"))
+            ]
+            _, dom_chronology_full = build_domain_chronology(
                 plot_id=plot_id,
                 plot_doc=raw_dom_json.get("plot_doc"),
                 farm_doc=raw_dom_json.get("farm_doc"),
                 crop_cycles=raw_dom_json.get("crop_cycles"),
                 confirmed_crop_labels=raw_dom_json.get("confirmed_crop_labels"),
-                soil_analyses=raw_dom_json.get("soil_analyses"),
+                soil_analyses=sa_tk,
                 crop_tasks=raw_dom_json.get("crop_tasks"),
                 crop_observations=raw_dom_json.get("crop_observations"),
                 explicit_tenant_id=namespace.tenant_id,
                 tenant_provenance="local_domain_metadata_cache",
                 tenant_verified_at=raw_dom_json.get("tenant_verified_at"),
             )
-            dom_identity_api = id_obj.to_dict()
+            dom_chronology_api = filter_domain_chronology_as_of(
+                dom_chronology_full,
+                valid_time_T=t_dt,
+                knowledge_cutoff_K=k_dt,
+            )
+            dom_identity_api = dom_chronology_api.identity.to_dict()
+            dom_tk = dom_chronology_api.as_of(t_dt, knowledge_cutoff_K=k_dt)
+
+            def _sa_sort_key(sa: Mapping[str, Any]) -> Tuple[float, float]:
+                v_raw = sa.get("validFrom") or sa.get("date") or sa.get("sampledAt") or sa.get("createdAt")
+                k_raw = sa.get("knownFrom") or sa.get("createdAt") or v_raw
+                try:
+                    v_ts = _parse_utc_iso(v_raw).timestamp() if v_raw else 0.0
+                except Exception:
+                    v_ts = 0.0
+                try:
+                    k_ts = _parse_utc_iso(k_raw).timestamp() if k_raw else v_ts
+                except Exception:
+                    k_ts = v_ts
+                return (v_ts, k_ts)
+
+            latest_sa_tk = sorted(sa_tk, key=_sa_sort_key, reverse=True)[0] if sa_tk else None
+            active_cycle_tk = dom_tk.get("active_crop_cycle")
+            verified_crop_tk = dom_tk.get("verified_crop_code") if dom_tk.get("crop_verified_as_of_k") else None
+            soil_ctx_tk, base_crop_ctx_tk = build_soil_and_crop_context_from_domain(
+                plot_doc=raw_dom_json.get("plot_doc"),
+                soil_analysis=latest_sa_tk,
+                crop_cycle=(
+                    {
+                        "cropCode": verified_crop_tk,
+                        "variety": (active_cycle_tk or {}).get("variety"),
+                        "stage": (active_cycle_tk or {}).get("status"),
+                    }
+                    if verified_crop_tk
+                    else None
+                ),
+                fallback_crop="unknown",
+            )
+            if verified_crop_tk:
+                crop_ctx_tk = {
+                    **base_crop_ctx_tk,
+                    "crop_identity_verified": True,
+                    "crop": verified_crop_tk,
+                    "crop_type": verified_crop_tk,
+                }
+            else:
+                crop_ctx_tk = {
+                    "crop": "unknown",
+                    "crop_type": "unknown",
+                    "crop_identity_verified": False,
+                    "crop_coefficient": 0.80,
+                    "max_root_depth_cm": 75.0,
+                }
         except Exception:
             dom_chronology_api = None
+            dom_identity_api = {}
+    elif isinstance(summary_data, dict) and summary_data:
+        raw_sum_dom = summary_data.get("domain_chronology")
+        has_future_dom_records = False
+        if isinstance(raw_sum_dom, dict):
+            for iv in raw_sum_dom.get("crop_intervals") or []:
+                if isinstance(iv, dict) and not _record_visible_at_tk(iv, ("valid_from",), ("known_from", "declared_at")):
+                    has_future_dom_records = True
+                    break
+            if not has_future_dom_records:
+                for sv in raw_sum_dom.get("soil_revisions") or []:
+                    if isinstance(sv, dict) and not _record_visible_at_tk(sv, ("valid_from",), ("known_from",)):
+                        has_future_dom_records = True
+                        break
+        raw_dom_id = dict(summary_data.get("domain_identity") or {})
+        decl_at_raw = raw_dom_id.get("crop_declared_at")
+        decl_after_k = False
+        if decl_at_raw:
+            try:
+                decl_after_k = _parse_utc_iso(decl_at_raw) > k_dt
+            except Exception:
+                decl_after_k = True
+        if not has_future_dom_records and not decl_after_k:
+            dom_identity_api = raw_dom_id
+            crop_ctx_tk = dict(summary_data.get("crop_context") or crop_ctx_tk)
+            soil_ctx_tk = dict(summary_data.get("soil_context") or {})
+        else:
+            dom_identity_api = {
+                **raw_dom_id,
+                "crop_identity_verified": False,
+                "resolved_crop_code": "unknown",
+                "crop_declaration_authority": "UNKNOWN",
+            }
+            soil_ctx_tk = {}
+
+    wl_obs_dts: List[datetime] = []
+    wl_comm_dts: List[datetime] = []
+    for ev in wl_events:
+        if ev.get("event_type") != "OBSERVATION_QUALIFIED":
+            continue
+        t_raw = ev.get("observation_or_valid_time") or ev.get("effective_at")
+        c_raw = ev.get("committed_at")
+        if t_raw:
+            try:
+                wl_obs_dts.append(_parse_utc_iso(t_raw))
+            except Exception:
+                pass
+        if c_raw:
+            try:
+                wl_comm_dts.append(_parse_utc_iso(c_raw))
+            except Exception:
+                pass
+    tail_obs_dt = max(wl_obs_dts, default=None)
+    tail_k_dt = max(wl_comm_dts, default=None)
+    effective_cutoff_dt = min(t_dt, k_dt)
+    is_tail_query_pre = bool(
+        not clean_kc
+        and (tail_obs_dt is None or target_T[:10] >= tail_obs_dt.date().isoformat())
+        and (tail_k_dt is None or k_dt >= tail_k_dt)
+    )
+
+    raw_cached_crop_fusion = summary_data.get("crop_fusion") if isinstance(summary_data, dict) else None
+    filtered_crop_fusion, filtered_crop_timeline, withheld_reprocessed_after_k = _filter_crop_fusion_as_of(
+        raw_cached_crop_fusion,
+        t_dt=t_dt,
+        k_dt=k_dt,
+        effective_cutoff_dt=effective_cutoff_dt,
+        is_tail_query=is_tail_query_pre,
+        parse_iso_fn=_parse_utc_iso,
+    )
 
     # Tenant isolation strictly enforces authenticated namespace.tenant_id & namespace.namespace
     q_res = reconstructor.query_as_of(
@@ -870,19 +1257,17 @@ def api_v2_historical_intelligence(
         tenant_id=namespace.tenant_id,
         namespace=ns_name,
         daily_weather=daily_weather,
-        crop_context=crop_ctx,
-        soil_context=soil_ctx,
+        crop_context=crop_ctx_tk,
+        soil_context=soil_ctx_tk,
         polygon_geojson=polygon_geojson,
         forecast_horizons_days=(7, 14, 28, 60),
         enforce_weather_publication_lag=True,
-        crop_fusion=cached_crop_fusion,
+        crop_fusion=filtered_crop_fusion,
         domain_chronology=dom_chronology_api,
     )
 
-    t_dt = _parse_utc_iso(target_T)
-    k_dt = _parse_utc_iso(q_res.get("knowledge_cutoff_K") or clean_kc or datetime.now(timezone.utc).isoformat())
+    k_dt = _parse_utc_iso(q_res.get("knowledge_cutoff_K") or clean_kc or k_dt)
     effective_cutoff_dt = min(t_dt, k_dt)
-    effective_cutoff_day = effective_cutoff_dt.date().isoformat()
     avail_dates = q_res.get("available_dates") or []
     latest_obs_day = avail_dates[-1] if avail_dates else ""
     recon_sum = summary_data.get("reconstruction") or {}
@@ -917,6 +1302,8 @@ def api_v2_historical_intelligence(
         causal_manifest = summary_data.get("manifest_reconciliation") or {}
         causal_field_validation = summary_data.get("independent_field_validation") or {}
     else:
+        if isinstance(filtered_crop_fusion, dict):
+            filtered_crop_fusion.pop("latest_crop_posterior", None)
         causal_traj_TK = [
             step for step in (q_res.get("trajectory") or [])
             if step.get("acquisition_time")
@@ -946,11 +1333,11 @@ def api_v2_historical_intelligence(
                     "daily_weather": causal_weather_TK,
                     "plot_id": plot_id,
                     "geometry_hash": geometry_hash,
-                    "crop_context": q_res.get("crop_context_as_of") or crop_ctx,
-                    "soil_context": soil_ctx,
+                    "crop_context": q_res.get("crop_context_as_of") or crop_ctx_tk,
+                    "soil_context": soil_ctx_tk,
                     "domain_identity": dom_identity_api,
                     "domain_chronology": dom_chronology_api,
-                    "crop_fusion": cached_crop_fusion or {},
+                    "crop_fusion": filtered_crop_fusion or {},
                 },
                 evaluate_multi_horizon=False,
             )
@@ -985,38 +1372,7 @@ def api_v2_historical_intelligence(
                 f"with valid_time <= {target_T[:10]} and committed_at <= {k_dt.isoformat()}."
             ),
         }
-        if isinstance(raw_dom_json, dict) and causal_traj_TK:
-            from services.agribrain.layer05_asmae.history.independent_field_validation import (
-                evaluate_independent_field_evidence,
-            )
-
-            def _record_visible_at_tk(rec: Dict[str, Any], valid_keys: Tuple[str, ...], known_keys: Tuple[str, ...]) -> bool:
-                v_dt = next((_parse_utc_iso(rec[k]) for k in valid_keys if rec.get(k)), None)
-                k_rec = next((_parse_utc_iso(rec[k]) for k in known_keys if rec.get(k)), None)
-                if v_dt is not None and v_dt > t_dt:
-                    return False
-                eff_known = k_rec or v_dt
-                if eff_known is not None and eff_known > k_dt:
-                    return False
-                return True
-
-            sr_tk = [
-                r for r in (raw_dom_json.get("sensor_readings") or [])
-                if isinstance(r, dict) and _record_visible_at_tk(r, ("timestamp", "date"), ("createdAt", "ingestedAt"))
-            ]
-            sa_tk = [
-                r for r in (raw_dom_json.get("soil_analyses") or [])
-                if isinstance(r, dict) and _record_visible_at_tk(r, ("date", "sampledAt", "createdAt"), ("createdAt", "updatedAt"))
-            ]
-            co_tk = [
-                r for r in (raw_dom_json.get("crop_observations") or [])
-                if isinstance(r, dict) and _record_visible_at_tk(r, ("observedAt", "observed_at", "timestamp", "createdAt"), ("confirmedAt", "createdAt"))
-            ]
-            ct_tk = [
-                r for r in (raw_dom_json.get("crop_tasks") or [])
-                if isinstance(r, dict) and _record_visible_at_tk(r, ("completedAt", "dueDate", "createdAt"), ("createdAt", "updatedAt"))
-            ]
-
+        if dom_scope_ok and isinstance(raw_dom_json, dict) and causal_traj_TK:
             def _causal_probe_surface_tk(probe_dt: datetime) -> List[Dict[str, Any]]:
                 q_p = reconstructor.query_as_of(
                     plot_id=plot_id,
@@ -1026,12 +1382,12 @@ def api_v2_historical_intelligence(
                     tenant_id=namespace.tenant_id,
                     namespace=ns_name,
                     daily_weather=daily_weather,
-                    crop_context=crop_ctx,
-                    soil_context=soil_ctx,
+                    crop_context=crop_ctx_tk,
+                    soil_context=soil_ctx_tk,
                     polygon_geojson=polygon_geojson,
                     forecast_horizons_days=(),
                     enforce_weather_publication_lag=True,
-                    crop_fusion=cached_crop_fusion,
+                    crop_fusion=filtered_crop_fusion,
                     domain_chronology=dom_chronology_api,
                 )
                 return list(q_p.get("spatial_surfaces") or [])
@@ -1048,13 +1404,13 @@ def api_v2_historical_intelligence(
                 polygon_geojson=polygon_geojson,
                 spatial_surfaces=q_res.get("spatial_surfaces") or [],
                 causal_spatial_lookup_fn=_causal_probe_surface_tk,
-                soil_context=soil_ctx,
+                soil_context=soil_ctx_tk,
                 knowledge_cutoff_K=k_dt,
             )
         else:
             causal_field_validation = {
                 "status": "withheld_bitemporal_subslice_no_causal_field_records",
-                "zero_circularity_enforced": True,
+                "zero_circularity_enforced": False,
                 "sensor_vwc_validation": {"n_readings": 0, "n_independent_device_days": 0},
                 "mesia_hydrological_validation": {"native_sigmf_captures_present": False},
             }
@@ -1085,31 +1441,97 @@ def api_v2_historical_intelligence(
             }
         causal_events.append(ev_copy)
 
-    raw_seasonal_timeline = list((cached_crop_fusion or {}).get("seasonal_timeline") or [])
-    filtered_crop_timeline: List[Dict[str, Any]] = []
-    withheld_reprocessed_after_k = int((cached_crop_fusion or {}).get("withheld_reprocessed_after_k_count") or 0)
-    for item in raw_seasonal_timeline:
-        if not isinstance(item, dict):
-            continue
-        start_ok = not item.get("start_time") or _parse_utc_iso(item["start_time"]) <= effective_cutoff_dt
-        end_ok = not (item.get("evidence_end_time") or item.get("end_time")) or (
-            _parse_utc_iso(item.get("evidence_end_time") or item.get("end_time")) <= effective_cutoff_dt
+    # A08: Compute all causal integrity gates strictly from runtime verification outcomes
+    vwc_val = dict(causal_field_validation.get("sensor_vwc_validation") or {})
+    fv_status = str(causal_field_validation.get("status") or "")
+    fv_evaluated = bool(causal_field_validation) and not fv_status.startswith("withheld")
+    zero_circ_ok = bool(causal_field_validation.get("zero_circularity_enforced") is True)
+    spatial_lookup_mode = str(vwc_val.get("causal_spatial_lookup_mode") or "")
+    time_matched_spatial_enforced = bool(
+        fv_evaluated
+        and zero_circ_ok
+        and vwc_val.get("causal_only_enforced") is True
+        and (
+            spatial_lookup_mode in {"causal_query_as_of_probe_ts", "static_surface_timestamp_guarded"}
+            or vwc_val.get("excluded_future_surface_non_causal") is not None
         )
-        if not start_ok or not end_ok:
-            continue
-        known_ok = (
-            (not item.get("knowledge_cutoff_K") or _parse_utc_iso(item["knowledge_cutoff_K"]) <= k_dt)
-            and (not item.get("known_from") or _parse_utc_iso(item["known_from"]) <= k_dt)
+    )
+    vwc_readings_n = int(vwc_val.get("n_readings") or 0)
+    time_matched_spatial_ok = bool(
+        time_matched_spatial_enforced
+        and (int(vwc_val.get("time_matched_spatial_pixel_count") or 0) > 0 if vwc_readings_n > 0 else True)
+    )
+
+    affirmative_probe_calibration_enforced = bool(
+        fv_evaluated
+        and zero_circ_ok
+        and (
+            "unverified_self_asserted_calibration_count" in vwc_val
+            or "vendor_known_unverified_calibration_count" in vwc_val
+            or "calibrated_only_validation" in vwc_val
         )
-        max_avail_raw = item.get("max_product_available_at")
-        avail_ok = not max_avail_raw or _parse_utc_iso(max_avail_raw) <= k_dt
-        if not avail_ok:
-            withheld_reprocessed_after_k += int(item.get("observation_count") or 1)
-            continue
-        if not known_ok:
-            continue
-        withheld_reprocessed_after_k += int(item.get("withheld_reprocessed_after_k_count") or 0)
-        filtered_crop_timeline.append(item)
+    )
+    cal_probe_days = int((vwc_val.get("calibrated_only_validation") or {}).get("n_independent_device_days") or 0)
+    calibrated_probe_evidence_present = bool(cal_probe_days > 0)
+
+    scouting_audited_in_fv = bool(
+        fv_evaluated
+        and ("confirmed_scouting_count" in causal_field_validation or "scouting_records_audited" in causal_field_validation)
+    )
+    scouting_confirmed_records_ok = True
+    if dom_chronology_api is not None:
+        scouting_confirmed_records_ok = all(
+            bool((rec.confirmation_evidence or {}).get("confirmed_by") and (rec.confirmation_evidence or {}).get("confirmed_at"))
+            for rec in dom_chronology_api.confirmed_scouting_records
+        )
+    authenticated_scouting_enforced = bool(
+        scouting_confirmed_records_ok
+        and (dom_chronology_api is not None or scouting_audited_in_fv)
+    )
+    confirmed_scouting_present = bool(
+        int(causal_field_validation.get("confirmed_scouting_count") or 0) > 0
+        or (dom_chronology_api is not None and len(dom_chronology_api.confirmed_scouting_records) > 0)
+    )
+
+    wx_prov = dict(q_res.get("weather_provenance_summary") or {})
+    weather_publication_lag_enforced = bool(wx_prov.get("enforce_publication_lag") is True)
+    weather_lag_zero_leakage = bool(
+        weather_publication_lag_enforced
+        and int(wx_prov.get("days_beyond_reanalysis_lag_at_k") or 0) == 0
+    )
+
+    report_scope_ok = (
+        not summary_data
+        or (
+            str(summary_data.get("tenant_id") or "").strip() == namespace.tenant_id
+            and str(summary_data.get("farm_id") or "").strip() == namespace.farm_id
+            and str(summary_data.get("plot_id") or "").strip() == plot_id
+            and str(summary_data.get("geometry_hash") or "").strip() == geometry_hash
+        )
+    )
+    domain_and_geometry_scoped = bool(
+        geometry_hash
+        and report_scope_ok
+        and not summary_rejected
+        and (dom_scope_ok if dom_file_found else True)
+    )
+    bitemporal_observation_version_isolation = bool(
+        q_res.get("knowledge_cutoff_K") is not None
+        and (
+            not isinstance(filtered_crop_fusion, dict)
+            or "latest_crop_posterior" not in filtered_crop_fusion
+            or is_full_tail_epoch
+        )
+    )
+
+    prospective_summary = _call_with_supported_kwargs(
+        prospective_ledger.summarize,
+        plot_id=plot_id,
+        tenant_id=namespace.tenant_id,
+        farm_id=namespace.farm_id,
+        geometry_hash=geometry_hash,
+        as_of_time=target_T,
+    )
 
     payload = {
         "available": bool(q_res.get("available")),
@@ -1154,7 +1576,7 @@ def api_v2_historical_intelligence(
         "spatial_estimation_mode": "inferred_state_anomaly_field",
         "effective_resolution_by_state": q_res.get("effective_resolution_by_state") or {},
         "resolution_summary_by_state": q_res.get("resolution_summary_by_state") or {},
-        "weather_provenance_summary": q_res.get("weather_provenance_summary") or {},
+        "weather_provenance_summary": wx_prov,
         "independent_field_validation": causal_field_validation,
         "suppressed_spatial_states": q_res.get("suppressed_spatial_states") or {},
         "spatial_surfaces": q_res.get("spatial_surfaces") or [],
@@ -1193,12 +1615,27 @@ def api_v2_historical_intelligence(
         "crop_context_as_of": q_res.get("crop_context_as_of") or None,
         "withheld_reprocessed_after_k_count": withheld_reprocessed_after_k,
         "crop_identity_timeline": filtered_crop_timeline,
-        "prospective_forecast_ledger": prospective_ledger.summarize(plot_id=plot_id, tenant_id=namespace.tenant_id),
+        "prospective_forecast_ledger": prospective_summary,
+        "epistemic_skill_separation": {
+            "doctrine": "reconstruction_skill != prospective_forecast_skill != causal_intervention_skill",
+            "reconstruction_scope": "historical_archive_backfill_diagnostic",
+            "causal_intervention_status": "withheld_untested",
+        },
         "causal_integrity_gates": {
-            "p1_1_time_matched_spatial": True,
-            "p1_2_affirmative_probe_calibration": True,
-            "p1_3_authenticated_scouting_only": True,
-            "p1_4_weather_publication_lag_enforced": True,
+            "time_matched_spatial_enforced": time_matched_spatial_enforced,
+            "affirmative_probe_calibration_enforced": affirmative_probe_calibration_enforced,
+            "authenticated_scouting_enforced": authenticated_scouting_enforced,
+            "weather_publication_lag_enforced": weather_publication_lag_enforced,
+            "domain_and_geometry_scoped": domain_and_geometry_scoped,
+            "domain_cache_scope_verified": dom_scope_ok,
+            "bitemporal_observation_version_isolation": bitemporal_observation_version_isolation,
+            "p1_1_time_matched_spatial": time_matched_spatial_ok,
+            "p1_2_affirmative_probe_calibration": affirmative_probe_calibration_enforced,
+            "p1_3_authenticated_scouting_only": authenticated_scouting_enforced,
+            "p1_4_weather_publication_lag_enforced": bool(weather_publication_lag_enforced and weather_lag_zero_leakage),
+            "weather_lag_zero_leakage": weather_lag_zero_leakage,
+            "calibrated_probe_evidence_present": calibrated_probe_evidence_present,
+            "confirmed_scouting_present": confirmed_scouting_present,
         },
     }
 
@@ -1273,6 +1710,8 @@ def _redact_benchmark_matrix_projection(raw_matrix: Dict[str, Any]) -> Dict[str,
         "trained_transfer_locso",
         "crop_detection_benchmark",
         "prospective_forecast_ledger",
+        "epistemic_skill_separation",
+        "ground_truth_data_acquisition",
     )
     projected: Dict[str, Any] = {
         "available": True,

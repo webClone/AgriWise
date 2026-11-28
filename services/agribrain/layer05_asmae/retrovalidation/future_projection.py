@@ -24,6 +24,8 @@ def predict_held_out_scene(
     import math
     import numpy as np
 
+    from ..assimilation.filter import _predict_observation_array
+    from ..config import N_STATES
     from ..observation.index_state_mapping import INDEX_STATE_REGISTRY
     from ..observation.pixel_extraction import extract_pixel_observations
     from ..observation.s1_sar_model import predict_sar_observation
@@ -59,6 +61,62 @@ def predict_held_out_scene(
     observations = extract_pixel_observations(holdout_scene)
     errors: Dict[str, float] = {}
     node_errors_by_obs: Dict[str, np.ndarray] = {}
+
+    has_built_state_matrix = False
+    state_valid = True
+    state_matrix: Optional[np.ndarray] = None
+
+    def _ensure_state_matrix() -> None:
+        nonlocal has_built_state_matrix, state_valid, state_matrix
+        if has_built_state_matrix:
+            return
+        has_built_state_matrix = True
+        if any(not isinstance(training_state.get(nid), list) for nid in node_ids):
+            state_valid = False
+            return
+        if not node_ids:
+            state_matrix = np.empty((0, N_STATES), dtype=float)
+            return
+        if not nuisance_state:
+            try:
+                arr = np.asarray([training_state[nid] for nid in node_ids], dtype=float)
+                if arr.ndim == 2:
+                    state_matrix = arr
+                    return
+            except (TypeError, ValueError):
+                pass
+        else:
+            try:
+                if all(nid in nuisance_state and isinstance(nuisance_state[nid], list) for nid in node_ids):
+                    train_arr = np.asarray([training_state[nid] for nid in node_ids], dtype=float)
+                    nuis_arr = np.asarray([nuisance_state[nid] for nid in node_ids], dtype=float)
+                    if train_arr.ndim == 2 and nuis_arr.shape == train_arr.shape:
+                        state_matrix = np.where(np.isnan(train_arr), nuis_arr, train_arr)
+                        return
+            except (TypeError, ValueError):
+                pass
+
+        # Ragged/partial fallback: build padded float64 matrix preserving None->NaN
+        max_cols = max(
+            max(len(training_state[nid]) for nid in node_ids),
+            max((len(nuisance_state[nid]) for nid in node_ids if nuisance_state and nid in nuisance_state and isinstance(nuisance_state[nid], list)), default=0),
+        )
+        mat = np.full((len(node_ids), max_cols), np.nan, dtype=float)
+        for row_i, nid in enumerate(node_ids):
+            st = training_state[nid]
+            base = nuisance_state.get(nid) if (nuisance_state and isinstance(nuisance_state.get(nid), list)) else None
+            row_len = max(len(st), len(base) if base else 0)
+            for col_i in range(row_len):
+                val = st[col_i] if (col_i < len(st) and st[col_i] is not None) else (
+                    base[col_i] if (base is not None and col_i < len(base)) else None
+                )
+                if val is not None:
+                    try:
+                        mat[row_i, col_i] = float(val)
+                    except (TypeError, ValueError):
+                        pass
+        state_matrix = mat
+
     for obs_name in sorted(observations):
         pixel_observation = observations[obs_name]
         mapping = INDEX_STATE_REGISTRY.get(obs_name)
@@ -75,34 +133,52 @@ def predict_held_out_scene(
             obs_state_set = set(mapping.target_state_indices)
             if not obs_state_set.intersection(expert_state_indices):
                 continue
-        zone_prediction = []
-        for node_id in node_ids:
-            state = training_state.get(node_id)
-            if not isinstance(state, list):
-                zone_prediction = []
-                break
-            if nuisance_state and node_id in nuisance_state:
-                base = nuisance_state[node_id]
-                state = [
-                    state[i] if (i < len(state) and state[i] is not None)
-                    else (base[i] if i < len(base) else None)
-                    for i in range(max(len(state), len(base)))
-                ]
-            try:
-                prediction = (
-                    predict_sar_observation(obs_name, state)
-                    if mapping.sensor == 'S1'
-                    else predict_observation(obs_name, state)
-                )
-            except (TypeError, ValueError, IndexError, OverflowError):
-                prediction = None
-            if prediction is None or not math.isfinite(float(prediction)):
-                zone_prediction = []
-                break
-            zone_prediction.append(float(prediction))
-        if not zone_prediction:
+
+        _ensure_state_matrix()
+        if not state_valid or state_matrix is None:
             continue
-        predicted = np.asarray(h_matrix @ np.asarray(zone_prediction), dtype=float)
+
+        zone_arr: Optional[np.ndarray] = None
+        if state_matrix.ndim == 2 and state_matrix.shape[1] >= N_STATES:
+            try:
+                pred_vec = _predict_observation_array(obs_name, state_matrix, mapping.sensor)
+                if pred_vec is not None and np.all(np.isfinite(pred_vec)):
+                    zone_arr = np.asarray(pred_vec, dtype=float)
+            except (TypeError, ValueError, IndexError, OverflowError):
+                zone_arr = None
+            if zone_arr is None:
+                continue
+        else:
+            zone_prediction = []
+            for node_id in node_ids:
+                state = training_state.get(node_id)
+                if not isinstance(state, list):
+                    zone_prediction = []
+                    break
+                if nuisance_state and node_id in nuisance_state:
+                    base = nuisance_state[node_id]
+                    state = [
+                        state[i] if (i < len(state) and state[i] is not None)
+                        else (base[i] if i < len(base) else None)
+                        for i in range(max(len(state), len(base)))
+                    ]
+                try:
+                    prediction = (
+                        predict_sar_observation(obs_name, state)
+                        if mapping.sensor == 'S1'
+                        else predict_observation(obs_name, state)
+                    )
+                except (TypeError, ValueError, IndexError, OverflowError):
+                    prediction = None
+                if prediction is None or not math.isfinite(float(prediction)):
+                    zone_prediction = []
+                    break
+                zone_prediction.append(float(prediction))
+            if not zone_prediction:
+                continue
+            zone_arr = np.asarray(zone_prediction, dtype=float)
+
+        predicted = np.asarray(h_matrix @ zone_arr, dtype=float)
         observed = np.asarray(pixel_observation.values, dtype=float)
         valid = np.asarray(pixel_observation.valid_mask, dtype=bool)
         valid &= np.isfinite(observed) & np.isfinite(predicted)
@@ -176,9 +252,10 @@ def forecast_held_out_scene(
     reporting the comparative forecast_skill_score = 1 - (forecast_rmse / persistence_rmse).
     Shares the exact same day-by-day temporal integration as normal assimilation.
     """
-    import random
+    import numpy as np
     from datetime import datetime, timedelta
     from ..assimilation.filter import forecast_step, _forecast_elapsed_interval
+    from ..config import N_STATES
 
     # 1. Baseline: Frozen persistence
     persistence_result = predict_held_out_scene(
@@ -195,25 +272,46 @@ def forecast_held_out_scene(
         return persistence_result
 
     # 2. Dynamic Forward Propagation via ASMAE transition equations (shared daily temporal integration)
-    effective_state = training_state
-    if nuisance_state:
-        effective_state = {}
-        for nid, st in training_state.items():
-            base = nuisance_state.get(nid, [])
-            merged = [
-                st[i] if (i < len(st) and st[i] is not None)
-                else (base[i] if i < len(base) else None)
-                for i in range(max(len(st), len(base)))
-            ]
-            effective_state[nid] = merged
-
-    if delta_days > 0.0 and effective_state:
-        ensemble_in = {
-            node: [list(state)]
-            for node, state in effective_state.items()
+    if delta_days > 0.0 and training_state:
+        valid_nodes = [
+            node for node, state in training_state.items()
             if isinstance(state, (list, tuple))
-        }
-        if ensemble_in:
+        ]
+        ensemble_arr: Optional[np.ndarray] = None
+        if valid_nodes:
+            try:
+                if not nuisance_state:
+                    arr = np.asarray([training_state[node] for node in valid_nodes], dtype=float)
+                    if arr.ndim == 2 and arr.shape[1] == N_STATES:
+                        ensemble_arr = arr[:, None, :]
+                elif all(node in nuisance_state and isinstance(nuisance_state[node], (list, tuple)) for node in valid_nodes):
+                    train_arr = np.asarray([training_state[node] for node in valid_nodes], dtype=float)
+                    nuis_arr = np.asarray([nuisance_state[node] for node in valid_nodes], dtype=float)
+                    if train_arr.ndim == 2 and train_arr.shape[1] == N_STATES and nuis_arr.shape == train_arr.shape:
+                        ensemble_arr = np.where(np.isnan(train_arr), nuis_arr, train_arr)[:, None, :]
+            except (TypeError, ValueError):
+                ensemble_arr = None
+
+        if ensemble_arr is not None:
+            ensemble_in: Any = ensemble_arr
+        elif valid_nodes:
+            effective_state = {}
+            for nid in valid_nodes:
+                st = training_state[nid]
+                if nuisance_state:
+                    base = nuisance_state.get(nid, [])
+                    effective_state[nid] = [
+                        st[i] if (i < len(st) and st[i] is not None)
+                        else (base[i] if i < len(base) else None)
+                        for i in range(max(len(st), len(base)))
+                    ]
+                else:
+                    effective_state[nid] = st
+            ensemble_in = {node: [list(state)] for node, state in effective_state.items()}
+        else:
+            ensemble_in = None
+
+        if ensemble_in is not None:
             from ..deterministic import make_rng
             generator = rng or make_rng(
                 "retrovalidation_forecast",
@@ -254,10 +352,13 @@ def forecast_held_out_scene(
                     remaining -= step
                 propagated_ens = curr_ens
 
-            propagated_state = {
-                node: propagated_ens[node][0]
-                for node in propagated_ens
-            }
+            if isinstance(propagated_ens, np.ndarray):
+                propagated_state = dict(zip(valid_nodes, propagated_ens[:, 0, :].tolist()))
+            else:
+                propagated_state = {
+                    node: propagated_ens[node][0]
+                    for node in propagated_ens
+                }
         else:
             propagated_state = training_state
     else:

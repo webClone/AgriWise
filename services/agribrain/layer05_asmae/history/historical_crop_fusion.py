@@ -9,6 +9,7 @@ applies bounded post-ASMAE refinement, and reports standard multiclass calibrati
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -60,67 +61,254 @@ def _obs_time_utc(obs: Mapping[str, Any]) -> Optional[datetime]:
     )
 
 
+_AVAILABILITY_TIMESTAMP_KEYS: Tuple[str, ...] = (
+    "version_available_at",
+    "product_available_at",
+    "available_at",
+    "knowledge_time",
+    "processing_timestamp",
+)
+
+_EXPLICIT_VERSION_PAYLOAD_MARKERS: frozenset[str] = frozenset({
+    "index_statistics",
+    "band_statistics",
+    "spectral_summary",
+    "sar_summary",
+    "metrics",
+    "values",
+    "bands",
+    "ndvi",
+    "evi",
+    "ndmi",
+    "ndre",
+    "ndwi",
+    "bsi",
+    "savi",
+    "sar_vv",
+    "sar_vh",
+    "vv_db",
+    "vh_db",
+    "uncertainty",
+    "quality_score",
+    "cloud_score",
+    "valid_pixel_fraction",
+    "spatial_support",
+})
+
+_INVARIANT_EVENT_IDENTITY_KEYS: Tuple[str, ...] = (
+    "observation_id",
+    "scene_id",
+    "plot_id",
+    "tenant_id",
+    "farm_id",
+    "plot_namespace",
+    "namespace",
+    "geometry_hash",
+    "plot_geometry_hash",
+    "geometry_version",
+    "physical_acquisition_key",
+    "physical_identity_complete",
+    "independence_identity_available",
+    "sensor",
+    "source",
+    "source_family",
+    "provider",
+    "mission",
+    "tile_id",
+    "relative_orbit",
+    "orbit_pass",
+    "orbit_reference",
+    "orbit_reference_kind",
+    "sensing_timestamp",
+    "sensing_time",
+    "timestamp",
+    "acquisition_datetime",
+    "date",
+    "day_of_year",
+    "crop_cycle_id",
+    "contract_version",
+    "record_type",
+)
+
+
+def _parse_iso_utc_strict(raw: Any) -> Tuple[bool, Optional[datetime]]:
+    """Strictly parse an ISO-8601 datetime. Returns (was_provided, parsed_dt_or_none)."""
+    if raw is None:
+        return False, None
+    if isinstance(raw, datetime):
+        dt = raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+        return True, dt.astimezone(timezone.utc)
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        return True, None
+    text = raw.strip()
+    if not text:
+        return False, None
+    if len(text) < 10 or "-" not in text[:10]:
+        return True, None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return True, dt.astimezone(timezone.utc)
+    except Exception:
+        return True, None
+
+
+def _resolve_strict_availability_from_mapping(
+    mapping: Mapping[str, Any],
+    *,
+    keys: Tuple[str, ...] = _AVAILABILITY_TIMESTAMP_KEYS,
+) -> Tuple[bool, Optional[datetime]]:
+    """Parse availability fields strictly: any provided malformed timestamp rejects the entry."""
+    any_provided = False
+    first_valid: Optional[datetime] = None
+    for key in keys:
+        if key not in mapping:
+            continue
+        provided, parsed = _parse_iso_utc_strict(mapping.get(key))
+        if not provided:
+            continue
+        any_provided = True
+        if parsed is None:
+            return True, None
+        if first_valid is None:
+            first_valid = parsed
+    return any_provided, first_valid
+
+
 def _extract_version_entries(obs: Mapping[str, Any]) -> List[Dict[str, Any]]:
     """Return normalized documented product versions with explicit availability timestamps (WM1-P1-03)."""
     acq_ts = _obs_time_utc(obs)
     entries: List[Dict[str, Any]] = []
 
-    raw_history = obs.get("version_history") or obs.get("product_versions") or []
-    if isinstance(raw_history, list):
+    raw_vh = obs.get("version_history")
+    raw_pv = obs.get("product_versions")
+    has_raw_history = bool(raw_vh) or bool(raw_pv)
+    raw_history = raw_vh if raw_vh else (raw_pv if raw_pv else [])
+
+    if isinstance(raw_history, list) and raw_history:
         for item in raw_history:
             if not isinstance(item, Mapping):
                 continue
-            avail = (
-                _parse_iso_utc(item.get("version_available_at"))
-                or _parse_iso_utc(item.get("available_at"))
-                or _parse_iso_utc(item.get("knowledge_time"))
-                or _parse_iso_utc(item.get("processing_timestamp"))
+            provided, avail = _resolve_strict_availability_from_mapping(item)
+            if not provided or avail is None:
+                continue
+            sensing_raw = (
+                item.get("sensing_timestamp")
+                if item.get("sensing_timestamp") is not None
+                else item.get("sensing_time")
             )
-            if avail is not None:
-                entries.append({
-                    **dict(item),
-                    "_available_at": avail,
-                    "_sensing_ts": _parse_iso_utc(item.get("sensing_timestamp") or item.get("sensing_time")) or acq_ts,
-                    "processing_baseline": str(item.get("processing_baseline") or item.get("baseline") or "unknown"),
-                })
+            s_prov, s_parsed = _parse_iso_utc_strict(sensing_raw)
+            if s_prov and s_parsed is None:
+                continue
+            entry = copy.deepcopy(dict(item))
+            entry["_available_at"] = avail
+            entry["_sensing_ts"] = s_parsed if s_prov else acq_ts
+            entry["_is_explicit_version"] = True
+            entry["processing_baseline"] = str(item.get("processing_baseline") or item.get("baseline") or "unknown")
+            if not entry.get("available_at"):
+                entry["available_at"] = (
+                    item.get("version_available_at")
+                    or item.get("product_available_at")
+                    or avail.isoformat()
+                )
+            entries.append(entry)
+        entries.sort(key=lambda e: (e["_available_at"], str(e.get("processing_baseline") or "")))
+        return entries
 
-    for lin in obs.get("processing_lineage") or []:
-        if not isinstance(lin, Mapping):
-            continue
-        avail = (
-            _parse_iso_utc(lin.get("version_available_at"))
-            or _parse_iso_utc(lin.get("available_at"))
-            or _parse_iso_utc(lin.get("knowledge_time"))
-            or _parse_iso_utc(obs.get("available_at"))
-            or _parse_iso_utc(obs.get("knowledge_time"))
-            or _parse_iso_utc(lin.get("processing_timestamp"))
-        )
-        if avail is not None:
-            entries.append({
+    if has_raw_history:
+        return []
+
+    raw_lineage = obs.get("processing_lineage")
+    if isinstance(raw_lineage, list) and raw_lineage:
+        obs_baseline = str(obs.get("processing_baseline") or "").strip()
+        obs_content_hash = str(obs.get("content_hash") or "").strip()
+        is_v2_obs = obs.get("contract_version") in {"canonical_crop_observation_v2", "crop_observation_v2"}
+        has_malformed_lineage = False
+        for lin in raw_lineage:
+            if not isinstance(lin, Mapping):
+                continue
+            lin_prov, lin_avail = _resolve_strict_availability_from_mapping(lin)
+            if lin_prov and lin_avail is None:
+                has_malformed_lineage = True
+                continue
+            if lin_avail is None:
+                top_prov, top_avail_only = _resolve_strict_availability_from_mapping(
+                    obs,
+                    keys=("version_available_at", "product_available_at", "available_at", "knowledge_time"),
+                )
+                if top_prov and top_avail_only is None:
+                    has_malformed_lineage = True
+                    continue
+                avail = top_avail_only
+            else:
+                avail = lin_avail
+            if avail is None:
+                continue
+
+            lin_baseline = str(lin.get("processing_baseline") or lin.get("baseline") or "").strip()
+            lin_hash = str(lin.get("content_hash") or "").strip()
+            has_payload_fields = any(k in lin for k in _EXPLICIT_VERSION_PAYLOAD_MARKERS)
+            is_single_mirror = (
+                len(raw_lineage) == 1
+                and not has_payload_fields
+                and (
+                    (is_v2_obs and obs_baseline in ("", lin_baseline))
+                    or (
+                        "physical_acquisition_key" in obs
+                        and obs_baseline == lin_baseline
+                        and (not obs_content_hash or not lin_hash or obs_content_hash == lin_hash)
+                    )
+                )
+            )
+            is_explicit = not is_single_mirror
+            entry = copy.deepcopy(dict(lin)) if is_explicit else {}
+            entry.update({
                 "provider_product_id": lin.get("provider_product_id"),
-                "processing_baseline": str(lin.get("processing_baseline") or "unknown"),
+                "processing_baseline": lin_baseline or "unknown",
                 "processing_timestamp": lin.get("processing_timestamp"),
-                "available_at": avail.isoformat(),
+                "available_at": (
+                    lin.get("version_available_at")
+                    or lin.get("product_available_at")
+                    or lin.get("available_at")
+                    or avail.isoformat()
+                ),
                 "_available_at": avail,
                 "_sensing_ts": acq_ts,
                 "content_hash": lin.get("content_hash"),
+                "_is_explicit_version": is_explicit,
             })
+            entries.append(entry)
+        if entries:
+            entries.sort(key=lambda e: (e["_available_at"], str(e.get("processing_baseline") or "")))
+            return entries
+        if has_malformed_lineage:
+            return []
 
-    if not entries:
-        top_avail = (
-            _parse_iso_utc(obs.get("version_available_at"))
-            or _parse_iso_utc(obs.get("available_at"))
-            or _parse_iso_utc(obs.get("knowledge_time"))
-            or _parse_iso_utc(obs.get("processing_timestamp"))
-            or acq_ts
-        )
-        if top_avail is not None:
-            entries.append({
-                "processing_baseline": str(obs.get("processing_baseline") or "undocumented"),
-                "available_at": top_avail.isoformat(),
-                "_available_at": top_avail,
-                "_sensing_ts": acq_ts,
-            })
+    top_provided, top_avail = _resolve_strict_availability_from_mapping(obs)
+    if top_provided:
+        if top_avail is None:
+            return []
+        entries.append({
+            "processing_baseline": str(obs.get("processing_baseline") or "undocumented"),
+            "processing_timestamp": obs.get("processing_timestamp"),
+            "available_at": top_avail.isoformat(),
+            "_available_at": top_avail,
+            "_sensing_ts": acq_ts,
+            "content_hash": obs.get("content_hash"),
+            "provider_product_id": obs.get("provider_product_id"),
+            "_is_explicit_version": False,
+        })
+    elif acq_ts is not None:
+        entries.append({
+            "processing_baseline": str(obs.get("processing_baseline") or "undocumented"),
+            "available_at": acq_ts.isoformat(),
+            "_available_at": acq_ts,
+            "_sensing_ts": acq_ts,
+            "content_hash": obs.get("content_hash"),
+            "provider_product_id": obs.get("provider_product_id"),
+            "_is_explicit_version": False,
+        })
 
     entries.sort(key=lambda e: (e["_available_at"], str(e.get("processing_baseline") or "")))
     return entries
@@ -159,27 +347,68 @@ def _obs_knowledge_utc(obs: Mapping[str, Any]) -> Optional[datetime]:
     versions = _extract_version_entries(obs)
     if versions:
         return versions[0]["_available_at"]
-    return _obs_time_utc(obs)
+    return None
 
 
 def _materialize_obs_for_version(obs: Mapping[str, Any], ver: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
-    """Bind observation metrics to the specific documented product version eligible at K."""
-    out = dict(obs)
-    if isinstance(ver, Mapping) and ver:
-        if ver.get("index_statistics") and isinstance(ver["index_statistics"], Mapping):
-            out["index_statistics"] = dict(ver["index_statistics"])
-        if ver.get("band_statistics") and isinstance(ver["band_statistics"], Mapping):
-            out["band_statistics"] = dict(ver["band_statistics"])
-        if ver.get("spectral_summary") and isinstance(ver["spectral_summary"], Mapping):
-            out["spectral_summary"] = dict(ver["spectral_summary"])
+    """Bind observation metrics strictly to the specific documented product version eligible at K."""
+    if not (isinstance(ver, Mapping) and ver):
+        return copy.deepcopy(dict(obs))
+
+    avail_str = (
+        ver.get("version_available_at")
+        or ver.get("product_available_at")
+        or ver.get("available_at")
+        or (ver["_available_at"].isoformat() if isinstance(ver.get("_available_at"), datetime) else None)
+    )
+
+    if ver.get("_is_explicit_version") is True:
+        out: Dict[str, Any] = {
+            k: copy.deepcopy(obs[k])
+            for k in _INVARIANT_EVENT_IDENTITY_KEYS
+            if k in obs
+        }
+        for k, v in ver.items():
+            if str(k).startswith("_"):
+                continue
+            out[k] = copy.deepcopy(v)
+
+        if isinstance(ver.get("index_statistics"), Mapping):
+            out["index_statistics"] = copy.deepcopy(dict(ver["index_statistics"]))
+        elif isinstance(ver.get("metrics"), Mapping):
+            out["index_statistics"] = copy.deepcopy(dict(ver["metrics"]))
+
+        if isinstance(ver.get("band_statistics"), Mapping):
+            out["band_statistics"] = copy.deepcopy(dict(ver["band_statistics"]))
+        if isinstance(ver.get("spectral_summary"), Mapping):
+            out["spectral_summary"] = copy.deepcopy(dict(ver["spectral_summary"]))
+        if avail_str is not None and "available_at" not in out:
+            out["available_at"] = avail_str
         out["selected_product_version"] = {
             "processing_baseline": ver.get("processing_baseline"),
             "processing_timestamp": ver.get("processing_timestamp"),
-            "available_at": ver.get("available_at") or (
-                ver["_available_at"].isoformat() if isinstance(ver.get("_available_at"), datetime) else None
-            ),
+            "available_at": avail_str,
+            "version_available_at": ver.get("version_available_at"),
+            "product_available_at": ver.get("product_available_at"),
             "provider_product_id": ver.get("provider_product_id"),
+            "content_hash": ver.get("content_hash"),
         }
+        return out
+
+    out = copy.deepcopy(dict(obs))
+    if isinstance(ver.get("index_statistics"), Mapping):
+        out["index_statistics"] = copy.deepcopy(dict(ver["index_statistics"]))
+    if isinstance(ver.get("band_statistics"), Mapping):
+        out["band_statistics"] = copy.deepcopy(dict(ver["band_statistics"]))
+    if isinstance(ver.get("spectral_summary"), Mapping):
+        out["spectral_summary"] = copy.deepcopy(dict(ver["spectral_summary"]))
+    out["selected_product_version"] = {
+        "processing_baseline": ver.get("processing_baseline"),
+        "processing_timestamp": ver.get("processing_timestamp"),
+        "available_at": avail_str,
+        "provider_product_id": ver.get("provider_product_id"),
+        "content_hash": ver.get("content_hash"),
+    }
     return out
 
 
@@ -702,6 +931,7 @@ def reconstruct_chronological_crop_posteriors(
 
     withheld_reprocessed_total = 0
     filtered_obs_for_windows: List[Dict[str, Any]] = []
+    orig_by_mat_id: Dict[int, Dict[str, Any]] = {}
     for o in canonical_obs:
         eligible, selected_ver, reason = _select_eligible_product_version_as_of(
             o, valid_time_T=k_limit, knowledge_cutoff_K=k_limit
@@ -710,7 +940,9 @@ def reconstruct_chronological_crop_posteriors(
             if reason == "reprocessed_or_late_version_unavailable_at_k":
                 withheld_reprocessed_total += 1
             continue
-        filtered_obs_for_windows.append(_materialize_obs_for_version(o, selected_ver))
+        mat_o = _materialize_obs_for_version(o, selected_ver)
+        orig_by_mat_id[id(mat_o)] = o
+        filtered_obs_for_windows.append(mat_o)
 
     windows, full_seg_receipt = _season_windows_from_observations(filtered_obs_for_windows, plot_namespace)
     timeline: List[Dict[str, Any]] = []
@@ -723,15 +955,16 @@ def reconstruct_chronological_crop_posteriors(
 
         win_obs: List[Dict[str, Any]] = []
         win_withheld_reprocessed = 0
-        for o in win["observations"]:
+        for o_win in win["observations"]:
+            orig_o = orig_by_mat_id.get(id(o_win), o_win)
             eligible, selected_ver, reason = _select_eligible_product_version_as_of(
-                o, valid_time_T=t_season_end, knowledge_cutoff_K=eff_k
+                orig_o, valid_time_T=t_season_end, knowledge_cutoff_K=eff_k
             )
             if not eligible:
                 if reason == "reprocessed_or_late_version_unavailable_at_k":
                     win_withheld_reprocessed += 1
                 continue
-            win_obs.append(_materialize_obs_for_version(o, selected_ver))
+            win_obs.append(_materialize_obs_for_version(orig_o, selected_ver))
 
         v2_obs = [
             o for o in win_obs
@@ -946,15 +1179,44 @@ def crop_context_as_of(
             if elig:
                 mat = _materialize_obs_for_version(o, sel_ver)
                 prefix_obs.append(mat)
+                sel_avail = (
+                    (sel_ver or {}).get("version_available_at")
+                    or (sel_ver or {}).get("product_available_at")
+                    or (sel_ver or {}).get("available_at")
+                    or (
+                        (sel_ver or {}).get("_available_at").isoformat()
+                        if isinstance((sel_ver or {}).get("_available_at"), datetime)
+                        else None
+                    )
+                )
                 obs_ledger_items.append({
                     "observation_id": str(o.get("observation_id") or obs_t.isoformat()),
                     "sensing_time": obs_t.isoformat(),
-                    "processing_baseline": (sel_ver or {}).get("processing_baseline"),
+                    "processing_baseline": (sel_ver or {}).get("processing_baseline") or mat.get("processing_baseline"),
+                    "available_at": sel_avail,
                     "product_available_at": (sel_ver or {}).get("product_available_at"),
-                    "content_hash": mat.get("content_hash") or mat.get("source_content_hash") or o.get("content_hash"),
+                    "version_available_at": (sel_ver or {}).get("version_available_at"),
+                    "processing_timestamp": (sel_ver or {}).get("processing_timestamp") or mat.get("processing_timestamp"),
+                    "content_hash": (
+                        (sel_ver or {}).get("content_hash")
+                        or mat.get("content_hash")
+                        or mat.get("source_content_hash")
+                    ),
+                    "index_statistics": mat.get("index_statistics"),
+                    "band_statistics": mat.get("band_statistics"),
+                    "spectral_summary": mat.get("spectral_summary"),
+                    "metrics": mat.get("metrics"),
+                    "uncertainty": mat.get("uncertainty"),
+                    "quality_score": mat.get("quality_score"),
+                    "spatial_support": mat.get("spatial_support"),
                     "spectral": {
                         k: mat.get(k)
-                        for k in ("ndvi", "evi", "ndwi", "ndmi", "vv", "vh", "vh_vv_ratio", "valid_pixel_fraction", "cloud_score")
+                        for k in (
+                            "ndvi", "evi", "ndwi", "ndmi", "ndre", "bsi", "savi",
+                            "sar_vv", "sar_vh", "vv_db", "vh_db", "vv", "vh", "vh_vv_ratio",
+                            "values", "bands", "valid_pixel_fraction", "valid_fraction",
+                            "cloud_score", "cloud_fraction",
+                        )
                         if k in mat
                     },
                     "contract_version": mat.get("contract_version"),

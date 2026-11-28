@@ -85,6 +85,8 @@ class HistoricalStateIntelligenceService:
         domain_chronology: Optional[Any] = None,
         enforce_weather_publication_lag: bool = True,
         n_calibrated_field_device_days: int = 0,
+        prospective_ledger_root: Optional[Path] = None,
+        farm_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Bootstrap/extend OBSERVATION_QUALIFIED acquisitions and reconstruct 13-state intelligence."""
         end_iso = target_end_date or datetime.now(timezone.utc).isoformat()
@@ -193,10 +195,32 @@ class HistoricalStateIntelligenceService:
                 for k, v in crop_fusion.items()
                 if k not in {"full_segmentation_receipt", "_causal_prefix_cache"}
             }
+        eff_farm_id = str(farm_id or dom_id_dict.get("farm_id") or "").strip() or None
+        prospective_reconcile: Optional[Dict[str, Any]] = None
+        if prospective_ledger_root is not None:
+            from .prospective_forecast_ledger import ProspectiveForecastLedger
+
+            p_ledger = ProspectiveForecastLedger(
+                Path(prospective_ledger_root),
+                require_worldline_proof=True,
+            )
+            prospective_reconcile = p_ledger.reconcile_with_worldline(
+                plot_id=plot_id,
+                tenant_id=tenant_id,
+                farm_id=eff_farm_id,
+                geometry_hash=geometry_hash,
+                worldline=self.worldline,
+                namespace=namespace,
+                scene_store=self.reconstructor.scene_store,
+                polygon_geojson=polygon_geojson,
+                as_of_time=eff_T,
+            )
+
         return {
-            "world_model_contract_version": "asmae_world_model_v2",
+            "world_model_contract_version": "asmae_world_model_v3",
             "status": recon_res.get("status"),
             "plot_id": plot_id,
+            "farm_id": eff_farm_id,
             "geometry_hash": geometry_hash,
             "bootstrap": {
                 "status": bootstrap_res.get("status"),
@@ -212,4 +236,5 @@ class HistoricalStateIntelligenceService:
             "domain_identity": dom_id_dict or None,
             "domain_chronology": domain_chronology.to_summary() if domain_chronology is not None else None,
             "crop_fusion": lean_crop_fusion,
+            "prospective_reconciliation": prospective_reconcile,
         }

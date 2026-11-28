@@ -785,7 +785,21 @@ export default function HistoricalIntelligencePanel({
               )}
               {wmView.prospectiveLedgerStatus && (
                 <div style={{ fontSize: "9px", color: "#94a3b8" }}>
-                  Prospective Ledger (V3): <strong style={{ color: "#e2e8f0" }}>{wmView.prospectiveLedgerStatus}</strong> ({wmView.prospectiveLedgerIssuances} issued · {wmView.prospectiveLedgerScored} scored)
+                  Prospective Ledger (V3): <strong style={{ color: "#e2e8f0" }}>{wmView.prospectiveLedgerStatus}</strong> ({wmView.prospectiveLedgerIssuances} issued · {wmView.prospectiveLedgerScored} scored · {wmView.prospectiveLedgerVerifiedScores} worldline-verified · {wmView.prospectiveLedgerExpiredUnobserved} expired
+                  {wmView.prospectiveLedgerWindowCounts?.awaiting_qualified_observation
+                    ? ` · ${wmView.prospectiveLedgerWindowCounts.awaiting_qualified_observation} awaiting-qualified`
+                    : ""}
+                  {wmView.prospectiveLedgerWindowCounts?.observation_rejected
+                    ? ` · ${wmView.prospectiveLedgerWindowCounts.observation_rejected} rejected`
+                    : ""}
+                  {wmView.prospectiveLedgerSqliteVerified ? " · SQLite WAL" : ""}
+                  )
+                </div>
+              )}
+              {wmView.epistemicDoctrine && (
+                <div style={{ fontSize: "8.5px", color: "#94a3b8" }}>
+                  Epistemic Triad: <span>{wmView.epistemicDoctrine}</span>
+                  {wmView.causalInterventionStatus ? ` · Causal: ${wmView.causalInterventionStatus}` : ""}
                 </div>
               )}
               {wmView.primaryFailureCause && (

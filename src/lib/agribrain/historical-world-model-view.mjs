@@ -74,6 +74,31 @@ export function summarizeWorldModelV1View(payload) {
     prospectiveLedgerStatus: payload?.prospective_forecast_ledger?.status || null,
     prospectiveLedgerIssuances: Number(payload?.prospective_forecast_ledger?.issuance_count || 0),
     prospectiveLedgerScored: Number(payload?.prospective_forecast_ledger?.scored_forecast_count || 0),
+    prospectiveLedgerVerifiedScores: Number(payload?.prospective_forecast_ledger?.worldline_verified_score_count || 0),
+    prospectiveLedgerExpiredUnobserved: Number(payload?.prospective_forecast_ledger?.expired_unobserved_count || 0),
+    prospectiveLedgerEffectiveCycles: Number(
+      payload?.prospective_forecast_ledger?.worldline_verified_prospective_metrics?.effective_sample_count || 0
+    ),
+    prospectiveLedgerScopeMode: payload?.prospective_forecast_ledger?.scope_partition_mode || null,
+    prospectiveLedgerSqliteVerified: Boolean(payload?.prospective_forecast_ledger?.sqlite_verified),
+    prospectiveLedgerWindowCounts: payload?.prospective_forecast_ledger?.window_status_counts || null,
+    causalIntegrityGates:
+      typeof payload?.causal_integrity_gates === "boolean"
+        ? payload.causal_integrity_gates
+        : payload?.causal_integrity_gates && typeof payload.causal_integrity_gates === "object"
+          ? Boolean(
+              payload.causal_integrity_gates.domain_and_geometry_scoped &&
+                payload.causal_integrity_gates.domain_cache_scope_verified &&
+                payload.causal_integrity_gates.bitemporal_observation_version_isolation &&
+                payload.causal_integrity_gates.weather_publication_lag_enforced
+            )
+          : null,
+    causalIntegrityGateDetails:
+      payload?.causal_integrity_gates && typeof payload.causal_integrity_gates === "object"
+        ? payload.causal_integrity_gates
+        : null,
+    epistemicDoctrine: payload?.epistemic_skill_separation?.doctrine || null,
+    causalInterventionStatus: payload?.epistemic_skill_separation?.causal_intervention_status || null,
     exploratory36_90d: exploratory36_90 && Number(exploratory36_90.n || 0) > 0
       ? {
           n: Number(exploratory36_90.n),

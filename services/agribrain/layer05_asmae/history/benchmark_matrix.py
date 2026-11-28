@@ -575,6 +575,8 @@ def evaluate_cross_plot_matrix(
                 {
                     "plot_id": str(item.get("plot_id") or ""),
                     "tenant_id": str((item.get("domain_identity") or {}).get("tenant_id") or item.get("tenant_id") or "default_tenant"),
+                    "farm_id": str((item.get("domain_identity") or {}).get("farm_id") or item.get("farm_id") or ""),
+                    "geometry_hash": str(item.get("geometry_hash") or (item.get("domain_identity") or {}).get("geometry_hash") or ""),
                 }
                 for item in cohort_items
             ],
@@ -582,8 +584,76 @@ def evaluate_cross_plot_matrix(
         if prospective_ledger_root is not None
         else None
     )
+
+    confirmed_scouting_count = 0
+    total_calibrated_probe_days = 0
+    unconfirmed_probe_days = 0
+    for item in cohort_items:
+        fval = dict(item.get("independent_field_validation") or {})
+        vwc_v = dict(fval.get("sensor_vwc_validation") or {})
+        total_calibrated_probe_days += int(vwc_v.get("n_independent_device_days") or 0)
+        raw_p = int(vwc_v.get("raw_readings_matched", vwc_v.get("n_readings") or 0) or 0)
+        unconfirmed_probe_days += max(0, raw_p - int(vwc_v.get("n_calibrated_readings", raw_p) or 0))
+        scout_v = dict(fval.get("crop_observation_validation") or {})
+        confirmed_scouting_count += int(
+            fval.get("confirmed_scouting_count")
+            or scout_v.get("n_confirmed_events")
+            or scout_v.get("matched_count")
+            or 0
+        )
+
+    lopo_full_agg = trained_lopo_full.get("aggregate") or {}
+    locso_full_agg = trained_locso_full.get("aggregate") or {}
+    cal_info = crop_bench.get("cross_validated_calibration") or {}
+
+    epistemic_skill_separation = {
+        "doctrine": "reconstruction_skill != prospective_forecast_skill != causal_intervention_skill",
+        "reconstruction_skill": {
+            "scope": "historical_archive_backfill_in_sample",
+            "status": "diagnostic_only_not_forecast_proof",
+            "evaluated_plot_count": len(rows),
+            "verified_crop_plot_count": len(verified_crop_rows),
+            "scientifically_qualified_plot_count": scientifically_qualified_count,
+        },
+        "prospective_forecast_skill": {
+            "walk_forward_out_of_sample": {
+                "lopo_evaluated_folds": int(lopo_full_agg.get("evaluated_fold_count") or 0),
+                "lopo_mean_bma_mse_skill_vs_persistence": lopo_full_agg.get("mean_heldout_zero_shot_bma_mse_skill_vs_persistence"),
+                "locso_evaluated_folds": int(locso_full_agg.get("evaluated_fold_count") or 0),
+                "locso_mean_bma_mse_skill_vs_persistence": locso_full_agg.get("mean_heldout_zero_shot_bma_mse_skill_vs_persistence"),
+            },
+            "genuinely_post_issuance_v3_ledger": prospective_summary or {
+                "status": "ledger_root_not_evaluated",
+                "worldline_verified_score_count": 0,
+            },
+            "prospective_certified": bool(
+                prospective_summary
+                and int(prospective_summary.get("worldline_verified_score_count") or 0) >= 12
+                and int(prospective_summary.get("effective_independent_cycle_count") or 0) >= 6
+                and _finite_float((prospective_summary.get("worldline_verified_aggregate_metrics") or {}).get("mse_skill_vs_persistence")) is not None
+                and float((prospective_summary.get("worldline_verified_aggregate_metrics") or {}).get("mse_skill_vs_persistence") or -1.0) > 0.0
+            ),
+        },
+        "causal_intervention_skill": {
+            "status": "withheld_untested",
+            "causal_certified": False,
+            "rationale": "Associational state reconstruction and post-issuance predictive skill do not establish counterfactual treatment/intervention effect accuracy under environmental confounding.",
+        },
+    }
+
+    ground_truth_data_acquisition = {
+        "confirmed_crop_label_seasons_count": int(crop_bench.get("confirmed_label_seasons_count") or 0),
+        "registry_declaration_seasons_unconfirmed_count": int(crop_bench.get("registry_declaration_seasons_count") or 0),
+        "synthetic_labels_excluded_count": int(crop_bench.get("synthetic_labels_excluded_count") or 0),
+        "crop_calibrator_production_eligible": bool(cal_info.get("calibrated_production_eligible", False)),
+        "calibrated_independent_probe_device_days": total_calibrated_probe_days,
+        "uncalibrated_probe_readings_excluded": unconfirmed_probe_days,
+        "confirmed_scouting_or_outcome_count": confirmed_scouting_count,
+    }
+
     return {
         "matrix_version": "asmae_world_model_v2_benchmark_matrix",
+        "matrix_revision": "v3_prospective_operational",
         "cohort_size": len(rows),
         "verified_crop_plot_count": len(verified_crop_rows),
         "verified_tenant_plot_count": sum(1 for r in rows if r["tenant_identity_verified"]),
@@ -593,6 +663,8 @@ def evaluate_cross_plot_matrix(
         "production_eligible_verified_count": production_eligible_verified_count,
         "qualified_verified_crop_count": sum(1 for r in verified_crop_rows if r["qualification_passed"]),
         "prospective_forecast_ledger": prospective_summary,
+        "epistemic_skill_separation": epistemic_skill_separation,
+        "ground_truth_data_acquisition": ground_truth_data_acquisition,
         "metric_definitions": {
             "mse_skill_score": "1 - (MSE_model / MSE_ref); 0 = equals baseline, >0 = lower MSE than baseline.",
             "rmse_skill_ratio": "1 - (RMSE_model / RMSE_ref); linear RMSE fractional reduction vs baseline.",

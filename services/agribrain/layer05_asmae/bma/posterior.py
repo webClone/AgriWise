@@ -187,6 +187,25 @@ def run_bma(
 
     # An expert is active only when it materially differs from the base state
     # and has its own holdout score. Names do not establish independence.
+    import numpy as np
+
+    node_ids = list(means.keys())
+    base_arr: Optional[np.ndarray] = None
+    try:
+        arr_candidate = np.asarray(list(means.values()), dtype=float)
+        if arr_candidate.ndim == 2 and arr_candidate.shape == (len(node_ids), asmae_config.N_STATES):
+            base_arr = arr_candidate
+    except (TypeError, ValueError):
+        base_arr = None
+
+    state_ranges = np.asarray(
+        [
+            max(asmae_config.STATE_BOUNDS[state][1] - asmae_config.STATE_BOUNDS[state][0], 1e-9)
+            for state in asmae_config.STATE_NAMES
+        ],
+        dtype=float,
+    )
+
     candidate_proof = {
         name: {
             "active": False,
@@ -198,6 +217,7 @@ def run_bma(
         for name in asmae_config.BMA_EXPERTS
     }
     active_predictions = {}
+    active_expert_arrs: Dict[str, Optional[np.ndarray]] = {}
     active_specs = {}
     active_independence_keys = set()
     for expert_name, spec in expert_specs.items():
@@ -207,20 +227,40 @@ def run_bma(
             if state in asmae_config.STATE_NAMES
         ]
         target_indices = [asmae_config.STATE_NAMES.index(state) for state in target_states]
-        deltas = []
-        for nid, pred_vec in prediction.items():
-            base_vec = means.get(nid)
-            if isinstance(base_vec, list) and isinstance(pred_vec, list):
-                for index in target_indices:
-                    if index >= len(pred_vec) or index >= len(base_vec):
-                        continue
-                    predicted = pred_vec[index]
-                    if not isinstance(predicted, (int, float)):
-                        continue
-                    state = asmae_config.STATE_NAMES[index]
-                    lo, hi = asmae_config.STATE_BOUNDS[state]
-                    deltas.append(abs(float(predicted) - float(base_vec[index])) / max(hi - lo, 1e-9))
-        delta = sum(deltas) / len(deltas) if deltas else 0.0
+        pred_arr: Optional[np.ndarray] = None
+        delta = 0.0
+        used_vec_delta = False
+        if base_arr is not None and isinstance(prediction, dict) and list(prediction.keys()) == node_ids:
+            try:
+                p_candidate = np.asarray(list(prediction.values()), dtype=float)
+                if p_candidate.ndim == 2 and p_candidate.shape == base_arr.shape:
+                    pred_arr = p_candidate
+                    if target_indices:
+                        sub_p = pred_arr[:, target_indices]
+                        sub_b = base_arr[:, target_indices]
+                        valid_p = ~np.isnan(sub_p)
+                        if np.any(valid_p):
+                            norm_diffs = np.abs(sub_p - sub_b) / state_ranges[target_indices][None, :]
+                            delta = float(np.mean(norm_diffs[valid_p]))
+                    used_vec_delta = True
+            except (TypeError, ValueError):
+                pred_arr = None
+
+        if not used_vec_delta:
+            deltas = []
+            for nid, pred_vec in prediction.items():
+                base_vec = means.get(nid)
+                if isinstance(base_vec, list) and isinstance(pred_vec, list):
+                    for index in target_indices:
+                        if index >= len(pred_vec) or index >= len(base_vec):
+                            continue
+                        predicted = pred_vec[index]
+                        if not isinstance(predicted, (int, float)):
+                            continue
+                        state = asmae_config.STATE_NAMES[index]
+                        lo, hi = asmae_config.STATE_BOUNDS[state]
+                        deltas.append(abs(float(predicted) - float(base_vec[index])) / max(hi - lo, 1e-9))
+            delta = sum(deltas) / len(deltas) if deltas else 0.0
         holdout_value = holdout_errors.get(expert_name)
         has_holdout = bool(
             not isinstance(holdout_value, bool)
@@ -249,6 +289,7 @@ def run_bma(
         }
         if active:
             active_predictions[expert_name] = prediction
+            active_expert_arrs[expert_name] = pred_arr
             active_specs[expert_name] = spec
             active_independence_keys.add(independence_key)
 
@@ -298,48 +339,90 @@ def run_bma(
         raw_weights, active_ml_experts
     )
 
-    # â”€â”€ Consensus prediction â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Consensus prediction ───────────────────────────────────────
     consensus: Dict[str, List[float]] = {}
     per_mz_disagreement: Dict[str, float] = {}
 
-    for nid in means:
-        base_state = means.get(nid, [0.0] * asmae_config.N_STATES)
-        weighted_state = list(base_state)
-        contributed_states = []
-        for s in range(asmae_config.N_STATES):
-            contributors = []
-            for expert_name, weight in bma_weights_production.items():
-                expert_state = expert_predictions.get(expert_name, {}).get(nid)
-                if not isinstance(expert_state, list) or s >= len(expert_state):
-                    continue
-                value = expert_state[s]
-                if isinstance(value, (int, float)):
-                    contributors.append((weight, float(value)))
-            total_weight = sum(weight for weight, _ in contributors)
-            if total_weight > 0.0:
-                weighted_state[s] = sum(weight * value for weight, value in contributors) / total_weight
-                contributed_states.append(s)
-        consensus[nid] = [round(v, 6) for v in weighted_state]
-
-        # Disagreement uses only experts that target each state.
-        disagreement = 0.0
-        for s in contributed_states:
-            contributors = []
-            for expert_name, weight in bma_weights_production.items():
-                expert_state = expert_predictions.get(expert_name, {}).get(nid)
-                if isinstance(expert_state, list) and s < len(expert_state) and isinstance(expert_state[s], (int, float)):
-                    contributors.append((weight, float(expert_state[s])))
-            total_weight = sum(weight for weight, _ in contributors)
-            if total_weight > 0.0:
-                disagreement += sum(
-                    (weight / total_weight) * (value - weighted_state[s]) ** 2
-                    for weight, value in contributors
-                )
-        per_mz_disagreement[nid] = round(disagreement / max(len(contributed_states), 1), 6)
-
-    mean_disagreement = (
-        sum(per_mz_disagreement.values()) / max(len(per_mz_disagreement), 1)
+    can_vectorize_consensus = (
+        base_arr is not None
+        and len(bma_weights_production) > 0
+        and all(
+            active_expert_arrs.get(name) is not None
+            for name in bma_weights_production
+            if name in active_expert_arrs
+        )
+        and all(name in active_expert_arrs for name in bma_weights_production)
     )
+    if can_vectorize_consensus:
+        exp_items = list(bma_weights_production.items())
+        weights_vec = np.asarray([float(w) for _, w in exp_items], dtype=float)
+        pred_stack = np.stack([active_expert_arrs[name] for name, _ in exp_items], axis=0)
+        valid_mask = ~np.isnan(pred_stack)
+        w_masked = np.where(valid_mask, weights_vec[:, None, None], 0.0)
+        p_clean = np.where(valid_mask, pred_stack, 0.0)
+        total_weight = np.sum(w_masked, axis=0)
+        has_contrib = total_weight > 0.0
+        safe_weight = np.where(has_contrib, total_weight, 1.0)
+        weighted_state = np.where(
+            has_contrib,
+            np.sum(w_masked * p_clean, axis=0) / safe_weight,
+            base_arr,
+        )
+        consensus_rounded = np.round(weighted_state, 6)
+        consensus_rounded = np.where(consensus_rounded == 0.0, 0.0, consensus_rounded)
+        consensus = dict(zip(node_ids, consensus_rounded.tolist()))
+
+        sq_diff = np.where(valid_mask, (p_clean - weighted_state[None, :, :]) ** 2, 0.0)
+        rel_w = np.where(
+            has_contrib[None, :, :],
+            w_masked / safe_weight[None, :, :],
+            0.0,
+        )
+        state_disagreement = np.sum(rel_w * sq_diff, axis=0)
+        n_contrib = np.maximum(np.sum(has_contrib, axis=1), 1)
+        mz_dis = np.round(np.sum(state_disagreement, axis=1) / n_contrib, 6)
+        mz_dis = np.where(mz_dis == 0.0, 0.0, mz_dis)
+        per_mz_disagreement = dict(zip(node_ids, mz_dis.tolist()))
+        mean_disagreement = float(np.mean(mz_dis)) if mz_dis.size > 0 else 0.0
+    else:
+        for nid in means:
+            base_state = means.get(nid, [0.0] * asmae_config.N_STATES)
+            weighted_state = list(base_state)
+            contributed_states = []
+            for s in range(asmae_config.N_STATES):
+                contributors = []
+                for expert_name, weight in bma_weights_production.items():
+                    expert_state = expert_predictions.get(expert_name, {}).get(nid)
+                    if not isinstance(expert_state, list) or s >= len(expert_state):
+                        continue
+                    value = expert_state[s]
+                    if isinstance(value, (int, float)):
+                        contributors.append((weight, float(value)))
+                total_weight = sum(weight for weight, _ in contributors)
+                if total_weight > 0.0:
+                    weighted_state[s] = sum(weight * value for weight, value in contributors) / total_weight
+                    contributed_states.append(s)
+            consensus[nid] = [round(v, 6) for v in weighted_state]
+
+            # Disagreement uses only experts that target each state.
+            disagreement = 0.0
+            for s in contributed_states:
+                contributors = []
+                for expert_name, weight in bma_weights_production.items():
+                    expert_state = expert_predictions.get(expert_name, {}).get(nid)
+                    if isinstance(expert_state, list) and s < len(expert_state) and isinstance(expert_state[s], (int, float)):
+                        contributors.append((weight, float(expert_state[s])))
+                total_weight = sum(weight for weight, _ in contributors)
+                if total_weight > 0.0:
+                    disagreement += sum(
+                        (weight / total_weight) * (value - weighted_state[s]) ** 2
+                        for weight, value in contributors
+                    )
+            per_mz_disagreement[nid] = round(disagreement / max(len(contributed_states), 1), 6)
+
+        mean_disagreement = (
+            sum(per_mz_disagreement.values()) / max(len(per_mz_disagreement), 1)
+        )
 
     return {
         "status": bma_status,

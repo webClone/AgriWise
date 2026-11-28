@@ -9,9 +9,12 @@ import sys
 import time
 import json
 import hashlib
+import logging
 from datetime import datetime, timedelta, timezone
+
+logger = logging.getLogger(__name__)
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 # Ensure imports work from both repo root (services.agribrain.*) and service root
 _REPO_ROOT = str(Path(__file__).resolve().parents[3])
@@ -666,11 +669,30 @@ def _resolve_plot_domain_context(
     artifacts_dir: Path,
     *,
     offline: Optional[bool] = None,
+    tenant_id_hint: Optional[str] = None,
+    farm_id_hint: Optional[str] = None,
+    geometry_hash_hint: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Resolve plot geometry, tenant/farm identity, soil, crop cycle, and withheld field records dynamically."""
+    from services.agribrain.layer05_asmae.history.world_model_contracts import (
+        canonical_domain_cache_path,
+        collision_safe_scope_token,
+    )
+
     meta_dir = artifacts_dir / "multiplot_meta"
     meta_dir.mkdir(parents=True, exist_ok=True)
-    domain_cache_path = meta_dir / f"{plot_id}_domain.json"
+    legacy_cache_path = meta_dir / f"{plot_id}_domain.json"
+    scoped_hint_path = (
+        canonical_domain_cache_path(
+            artifacts_dir,
+            tenant_id=tenant_id_hint,
+            farm_id=farm_id_hint,
+            plot_id=plot_id,
+            geometry_hash=geometry_hash_hint,
+        )
+        if (tenant_id_hint and farm_id_hint and geometry_hash_hint)
+        else None
+    )
 
     dom: Dict[str, Any] = {}
     domain_source = "static_fallback"
@@ -747,18 +769,41 @@ def _resolve_plot_domain_context(
                         "crop_tasks": ct_list,
                         "tenant_verified_at": datetime.now(timezone.utc).isoformat(),
                     })
-                    domain_cache_path.write_text(json.dumps(dom, indent=2), encoding="utf-8")
                     domain_source = "mongodb_domain_registry"
                 client.close()
         except Exception:
             dom = {}
 
-    if not dom and domain_cache_path.is_file():
-        try:
-            dom = json.loads(domain_cache_path.read_text(encoding="utf-8"))
-            domain_source = "local_domain_metadata_cache"
-        except Exception:
-            dom = {}
+    if not dom:
+        cache_candidates: List[Path] = []
+        if scoped_hint_path is not None:
+            cache_candidates.append(scoped_hint_path)
+        else:
+            p_tok = collision_safe_scope_token("p", plot_id)
+            scoped_glob = sorted(meta_dir.glob(f"t__*/f__*/{p_tok}/g__*_domain.json"))
+            if len(scoped_glob) == 1:
+                cache_candidates.append(scoped_glob[0])
+            cache_candidates.append(legacy_cache_path)
+        for cand_cache in cache_candidates:
+            if not cand_cache.is_file():
+                continue
+            try:
+                loaded_dom = json.loads(cand_cache.read_text(encoding="utf-8"))
+                binding = loaded_dom.get("scope_binding") or {}
+                if binding:
+                    if binding.get("plot_id") and str(binding.get("plot_id")) != plot_id:
+                        continue
+                    if tenant_id_hint and binding.get("tenant_id") and str(binding.get("tenant_id")) != tenant_id_hint:
+                        continue
+                    if farm_id_hint and binding.get("farm_id") and str(binding.get("farm_id")) != farm_id_hint:
+                        continue
+                    if geometry_hash_hint and binding.get("geometry_hash") and str(binding.get("geometry_hash")) != geometry_hash_hint:
+                        continue
+                dom = loaded_dom
+                domain_source = "local_domain_metadata_cache"
+                break
+            except Exception:
+                continue
 
     plot_doc = dict(dom.get("plot_doc") or {})
     soil_analyses = list(dom.get("soil_analyses") or [])
@@ -822,6 +867,23 @@ def _resolve_plot_domain_context(
         plot_doc.get("farmId")
         or ("69ad7b6f7e6843e8234afcf6" if plot_id == "6a09d9e91dd0c7ed6fce7d50" else "default_farm")
     )
+    resolved_geom_hash = compute_geometry_hash(geom_geojson)
+    if domain_source == "mongodb_domain_registry" and dom:
+        dom["scope_binding"] = {
+            "tenant_id": tenant_id,
+            "farm_id": farm_id,
+            "plot_id": plot_id,
+            "geometry_hash": resolved_geom_hash,
+        }
+        scoped_dom_path = canonical_domain_cache_path(
+            artifacts_dir,
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            plot_id=plot_id,
+            geometry_hash=resolved_geom_hash,
+        )
+        scoped_dom_path.parent.mkdir(parents=True, exist_ok=True)
+        scoped_dom_path.write_text(json.dumps(dom, indent=2), encoding="utf-8")
 
     # W1 & P1-3: Extract strictly confirmed management tasks and separate unconfirmed vs confirmed scouting
     confirmed_mgmt: List[Dict[str, Any]] = []
@@ -868,6 +930,78 @@ def _resolve_plot_domain_context(
         "crop_observations": list(dom.get("crop_observations") or []),
         "crop_tasks": list(dom.get("crop_tasks") or []),
         "domain_source": domain_source,
+    }
+
+
+def _record_prospective_issuance_with_retry(
+    prospective_ledger: Any,
+    *,
+    issuance_kwargs: Dict[str, Any],
+    max_attempts: int = 3,
+    retry_delay_s: float = 0.05,
+) -> Tuple[str, Dict[str, Any]]:
+    """Persist one prospective forecast issuance with bounded transient retries and structured receipt."""
+    import sqlite3
+    from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import ImmutableIssuanceError
+
+    fid = str(issuance_kwargs.get("forecast_id") or "")
+    plot_id = str(issuance_kwargs.get("plot_id") or "")
+    h_days = int(issuance_kwargs.get("horizon_days") or 0)
+    wf = dict(issuance_kwargs.get("weather_forecast") or {})
+
+    for attempt in range(1, max(1, int(max_attempts)) + 1):
+        try:
+            prospective_ledger.record_forecast_issuance(**issuance_kwargs)
+            return "issued", {
+                "forecast_id": fid,
+                "horizon_days": h_days,
+                "status": "issued",
+                "attempts": attempt,
+                "weather_forcing_sha256": wf.get("weather_forcing_sha256"),
+                "forcing_day_count": wf.get("forcing_day_count"),
+            }
+        except ImmutableIssuanceError:
+            return "already_issued", {
+                "forecast_id": fid,
+                "horizon_days": h_days,
+                "status": "already_issued",
+                "attempts": attempt,
+            }
+        except (TimeoutError, sqlite3.OperationalError, OSError) as exc:
+            if attempt < max(1, int(max_attempts)):
+                logger.warning(
+                    "Transient ledger lock/IO error on issuance %s (attempt %d/%d): %s",
+                    fid, attempt, max_attempts, exc,
+                )
+                time.sleep(retry_delay_s * attempt)
+                continue
+            logger.error("Prospective forecast issuance failed after %d attempts for %s (%s): %s", attempt, plot_id, fid, exc)
+            return "failed", {
+                "forecast_id": fid,
+                "horizon_days": h_days,
+                "status": "failed",
+                "attempts": attempt,
+                "error_type": type(exc).__name__,
+                "message": str(exc),
+            }
+        except Exception as exc:
+            logger.error("Prospective forecast issuance failed for %s (%s): %s", plot_id, fid, exc)
+            return "failed", {
+                "forecast_id": fid,
+                "horizon_days": h_days,
+                "status": "failed",
+                "attempts": attempt,
+                "error_type": type(exc).__name__,
+                "message": str(exc),
+            }
+
+    return "failed", {
+        "forecast_id": fid,
+        "horizon_days": h_days,
+        "status": "failed",
+        "attempts": max_attempts,
+        "error_type": "UnknownError",
+        "message": "Issuance retry loop exhausted",
     }
 
 
@@ -937,17 +1071,38 @@ def run_historical_intelligence_for_plot(
         else MISSION_START_DATE
     )
 
+    from services.agribrain.layer05_asmae.history.world_model_contracts import (
+        canonical_domain_cache_path,
+        collision_safe_scope_token,
+    )
+
+    scoped_weather_cache_path = canonical_domain_cache_path(
+        artifacts_dir,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        plot_id=plot_id,
+        geometry_hash=canonical_geom_hash,
+    ).with_name(f"{collision_safe_scope_token('g', canonical_geom_hash)}_weather.json")
+
     daily_weather, weather_meta = _fetch_real_daily_weather(
         centroid_lat, centroid_lng, start_dt, end_dt, offline=offline
     )
     if not daily_weather:
         for cand_w in (
-            artifacts_dir / "multiplot_meta" / f"{plot_id}_weather.json",
+            scoped_weather_cache_path,
             artifacts_dir / "archive_pilot_reports" / tenant_id / farm_id / plot_id / "historical_weather_cache.json",
+            artifacts_dir / "multiplot_meta" / f"{plot_id}_weather.json",
         ):
             if cand_w.is_file():
                 try:
                     wc_loaded = json.loads(cand_w.read_text(encoding="utf-8"))
+                    w_bind = wc_loaded.get("scope_binding") or {}
+                    if w_bind and (
+                        (w_bind.get("tenant_id") and str(w_bind.get("tenant_id")) != tenant_id)
+                        or (w_bind.get("farm_id") and str(w_bind.get("farm_id")) != farm_id)
+                        or (w_bind.get("geometry_hash") and str(w_bind.get("geometry_hash")) != canonical_geom_hash)
+                    ):
+                        continue
                     dw_cand = dict(wc_loaded.get("daily_weather") or {})
                     if dw_cand:
                         daily_weather = _stamp_weather_provenance(dw_cand)
@@ -1015,6 +1170,7 @@ def run_historical_intelligence_for_plot(
         plot_id=plot_id,
         geometry_hash=canonical_geom_hash,
         tenant_id=tenant_id,
+        farm_id=farm_id,
         namespace=ns_name,
         start_date=start_iso,
         target_end_date=end_dt.isoformat(),
@@ -1085,11 +1241,20 @@ def run_historical_intelligence_for_plot(
     out_dir = artifacts_dir / "archive_pilot_reports" / tenant_id / farm_id / plot_id
     out_dir.mkdir(parents=True, exist_ok=True)
     if daily_weather:
+        weather_payload_obj = {
+            "scope_binding": {
+                "tenant_id": tenant_id,
+                "farm_id": farm_id,
+                "plot_id": plot_id,
+                "geometry_hash": canonical_geom_hash,
+            },
+            "weather_meta": weather_meta,
+            "daily_weather": daily_weather,
+        }
         weather_cache_path = out_dir / "historical_weather_cache.json"
-        weather_cache_path.write_text(
-            json.dumps({"weather_meta": weather_meta, "daily_weather": daily_weather}, default=str),
-            encoding="utf-8",
-        )
+        weather_cache_path.write_text(json.dumps(weather_payload_obj, default=str), encoding="utf-8")
+        scoped_weather_cache_path.parent.mkdir(parents=True, exist_ok=True)
+        scoped_weather_cache_path.write_text(json.dumps(weather_payload_obj, default=str), encoding="utf-8")
     summary_path = out_dir / "historical_state_intelligence_summary.json"
     res_disk = dict(res)
     if isinstance(res_disk.get("crop_fusion"), dict):
@@ -1104,12 +1269,21 @@ def run_historical_intelligence_for_plot(
     if recon_disk:
         res_disk["reconstruction"] = recon_disk
     ledger_root = artifacts_dir / "prospective_forecast_ledger"
-    from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import ProspectiveForecastLedger
+    from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import (
+        ImmutableIssuanceError,
+        ProspectiveForecastLedger,
+    )
 
-    prospective_ledger = ProspectiveForecastLedger(ledger_root)
+    import sqlite3
+
+    prospective_ledger = ProspectiveForecastLedger(ledger_root, require_worldline_proof=True)
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    issuance_errors: List[Dict[str, Any]] = []
+    issuance_attempt_receipts: List[Dict[str, Any]] = []
+    already_issued_ids: List[str] = []
+    newly_issued_ids: List[str] = []
     if record_prospective:
-        now_dt = datetime.now(timezone.utc)
-        now_iso = now_dt.isoformat()
         live_q = service.reconstructor.query_as_of(
             plot_id=plot_id,
             geometry_hash=canonical_geom_hash,
@@ -1127,53 +1301,86 @@ def run_historical_intelligence_for_plot(
             crop_fusion=crop_fusion,
             domain_chronology=domain_chronology,
         )
-        bma_w = dict((((res.get("reconstruction") or {}).get("retrovalidation") or {}).get("bma") or {}).get("weights") or {})
+        bma_w_retro = dict((((res.get("reconstruction") or {}).get("retrovalidation") or {}).get("bma") or {}).get("weights") or {})
         for fc_entry in live_q.get("causal_forecasts") or []:
             h_days = int(fc_entry.get("horizon_days") or 0)
             target_iso = str(fc_entry.get("target_valid_time") or "")
             if h_days < 1 or not target_iso:
                 continue
             fid = f"prosp_{plot_id}_{now_dt.strftime('%Y%m%dT%H%M')}_h{h_days}"
-            try:
-                prospective_ledger.record_forecast_issuance(
-                    forecast_id=fid,
-                    plot_id=plot_id,
-                    tenant_id=tenant_id,
-                    farm_id=farm_id,
-                    geometry_hash=canonical_geom_hash,
-                    issued_at=now_iso,
-                    knowledge_cutoff_time=live_q.get("knowledge_cutoff_K") or now_iso,
-                    target_valid_time=target_iso,
-                    horizon_days=h_days,
-                    model_version=str(live_q.get("model_version") or ""),
-                    calibration_version=str(live_q.get("calibration_version") or ""),
-                    state_schema_version=str(recon.get("state_schema_version") or "asmae_state_v1_13"),
-                    input_manifest_hash=str(live_q.get("input_manifest_hash") or ""),
-                    observation_lineage_hash=str(live_q.get("observation_lineage_hash") or ""),
-                    crop_chronology_hash=str(live_q.get("crop_chronology_hash") or ""),
-                    weather_lineage_hash=str(live_q.get("weather_lineage_hash") or ""),
-                    specialist_config_hash=str(live_q.get("specialist_config_hash") or ""),
-                    complete_model_state={
+            fc_bma_w = dict(fc_entry.get("bma_weights") or bma_w_retro or {"asmae_causal_calibrated": 1.0})
+            fc_weather_payload = dict(
+                fc_entry.get("weather_forecast")
+                or {
+                    "horizon_days": h_days,
+                    "target_valid_time": target_iso,
+                    "source": "era5_or_operational_cutoff_locked",
+                    "issued_cutoff": now_iso,
+                }
+            )
+            outcome, rec_receipt = _record_prospective_issuance_with_retry(
+                prospective_ledger,
+                issuance_kwargs={
+                    "forecast_id": fid,
+                    "plot_id": plot_id,
+                    "tenant_id": tenant_id,
+                    "farm_id": farm_id,
+                    "geometry_hash": canonical_geom_hash,
+                    "issued_at": now_iso,
+                    "knowledge_cutoff_time": live_q.get("knowledge_cutoff_K") or now_iso,
+                    "target_valid_time": target_iso,
+                    "target_window_start": fc_entry.get("target_window_start"),
+                    "target_window_end": fc_entry.get("target_window_end"),
+                    "horizon_days": h_days,
+                    "model_version": str(live_q.get("model_version") or ""),
+                    "calibration_version": str(live_q.get("calibration_version") or ""),
+                    "state_schema_version": str(recon.get("state_schema_version") or "asmae_state_v1_13"),
+                    "input_manifest_hash": str(live_q.get("input_manifest_hash") or ""),
+                    "observation_lineage_hash": str(live_q.get("observation_lineage_hash") or ""),
+                    "crop_chronology_hash": str(live_q.get("crop_chronology_hash") or ""),
+                    "weather_lineage_hash": str(live_q.get("weather_lineage_hash") or ""),
+                    "specialist_config_hash": str(live_q.get("specialist_config_hash") or ""),
+                    "complete_model_state": {
                         "state_means": live_q.get("state_means") or {},
                         "state_stds": live_q.get("state_stds") or {},
                         "predicted_states": fc_entry.get("predicted_states") or {},
                         "predicted_state_stds": fc_entry.get("predicted_state_stds") or {},
                     },
-                    crop_posterior=live_q.get("crop_context_as_of") or {},
-                    weather_forecast={
-                        "horizon_days": h_days,
-                        "target_valid_time": target_iso,
-                        "source": "era5_or_operational_cutoff_locked",
-                        "issued_cutoff": now_iso,
-                    },
-                    channel_calibration=live_q.get("channel_calibration") or {},
-                    specialist_outputs=live_q.get("cross_layer_pre_priors") or {},
-                    bma_weights=bma_w,
-                    predicted_channels=fc_entry.get("predicted_channels") or {},
-                )
-            except Exception:
-                pass
-    prospective_summary = prospective_ledger.summarize(plot_id=plot_id, tenant_id=tenant_id)
+                    "crop_posterior": live_q.get("crop_context_as_of") or {},
+                    "weather_forecast": fc_weather_payload,
+                    "channel_calibration": live_q.get("channel_calibration") or {},
+                    "specialist_outputs": live_q.get("cross_layer_pre_priors") or {},
+                    "bma_weights": fc_bma_w,
+                    "predicted_channels": fc_entry.get("predicted_channels") or {},
+                },
+            )
+            issuance_attempt_receipts.append(rec_receipt)
+            if outcome == "issued":
+                newly_issued_ids.append(fid)
+            elif outcome == "already_issued":
+                already_issued_ids.append(fid)
+            else:
+                issuance_errors.append(rec_receipt)
+
+    reconcile_res = prospective_ledger.reconcile_with_worldline(
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        geometry_hash=canonical_geom_hash,
+        worldline=worldline,
+        namespace=ns_name,
+        scene_store=scene_store,
+        polygon_geojson=geom_geojson,
+        as_of_time=now_iso,
+    )
+    prospective_summary = {
+        **(reconcile_res.get("summary") or {}),
+        "newly_issued_count": len(newly_issued_ids),
+        "already_issued_count": len(already_issued_ids),
+        "issuance_errors": issuance_errors,
+        "issuance_attempt_receipts": issuance_attempt_receipts,
+        "last_reconciliation_scored_now": int(reconcile_res.get("scored_now_count") or 0),
+    }
 
     disk_payload = {
         **res_disk,
@@ -1193,6 +1400,7 @@ def run_historical_intelligence_for_plot(
         "domain_identity": dom["domain_identity"],
         "domain_chronology": domain_chronology.to_summary(),
         "prospective_forecast_ledger": prospective_summary,
+        "prospective_reconciliation": reconcile_res,
     }
     summary_path.write_text(json.dumps(disk_payload, indent=2, default=str), encoding="utf-8")
     return {
@@ -1238,6 +1446,9 @@ def main():
             matrix_cohort_items.append({
                 "plot_id": target_plot,
                 "plot_name": res.get("plot_name"),
+                "tenant_id": res.get("tenant_id"),
+                "farm_id": res.get("farm_id") or _dom_p.get("farm_id"),
+                "geometry_hash": res.get("geometry_hash"),
                 "domain_identity": res.get("domain_identity") or _dom_p["domain_identity"],
                 "domain_chronology": _dom_p["domain_chronology"],
                 "retrovalidation": (res.get("reconstruction") or {}).get("retrovalidation") or {},

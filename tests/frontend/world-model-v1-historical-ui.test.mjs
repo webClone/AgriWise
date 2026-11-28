@@ -99,8 +99,31 @@ test("World Model V1 UI summary preserves unverified crop identity, synthetic re
     },
     prospective_forecast_ledger: {
       status: "awaiting_future_observations",
+      scope_partition_mode: "v3_4part_sqlite_wal",
+      sqlite_verified: true,
       issuance_count: 3,
       scored_forecast_count: 0,
+      worldline_verified_score_count: 0,
+      expired_unobserved_count: 1,
+      window_status_counts: {
+        awaiting_future_observations: 1,
+        awaiting_qualified_observation: 1,
+        observation_rejected: 0,
+        scored: 0,
+        expired_unscored: 1,
+        incomparable: 0,
+      },
+      worldline_verified_prospective_metrics: { effective_sample_count: 0 },
+    },
+    causal_integrity_gates: {
+      domain_and_geometry_scoped: true,
+      domain_cache_scope_verified: true,
+      bitemporal_observation_version_isolation: true,
+      weather_publication_lag_enforced: true,
+    },
+    epistemic_skill_separation: {
+      doctrine: "reconstruction_skill != prospective_forecast_skill != causal_intervention_skill",
+      causal_intervention_status: "withheld_untested",
     },
   });
   assert.equal(v21CachedTenant.tenantFreshDbVerified, false);
@@ -109,4 +132,12 @@ test("World Model V1 UI summary preserves unverified crop identity, synthetic re
   assert.equal(v21CachedTenant.inputManifestHash, "8877665544332211");
   assert.equal(v21CachedTenant.prospectiveLedgerStatus, "awaiting_future_observations");
   assert.equal(v21CachedTenant.prospectiveLedgerIssuances, 3);
+  assert.equal(v21CachedTenant.prospectiveLedgerVerifiedScores, 0);
+  assert.equal(v21CachedTenant.prospectiveLedgerExpiredUnobserved, 1);
+  assert.equal(v21CachedTenant.prospectiveLedgerSqliteVerified, true);
+  assert.equal(v21CachedTenant.prospectiveLedgerScopeMode, "v3_4part_sqlite_wal");
+  assert.equal(v21CachedTenant.prospectiveLedgerWindowCounts?.awaiting_qualified_observation, 1);
+  assert.equal(v21CachedTenant.causalIntegrityGates, true);
+  assert.equal(v21CachedTenant.causalIntegrityGateDetails?.domain_cache_scope_verified, true);
+  assert.equal(v21CachedTenant.causalInterventionStatus, "withheld_untested");
 });

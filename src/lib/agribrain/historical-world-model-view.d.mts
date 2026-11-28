@@ -22,6 +22,16 @@ export interface WorldModelV1SummaryView {
   prospectiveLedgerStatus: string | null;
   prospectiveLedgerIssuances: number;
   prospectiveLedgerScored: number;
+  prospectiveLedgerVerifiedScores: number;
+  prospectiveLedgerExpiredUnobserved: number;
+  prospectiveLedgerEffectiveCycles: number;
+  prospectiveLedgerScopeMode: string | null;
+  prospectiveLedgerSqliteVerified: boolean;
+  prospectiveLedgerWindowCounts: Record<string, number> | null;
+  causalIntegrityGates: boolean | null;
+  causalIntegrityGateDetails: Record<string, boolean> | null;
+  epistemicDoctrine: string | null;
+  causalInterventionStatus: string | null;
   exploratory36_90d: {
     n: number;
     skillVsPersistence: number | null;

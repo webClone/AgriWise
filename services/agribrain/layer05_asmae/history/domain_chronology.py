@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 try:
     from services.agribrain.crop_database import get_crop_with_provenance, resolve_crop_code
@@ -221,6 +221,10 @@ class DomainChronology:
         valid_time_T: datetime,
         knowledge_cutoff_K: datetime,
     ) -> bool:
+        if valid_from_raw not in (None, "") and _parse_iso_utc(valid_from_raw) is None:
+            return False
+        if known_from_raw not in (None, "") and _parse_iso_utc(known_from_raw) is None:
+            return False
         vf = _parse_iso_utc(valid_from_raw)
         kf = _parse_iso_utc(known_from_raw) or vf
         if vf is not None and vf > valid_time_T:
@@ -228,6 +232,160 @@ class DomainChronology:
         if kf is not None and kf > knowledge_cutoff_K:
             return False
         return True
+
+    def snapshot_as_of(
+        self,
+        valid_time_T: datetime,
+        knowledge_cutoff_K: Optional[datetime] = None,
+    ) -> "DomainChronology":
+        """Return a bitemporal DomainChronology filtered strictly to (valid_time_T, knowledge_cutoff_K)."""
+        t_dt = _parse_iso_utc(valid_time_T) or datetime.now(timezone.utc)
+        k_dt = _parse_iso_utc(knowledge_cutoff_K) or t_dt
+
+        def _interval_visible(rec: CropIntervalRecord) -> bool:
+            if rec.valid_from not in (None, "") and _parse_iso_utc(rec.valid_from) is None:
+                return False
+            if rec.known_from not in (None, "") and _parse_iso_utc(rec.known_from) is None:
+                return False
+            if rec.declared_at not in (None, "") and _parse_iso_utc(rec.declared_at) is None:
+                return False
+            vf = _parse_iso_utc(rec.valid_from)
+            kf = _parse_iso_utc(rec.known_from)
+            da = _parse_iso_utc(rec.declared_at)
+            eff_kf = kf or da or vf
+            if vf is not None and vf > t_dt:
+                return False
+            if eff_kf is not None and eff_kf > k_dt:
+                return False
+            if da is not None and da > k_dt:
+                return False
+            return True
+
+        filtered_intervals = [rec for rec in self.crop_intervals if _interval_visible(rec)]
+        filtered_soils = [
+            rec for rec in self.soil_revisions
+            if self._filter_bitemporal(rec.valid_from, rec.known_from, t_dt, k_dt)
+        ]
+        filtered_mgmt = [
+            rec for rec in self.management_records
+            if self._filter_bitemporal(rec.valid_from, rec.known_from, t_dt, k_dt)
+        ]
+        filtered_scouting = [
+            rec for rec in self.scouting_records
+            if self._filter_bitemporal(rec.observed_at, rec.created_at, t_dt, k_dt)
+        ]
+
+        synthetic_rejected = any(rec.synthetic_rejected for rec in filtered_intervals)
+        confirmed_records = [
+            rec for rec in filtered_intervals
+            if rec.confirmed and rec.verified and not rec.synthetic_rejected
+        ]
+        declared_records = [
+            rec for rec in filtered_intervals
+            if rec.registry_recognized and not rec.synthetic_rejected
+        ]
+        if confirmed_records:
+            latest = sorted(confirmed_records, key=_interval_rank, reverse=True)[0]
+            resolved_crop_code = latest.crop_code
+            crop_variety = latest.variety
+            crop_arch = latest.architecture_class
+            crop_verified = True
+            crop_registry_recognized = True
+            crop_authority = latest.authority
+            crop_declared_at = latest.declared_at
+            crop_declared_source = latest.confirmation_source
+            crop_source = latest.source
+        elif declared_records:
+            latest_decl = sorted(declared_records, key=_interval_rank, reverse=True)[0]
+            resolved_crop_code = latest_decl.crop_code
+            crop_variety = latest_decl.variety
+            crop_arch = latest_decl.architecture_class
+            crop_verified = False
+            crop_registry_recognized = True
+            crop_authority = latest_decl.authority
+            crop_declared_at = latest_decl.declared_at
+            crop_declared_source = latest_decl.confirmation_source
+            crop_source = f"{latest_decl.source}_unconfirmed_registry_only"
+        else:
+            resolved_crop_code = "unknown"
+            crop_variety = None
+            crop_arch = None
+            crop_verified = False
+            crop_registry_recognized = False
+            crop_authority = "UNKNOWN"
+            crop_declared_at = None
+            crop_declared_source = "unknown"
+            crop_source = "none_eo_crop_posterior_required"
+
+        textured_soils = [r for r in filtered_soils if r.texture]
+        if textured_soils:
+            latest_soil = sorted(
+                textured_soils,
+                key=lambda r: (
+                    (_parse_iso_utc(r.valid_from) or datetime.min.replace(tzinfo=timezone.utc)).timestamp(),
+                    (_parse_iso_utc(r.known_from) or datetime.min.replace(tzinfo=timezone.utc)).timestamp(),
+                ),
+            )[-1]
+            soil_texture = resolve_soil_key(latest_soil.texture)
+            soil_verified = True
+            soil_source = "soil_analysis"
+        elif self.identity.soil_resolution_source == "plot_doc_soil_type":
+            soil_texture = self.identity.soil_texture
+            soil_verified = self.identity.soil_identity_verified
+            soil_source = "plot_doc_soil_type"
+        else:
+            soil_texture = "loam"
+            soil_verified = False
+            soil_source = "fallback_unverified"
+
+        block_reasons: List[str] = []
+        if not crop_verified:
+            block_reasons.append("unverified_crop_identity")
+            if crop_registry_recognized:
+                block_reasons.append("unconfirmed_crop_declaration")
+        if synthetic_rejected and not crop_verified:
+            block_reasons.append("synthetic_crop_label_rejected")
+        if not self.identity.tenant_identity_verified:
+            block_reasons.append("unverified_tenant_identity")
+        if self.identity.tenant_authority_tier == "CACHED_REGISTRY_IDENTITY_ONLY":
+            block_reasons.append("cached_tenant_ownership_not_fresh_db_verified")
+        if not soil_verified:
+            block_reasons.append("unverified_soil_identity")
+
+        filtered_identity = DomainIdentityContract(
+            plot_id=self.identity.plot_id,
+            tenant_id=self.identity.tenant_id,
+            farm_id=self.identity.farm_id,
+            tenant_identity_verified=self.identity.tenant_identity_verified,
+            is_isolated_dev_fixture=self.identity.is_isolated_dev_fixture,
+            tenant_resolution_source=self.identity.tenant_resolution_source,
+            crop_identity_verified=crop_verified,
+            synthetic_label_rejected=synthetic_rejected,
+            crop_resolution_source=crop_source,
+            resolved_crop_code=resolved_crop_code,
+            crop_variety=crop_variety,
+            crop_architecture_class=crop_arch,
+            crop_declaration_authority=crop_authority,
+            crop_registry_recognized=crop_registry_recognized,
+            crop_declared_at=crop_declared_at,
+            crop_declared_source=crop_declared_source,
+            soil_identity_verified=soil_verified,
+            soil_texture=soil_texture,
+            soil_resolution_source=soil_source,
+            identity_block_reasons=tuple(block_reasons),
+            diagnostic_fallback_crop=None,
+            plot_name=self.identity.plot_name,
+            tenant_identity_fresh_db_verified=self.identity.tenant_identity_fresh_db_verified,
+            tenant_authority_tier=self.identity.tenant_authority_tier,
+            tenant_verified_at=self.identity.tenant_verified_at,
+        )
+        return DomainChronology(
+            identity=filtered_identity,
+            crop_intervals=filtered_intervals,
+            soil_revisions=filtered_soils,
+            management_records=filtered_mgmt,
+            scouting_records=filtered_scouting,
+        )
 
     def as_of(
         self,
@@ -706,9 +864,120 @@ def build_domain_chronology(
     return identity, chronology
 
 
+def filter_domain_chronology_as_of(
+    domain_chronology: DomainChronology,
+    *,
+    valid_time_T: datetime,
+    knowledge_cutoff_K: Optional[datetime] = None,
+) -> DomainChronology:
+    """Return a bitemporal snapshot of DomainChronology restricted strictly to (valid_time_T, knowledge_cutoff_K)."""
+    return domain_chronology.snapshot_as_of(
+        valid_time_T=valid_time_T,
+        knowledge_cutoff_K=knowledge_cutoff_K,
+    )
+
+
+def validate_domain_cache_scope(
+    raw_dom: Mapping[str, Any],
+    *,
+    expected_tenant_id: str,
+    expected_farm_id: str,
+    expected_plot_id: str,
+    expected_geometry_hash: str,
+    geometry_hash_fn: Optional[Callable[[Any], str]] = None,
+) -> Tuple[bool, str]:
+    """Strictly verify domain metadata cache ownership (tenant/farm/plot) and geometry hash."""
+    if not isinstance(raw_dom, Mapping):
+        return False, "invalid_domain_cache_not_mapping"
+
+    exp_tenant = str(expected_tenant_id or "").strip()
+    exp_farm = str(expected_farm_id or "").strip()
+    exp_plot = str(expected_plot_id or "").strip()
+    exp_geom = str(expected_geometry_hash or "").strip()
+    if not (exp_tenant and exp_farm and exp_plot and exp_geom):
+        return False, "missing_expected_scope_parameter"
+
+    scope_binding = raw_dom.get("scope_binding")
+    if "scope_binding" in raw_dom and scope_binding is not None:
+        if not isinstance(scope_binding, Mapping):
+            return False, "invalid_scope_binding_type"
+        if str(scope_binding.get("tenant_id") or "").strip() != exp_tenant:
+            return False, "scope_binding_tenant_mismatch"
+        if str(scope_binding.get("farm_id") or "").strip() != exp_farm:
+            return False, "scope_binding_farm_mismatch"
+        if str(scope_binding.get("plot_id") or "").strip() != exp_plot:
+            return False, "scope_binding_plot_mismatch"
+        sb_geom = str(scope_binding.get("geometry_hash") or "").strip()
+        if sb_geom and sb_geom != exp_geom:
+            return False, "scope_binding_geometry_hash_mismatch"
+
+    for top_key, expected_val, err_code in (
+        ("tenant_id", exp_tenant, "top_level_tenant_mismatch"),
+        ("farm_id", exp_farm, "top_level_farm_mismatch"),
+        ("plot_id", exp_plot, "top_level_plot_mismatch"),
+        ("geometry_hash", exp_geom, "top_level_geometry_hash_mismatch"),
+    ):
+        top_val = str(raw_dom.get(top_key) or "").strip()
+        if top_val and top_val != expected_val:
+            return False, err_code
+
+    plot_doc = raw_dom.get("plot_doc")
+    farm_doc = raw_dom.get("farm_doc")
+    if not isinstance(plot_doc, Mapping):
+        return False, "missing_plot_doc_ownership_binding"
+    if not isinstance(farm_doc, Mapping):
+        return False, "missing_farm_doc_ownership_binding"
+
+    doc_plot_id = str(plot_doc.get("_id") or plot_doc.get("id") or "").strip()
+    if doc_plot_id and doc_plot_id != exp_plot:
+        return False, "plot_doc_id_mismatch"
+
+    plot_farm_id = str(plot_doc.get("farmId") or "").strip()
+    if not plot_farm_id:
+        return False, "missing_plot_doc_farm_id"
+    if plot_farm_id != exp_farm:
+        return False, "plot_doc_farm_id_mismatch"
+
+    farm_doc_id = str(farm_doc.get("_id") or farm_doc.get("id") or "").strip()
+    if farm_doc_id and farm_doc_id != exp_farm:
+        return False, "farm_doc_id_mismatch"
+
+    farm_user_id = str(farm_doc.get("userId") or "").strip()
+    if not farm_user_id:
+        return False, "missing_farm_doc_user_id"
+    if farm_user_id != exp_tenant:
+        return False, "farm_doc_user_id_mismatch"
+
+    for doc_name, doc_obj in (("plot_doc", plot_doc), ("farm_doc", farm_doc)):
+        doc_tenant = str(doc_obj.get("tenantId") or "").strip()
+        if doc_tenant and doc_tenant != exp_tenant:
+            return False, f"{doc_name}_tenant_id_mismatch"
+
+    raw_geom = plot_doc.get("geoJson") if plot_doc.get("geoJson") is not None else plot_doc.get("geometry")
+    if raw_geom is None:
+        return False, "missing_plot_doc_geometry"
+
+    if geometry_hash_fn is None:
+        from services.agribrain.geometry_contract import compute_geometry_hash
+        hash_fn = compute_geometry_hash
+    else:
+        hash_fn = geometry_hash_fn
+
+    try:
+        actual_geom_hash = str(hash_fn(raw_geom) or "").strip()
+    except Exception:
+        return False, "invalid_plot_doc_geometry"
+    if not actual_geom_hash or actual_geom_hash != exp_geom:
+        return False, "plot_geometry_hash_mismatch"
+
+    return True, "verified_domain_cache_scope"
+
+
 __all__ = [
     "DomainChronology",
     "build_domain_chronology",
     "evaluate_scouting_record",
+    "filter_domain_chronology_as_of",
     "resolve_soil_key",
+    "validate_domain_cache_scope",
 ]

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
@@ -224,6 +226,33 @@ class ScientificFailureDiagnosis:
         return _to_json_safe(asdict(self))
 
 
+def collision_safe_scope_token(prefix: str, value: Optional[str]) -> str:
+    """Return a collision-resistant path token preserving legible prefix plus SHA-256 suffix."""
+    raw = str(value or "")
+    sanitized = "".join(ch if ch.isalnum() else "_" for ch in raw)[:24].strip("_") or prefix
+    digest = hashlib.sha256(f"{prefix}:{raw}".encode("utf-8")).hexdigest()[:16]
+    return f"{sanitized}__{digest}"
+
+
+def canonical_domain_cache_path(
+    artifacts_dir: Path,
+    *,
+    tenant_id: str,
+    farm_id: str,
+    plot_id: str,
+    geometry_hash: str,
+) -> Path:
+    """Return full tenant/farm/plot/geometry-scoped path for local domain metadata caches."""
+    return (
+        Path(artifacts_dir)
+        / "multiplot_meta"
+        / collision_safe_scope_token("t", tenant_id)
+        / collision_safe_scope_token("f", farm_id)
+        / collision_safe_scope_token("p", plot_id)
+        / f"{collision_safe_scope_token('g', geometry_hash)}_domain.json"
+    )
+
+
 __all__ = [
     "ALLOWED_CALIBRATION_AUTHORITIES",
     "CALIBRATION_STATUS_VENDOR_UNVERIFIED",
@@ -239,4 +268,6 @@ __all__ = [
     "ScientificFailureDiagnosis",
     "SoilRevisionRecord",
     "WORLD_MODEL_CONTRACT_VERSION",
+    "canonical_domain_cache_path",
+    "collision_safe_scope_token",
 ]

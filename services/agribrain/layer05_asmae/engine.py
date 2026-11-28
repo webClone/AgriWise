@@ -393,6 +393,27 @@ class ASMAEEngine:
                 from .config import STATE_BOUNDS
                 if state_name in STATE_BOUNDS:
                     lo, hi = STATE_BOUNDS[state_name]
+                    if np is not None:
+                        try:
+                            arr = np.asarray(grid, dtype=float)
+                            if arr.size:
+                                nonfinite = ~np.isfinite(arr)
+                                if np.any(nonfinite):
+                                    bad_val = float(arr[nonfinite][0])
+                                    raise RuntimeError(
+                                        f"REGRESSION: {state_name} value {bad_val} outside "
+                                        f"bounds [{lo}, {hi}] after invariant enforcement"
+                                    )
+                                out_of_bounds = (arr < (lo - 0.001)) | (arr > (hi + 0.001))
+                                if np.any(out_of_bounds):
+                                    bad_val = float(arr[out_of_bounds][0])
+                                    raise RuntimeError(
+                                        f"REGRESSION: {state_name} value {bad_val} outside "
+                                        f"bounds [{lo}, {hi}] after invariant enforcement"
+                                    )
+                            continue
+                        except (TypeError, ValueError):
+                            pass
                     for row in grid:
                         for val in row:
                             if not (lo - 0.001 <= val <= hi + 0.001):
@@ -1845,35 +1866,58 @@ class ASMAEEngine:
 
         max_r = 0
         max_c = 0
-        for mz_id in mz_data:
-            parts = str(mz_id).split("_")
-            if len(parts) >= 3:
-                try:
-                    r = int(parts[1])
-                    c = int(parts[2])
-                    if r >= 0 and c >= 0:
-                        max_r = max(max_r, r)
-                        max_c = max(max_c, c)
-                except ValueError:
-                    pass
-
-        n_rows = max_r + 1
-        n_cols = max_c + 1
-
-        grid: List[List[Optional[float]]] = [[None] * n_cols for _ in range(n_rows)]
+        parsed_rows: List[int] = []
+        parsed_cols: List[int] = []
+        parsed_vals: List[Any] = []
+        all_finite_float = True
         for mz_id, val in mz_data.items():
             parts = str(mz_id).split("_")
             if len(parts) >= 3:
                 try:
                     r = int(parts[1])
                     c = int(parts[2])
-                    if r < 0 or c < 0 or r >= n_rows or c >= n_cols:
-                        continue
-                    if val is None:
-                        grid[r][c] = None
-                    else:
-                        fval = float(val)
-                        grid[r][c] = fval if math.isfinite(fval) else None
+                    if r >= 0 and c >= 0:
+                        if r > max_r:
+                            max_r = r
+                        if c > max_c:
+                            max_c = c
+                        parsed_rows.append(r)
+                        parsed_cols.append(c)
+                        parsed_vals.append(val)
+                        if val is None:
+                            all_finite_float = False
+                except ValueError:
+                    pass
+
+        n_rows = max_r + 1
+        n_cols = max_c + 1
+
+        if (
+            np is not None
+            and parsed_vals
+            and all_finite_float
+            and len(parsed_vals) == n_rows * n_cols
+        ):
+            try:
+                val_arr = np.asarray(parsed_vals, dtype=float)
+                if np.all(np.isfinite(val_arr)):
+                    grid_arr = np.empty((n_rows, n_cols), dtype=float)
+                    grid_arr[
+                        np.asarray(parsed_rows, dtype=np.intp),
+                        np.asarray(parsed_cols, dtype=np.intp),
+                    ] = val_arr
+                    return grid_arr.tolist()
+            except (TypeError, ValueError):
+                pass
+
+        grid: List[List[Optional[float]]] = [[None] * n_cols for _ in range(n_rows)]
+        for r, c, val in zip(parsed_rows, parsed_cols, parsed_vals):
+            if val is None:
+                grid[r][c] = None
+            else:
+                try:
+                    fval = float(val)
+                    grid[r][c] = fval if math.isfinite(fval) else None
                 except (ValueError, TypeError):
                     pass
         return grid
@@ -1992,46 +2036,102 @@ class ASMAEEngine:
                     "stem_density": 50.0,
                     "yield_potential": 1.0,
                 }
+                state_names_lower = {s.lower() for s in STATE_NAMES}
                 valid_keys = [
                     k for k in uncertainty_maps.keys()
-                    if (k in STATE_NAMES or k.lower() in [s.lower() for s in STATE_NAMES])
+                    if (k in STATE_NAMES or k.lower() in state_names_lower)
                     and grid_matches(uncertainty_maps.get(k))
                 ]
                 if valid_keys:
                     sample_grid = uncertainty_maps[valid_keys[0]]
                     H_grid = len(sample_grid)
                     W_grid = len(sample_grid[0]) if H_grid > 0 else 0
-                    overall_unc = [[None for _ in range(W_grid)] for _ in range(H_grid)]
-                    for r in range(H_grid):
-                        for c in range(W_grid):
-                            valid_norm_uncs = []
-                            for k in valid_keys:
-                                val = uncertainty_maps[k][r][c]
-                                if val is not None:
-                                    try:
-                                        fval = float(val)
-                                        if math.isfinite(fval):
-                                            scale = STATE_SIGMA_SCALE.get(k, STATE_SIGMA_SCALE.get(k.lower(), 1.0))
-                                            valid_norm_uncs.append(min(1.0, max(0.0, fval / scale)))
-                                    except (ValueError, TypeError):
-                                        pass
-                            if valid_norm_uncs:
-                                overall_unc[r][c] = float(sum(valid_norm_uncs) / len(valid_norm_uncs))
+                    vectorized_unc_done = False
+                    if np is not None and H_grid > 0 and W_grid > 0:
+                        try:
+                            scales = np.asarray(
+                                [STATE_SIGMA_SCALE.get(k, STATE_SIGMA_SCALE.get(k.lower(), 1.0)) for k in valid_keys],
+                                dtype=float,
+                            )
+                            unc_stack = np.stack(
+                                [np.asarray(uncertainty_maps[k], dtype=float) for k in valid_keys],
+                                axis=0,
+                            )
+                            finite_mask = np.isfinite(unc_stack)
+                            norm_stack = np.where(
+                                finite_mask,
+                                np.clip(unc_stack / scales[:, None, None], 0.0, 1.0),
+                                0.0,
+                            )
+                            valid_counts = np.sum(finite_mask, axis=0)
+                            has_valid = valid_counts > 0
+                            safe_counts = np.where(has_valid, valid_counts, 1)
+                            overall_unc_arr = np.where(
+                                has_valid,
+                                np.sum(norm_stack, axis=0) / safe_counts,
+                                np.nan,
+                            )
+                            if np.all(has_valid):
+                                uncertainty_maps["ASMAE_UNCERTAINTY"] = overall_unc_arr.tolist()
                             else:
-                                overall_unc[r][c] = None
-                    uncertainty_maps["ASMAE_UNCERTAINTY"] = overall_unc
+                                unc_obj = overall_unc_arr.astype(object)
+                                unc_obj[~has_valid] = None
+                                uncertainty_maps["ASMAE_UNCERTAINTY"] = unc_obj.tolist()
+                            vectorized_unc_done = True
+                        except (TypeError, ValueError):
+                            vectorized_unc_done = False
+
+                    if not vectorized_unc_done:
+                        overall_unc = [[None for _ in range(W_grid)] for _ in range(H_grid)]
+                        for r in range(H_grid):
+                            for c in range(W_grid):
+                                valid_norm_uncs = []
+                                for k in valid_keys:
+                                    val = uncertainty_maps[k][r][c]
+                                    if val is not None:
+                                        try:
+                                            fval = float(val)
+                                            if math.isfinite(fval):
+                                                scale = STATE_SIGMA_SCALE.get(k, STATE_SIGMA_SCALE.get(k.lower(), 1.0))
+                                                valid_norm_uncs.append(min(1.0, max(0.0, fval / scale)))
+                                        except (ValueError, TypeError):
+                                            pass
+                                if valid_norm_uncs:
+                                    overall_unc[r][c] = float(sum(valid_norm_uncs) / len(valid_norm_uncs))
+                                else:
+                                    overall_unc[r][c] = None
+                        uncertainty_maps["ASMAE_UNCERTAINTY"] = overall_unc
 
             confidence_maps = dict(state_result.get("confidence_maps", {}))
             # Compute and append overall_conf preserving missingness
             if "ASMAE_UNCERTAINTY" in uncertainty_maps:
-                overall_conf = [
-                    [
-                        max(0.0, min(1.0, 1.0 - float(val))) if (val is not None and math.isfinite(float(val))) else None
-                        for val in row
+                if np is not None:
+                    try:
+                        unc_arr = np.asarray(uncertainty_maps["ASMAE_UNCERTAINTY"], dtype=float)
+                        finite_u = np.isfinite(unc_arr)
+                        conf_arr = np.where(finite_u, np.clip(1.0 - unc_arr, 0.0, 1.0), np.nan)
+                        if np.all(finite_u):
+                            confidence_maps["ASMAE_POSTERIOR_CONCENTRATION"] = conf_arr.tolist()
+                        else:
+                            conf_obj = conf_arr.astype(object)
+                            conf_obj[~finite_u] = None
+                            confidence_maps["ASMAE_POSTERIOR_CONCENTRATION"] = conf_obj.tolist()
+                    except (TypeError, ValueError):
+                        confidence_maps["ASMAE_POSTERIOR_CONCENTRATION"] = [
+                            [
+                                max(0.0, min(1.0, 1.0 - float(val))) if (val is not None and math.isfinite(float(val))) else None
+                                for val in row
+                            ]
+                            for row in uncertainty_maps["ASMAE_UNCERTAINTY"]
+                        ]
+                else:
+                    confidence_maps["ASMAE_POSTERIOR_CONCENTRATION"] = [
+                        [
+                            max(0.0, min(1.0, 1.0 - float(val))) if (val is not None and math.isfinite(float(val))) else None
+                            for val in row
+                        ]
+                        for row in uncertainty_maps["ASMAE_UNCERTAINTY"]
                     ]
-                    for row in uncertainty_maps["ASMAE_UNCERTAINTY"]
-                ]
-                confidence_maps["ASMAE_POSTERIOR_CONCENTRATION"] = overall_conf
 
             # Compile retrovalidation score map
             retro_pm = retro_result.get("per_microzone", {})
@@ -2137,32 +2237,39 @@ class ASMAEEngine:
 
                 # 1. ASMAE_ARCHIVE_SUPPORT
                 # BC.10.13 P0c: absent retrovalidation/uncertainty → weight-zero (0.0), not optimistic constant.
-                archive_support_grid = [[0.0] * W_grid for _ in range(H_grid)]
-                _has_retro = grid_matches(retrovalidation_maps.get("ASMAE_RETROVALIDATION_SCORE"))
-                _has_bma = grid_matches(bma_maps.get("ASMAE_BMA_DISAGREEMENT"))
-                _has_unc = grid_matches(uncertainty_maps.get("ASMAE_UNCERTAINTY"))
-                for r in range(H_grid):
-                    for c in range(W_grid):
-                        retro_val = grid_cell(retrovalidation_maps, "ASMAE_RETROVALIDATION_SCORE", r, c)
-                        bma_dis = grid_cell(bma_maps, "ASMAE_BMA_DISAGREEMENT", r, c)
-                        unc = grid_cell(uncertainty_maps, "ASMAE_UNCERTAINTY", r, c)
+                retro_grid = retrovalidation_maps.get("ASMAE_RETROVALIDATION_SCORE")
+                bma_grid = bma_maps.get("ASMAE_BMA_DISAGREEMENT")
+                unc_grid = uncertainty_maps.get("ASMAE_UNCERTAINTY")
+                _has_retro = grid_matches(retro_grid)
+                _has_bma = grid_matches(bma_grid)
+                _has_unc = grid_matches(unc_grid)
 
-                        # When retrovalidation is absent, archive support is 0 — not fabricated.
-                        if retro_val is None or bma_dis is None or unc is None:
-                            archive_support_grid[r][c] = 0.0
-                            continue
+                optical_factor = min(1.0, optical_val / max(req_optical, 1))
+                sar_factor = min(1.0, sar_val / max(req_sar, 1)) if (has_s1 and req_sar > 0) else 1.0
+                span_factor = min(1.0, span_val / max(req_span, 1))
+                scene_factor = min(1.0, scene_count_val / max(req_scene_count, 1))
+                base_support = (scene_factor * 0.4 + optical_factor * 0.3 + span_factor * 0.3) * sar_factor
 
-                        bma_dis = bma_dis if bma_dis is not None else 0.0   # no disagreement data → assume neutral
-                        unc = unc if unc is not None else 0.0                # no uncertainty data → assume neutral
-
-                        optical_factor = min(1.0, optical_val / max(req_optical, 1))
-                        sar_factor = min(1.0, sar_val / max(req_sar, 1)) if (has_s1 and req_sar > 0) else 1.0
-                        span_factor = min(1.0, span_val / max(req_span, 1))
-                        scene_factor = min(1.0, scene_count_val / max(req_scene_count, 1))
-
-                        base_support = (scene_factor * 0.4 + optical_factor * 0.3 + span_factor * 0.3) * sar_factor
-                        cell_variation = retro_val * (1.0 - unc) * (1.0 - bma_dis)
-                        archive_support_grid[r][c] = float(max(0.0, min(1.0, base_support * cell_variation)))
+                if not (_has_retro and _has_bma and _has_unc):
+                    archive_support_grid = [[0.0] * W_grid for _ in range(H_grid)]
+                elif np is not None:
+                    r_arr = np.asarray(retro_grid, dtype=float)
+                    b_arr = np.asarray(bma_grid, dtype=float)
+                    u_arr = np.asarray(unc_grid, dtype=float)
+                    valid_a = np.isfinite(r_arr) & np.isfinite(b_arr) & np.isfinite(u_arr)
+                    cell_var = base_support * r_arr * (1.0 - u_arr) * (1.0 - b_arr)
+                    archive_support_grid = np.where(valid_a, np.clip(cell_var, 0.0, 1.0), 0.0).tolist()
+                else:
+                    archive_support_grid = [[0.0] * W_grid for _ in range(H_grid)]
+                    for r in range(H_grid):
+                        for c in range(W_grid):
+                            retro_val = retro_grid[r][c]
+                            bma_dis = bma_grid[r][c]
+                            unc = unc_grid[r][c]
+                            if retro_val is None or bma_dis is None or unc is None:
+                                continue
+                            cell_variation = retro_val * (1.0 - unc) * (1.0 - bma_dis)
+                            archive_support_grid[r][c] = float(max(0.0, min(1.0, base_support * cell_variation)))
                 confidence_maps["ASMAE_ARCHIVE_SUPPORT"] = archive_support_grid
 
                 # 2. ASMAE_ML_AGREEMENT
@@ -2175,44 +2282,65 @@ class ASMAEEngine:
                 # BC.10.13 P0c: absent confidence → 0.0 weight, not 0.85. Absent uncertainty → neutral 0.0.
                 enkf_mode_val = state_result.get("enkf_mode")
                 enkf_active = (enkf_mode_val == "ht_per_pixel")
-                enkf_support_grid = [[0.0] * W_grid for _ in range(H_grid)]
-                _has_conf = ("ASMAE_POSTERIOR_CONCENTRATION" in confidence_maps
-                             and confidence_maps["ASMAE_POSTERIOR_CONCENTRATION"] is not None)
-                _has_unc2 = ("ASMAE_UNCERTAINTY" in uncertainty_maps
-                             and uncertainty_maps["ASMAE_UNCERTAINTY"] is not None)
-                for r in range(H_grid):
-                    for c in range(W_grid):
-                        conf = (confidence_maps["ASMAE_POSTERIOR_CONCENTRATION"][r][c]
-                                if _has_conf else None)
-                        unc = (uncertainty_maps["ASMAE_UNCERTAINTY"][r][c]
-                               if _has_unc2 else None)
-                        # When confidence is absent, EnKF support is 0 — not fabricated.
-                        if conf is None:
-                            enkf_support_grid[r][c] = 0.0
-                            continue
-                        unc = unc if unc is not None else 0.0  # no uncertainty → neutral
-                        base_val = 0.95 if enkf_active else 0.50
-                        enkf_support_grid[r][c] = float(max(0.0, min(1.0, base_val * conf * (1.0 - unc))))
+                conf_grid = confidence_maps.get("ASMAE_POSTERIOR_CONCENTRATION")
+                _has_conf = conf_grid is not None
+                _has_unc2 = unc_grid is not None
+                base_enkf = 0.95 if enkf_active else 0.50
+                if not _has_conf:
+                    enkf_support_grid = [[0.0] * W_grid for _ in range(H_grid)]
+                elif np is not None:
+                    c_arr = np.asarray(conf_grid, dtype=float)
+                    if _has_unc2:
+                        u_arr2 = np.asarray(unc_grid, dtype=float)
+                        u_eff = np.where(np.isfinite(u_arr2), u_arr2, 0.0)
+                    else:
+                        u_eff = 0.0
+                    enkf_support_grid = np.where(
+                        np.isfinite(c_arr),
+                        np.clip(base_enkf * c_arr * (1.0 - u_eff), 0.0, 1.0),
+                        0.0,
+                    ).tolist()
+                else:
+                    enkf_support_grid = [[0.0] * W_grid for _ in range(H_grid)]
+                    for r in range(H_grid):
+                        for c in range(W_grid):
+                            conf = conf_grid[r][c]
+                            if conf is None:
+                                continue
+                            unc = (unc_grid[r][c] if _has_unc2 else None)
+                            unc = unc if unc is not None else 0.0
+                            enkf_support_grid[r][c] = float(max(0.0, min(1.0, base_enkf * conf * (1.0 - unc))))
                 retrovalidation_maps["ASMAE_ENKF_SUPPORT"] = enkf_support_grid
 
                 # 4. ASMAE_RADIOMETRIC_SUPPORT
                 # BC.10.13 P0c: absent retrovalidation → 0.0 weight, not 0.85.
                 rad_mode_val = diagnostics.get("radiometric_mode")
                 rad_active = (rad_mode_val == "ht_per_pixel")
-                rad_support_grid = [[0.0] * W_grid for _ in range(H_grid)]
-                for r in range(H_grid):
-                    for c in range(W_grid):
-                        retro_val = (retrovalidation_maps["ASMAE_RETROVALIDATION_SCORE"][r][c]
-                                     if _has_retro else None)
-                        unc = (uncertainty_maps["ASMAE_UNCERTAINTY"][r][c]
-                               if _has_unc else None)
-                        # Absent retrovalidation → radiometric support is 0.
-                        if retro_val is None:
-                            rad_support_grid[r][c] = 0.0
-                            continue
-                        unc = unc if unc is not None else 0.0  # no uncertainty → neutral
-                        base_val = 0.92 if rad_active else 0.40
-                        rad_support_grid[r][c] = float(max(0.0, min(1.0, base_val * retro_val * (1.0 - unc))))
+                base_rad = 0.92 if rad_active else 0.40
+                if not _has_retro:
+                    rad_support_grid = [[0.0] * W_grid for _ in range(H_grid)]
+                elif np is not None:
+                    r_arr2 = np.asarray(retro_grid, dtype=float)
+                    if _has_unc:
+                        u_arr3 = np.asarray(unc_grid, dtype=float)
+                        u_eff3 = np.where(np.isfinite(u_arr3), u_arr3, 0.0)
+                    else:
+                        u_eff3 = 0.0
+                    rad_support_grid = np.where(
+                        np.isfinite(r_arr2),
+                        np.clip(base_rad * r_arr2 * (1.0 - u_eff3), 0.0, 1.0),
+                        0.0,
+                    ).tolist()
+                else:
+                    rad_support_grid = [[0.0] * W_grid for _ in range(H_grid)]
+                    for r in range(H_grid):
+                        for c in range(W_grid):
+                            retro_val = retro_grid[r][c]
+                            if retro_val is None:
+                                continue
+                            unc = (unc_grid[r][c] if _has_unc else None)
+                            unc = unc if unc is not None else 0.0
+                            rad_support_grid[r][c] = float(max(0.0, min(1.0, base_rad * retro_val * (1.0 - unc))))
                 retrovalidation_maps["ASMAE_RADIOMETRIC_SUPPORT"] = rad_support_grid
 
                 # Build resolution evidence (BC.10.17 P2.1)
@@ -2479,11 +2607,23 @@ class ASMAEEngine:
                     except (ValueError, TypeError):
                         return False
 
+                vigor_grid = raster_maps.get("vigor")
+                cw_grid = raster_maps.get("canopy_water")
+                retro_score_grid = retrovalidation_maps.get("ASMAE_RETROVALIDATION_SCORE")
+                if not grid_matches(retro_score_grid):
+                    retro_score_grid = None
+                bma_dis_grid = bma_maps.get("ASMAE_BMA_DISAGREEMENT")
+                if not grid_matches(bma_dis_grid):
+                    bma_dis_grid = None
+                unc_score_grid = uncertainty_maps.get("ASMAE_UNCERTAINTY")
+                if not grid_matches(unc_score_grid):
+                    unc_score_grid = None
+
                 for r in range(target_h):
                     for c in range(target_w):
                         # 1. Inside valid plot geometry
-                        val_vigor = raster_maps["vigor"][r][c] if "vigor" in raster_maps else None
-                        val_cw = raster_maps["canopy_water"][r][c] if "canopy_water" in raster_maps else None
+                        val_vigor = vigor_grid[r][c] if vigor_grid is not None else None
+                        val_cw = cw_grid[r][c] if cw_grid is not None else None
 
                         if not (is_valid_float(val_vigor) or is_valid_float(val_cw)):
                             approval_reasons_by_cell[r][c].append("outside_plot_geometry")
@@ -2499,18 +2639,18 @@ class ASMAEEngine:
                         if diagnostics.get("radiometric_mode") != "ht_per_pixel":
                             physics_rejections.append("radiometric_mode_not_ht_per_pixel")
 
-                        retro_score_cell = grid_cell(retrovalidation_maps, "ASMAE_RETROVALIDATION_SCORE", r, c, 0.0)
+                        retro_score_cell = retro_score_grid[r][c] if retro_score_grid is not None else 0.0
                         physics_rejections_1m = []
                         if not is_valid_float(retro_score_cell) or retro_score_cell < 0.50:
                             physics_rejections.append(f"retro_score_low:{retro_score_cell}")
                         elif retro_score_cell < RETRO_SCORE_1M_ADVISORY:
                             physics_rejections_1m.append(f"retro_score_sub_1m:{retro_score_cell}")
 
-                        bma_dis_cell = grid_cell(bma_maps, "ASMAE_BMA_DISAGREEMENT", r, c, 0.0)
+                        bma_dis_cell = bma_dis_grid[r][c] if bma_dis_grid is not None else 0.0
                         if not is_valid_float(bma_dis_cell) or bma_dis_cell > 0.20:
                             physics_rejections.append(f"bma_disagreement_high:{bma_dis_cell}")
 
-                        unc_cell = grid_cell(uncertainty_maps, "ASMAE_UNCERTAINTY", r, c, 1.0)
+                        unc_cell = unc_score_grid[r][c] if unc_score_grid is not None else 1.0
                         if not is_valid_float(unc_cell) or unc_cell > 0.25:
                             physics_rejections.append(f"uncertainty_high:{unc_cell}")
 
@@ -2578,10 +2718,16 @@ class ASMAEEngine:
                 diagnostics["one_meter_physics_coverage_pct"] = model_assisted_2_5m_coverage_pct
 
                 # Emit float representations of these masks plus effective_resolution_map in raster_maps
-                raster_maps["ASMAE_1M_ADVISORY_MASK"] = [[1.0 if one_meter_advisory_mask[rr][cc] else 0.0 for cc in range(target_w)] for rr in range(target_h)]
-                raster_maps["ASMAE_1M_CERTIFIED_MASK"] = [[1.0 if one_meter_certified_mask[rr][cc] else 0.0 for cc in range(target_w)] for rr in range(target_h)]
-                raster_maps["ASMAE_2_5M_MODEL_ASSISTED_MASK"] = [[1.0 if model_assisted_2_5m_mask[rr][cc] else 0.0 for cc in range(target_w)] for rr in range(target_h)]
-                raster_maps["ASMAE_5M_GENERALIZED_MASK"] = [[1.0 if generalized_5m_mask[rr][cc] else 0.0 for cc in range(target_w)] for rr in range(target_h)]
+                if np is not None:
+                    raster_maps["ASMAE_1M_ADVISORY_MASK"] = np.asarray(one_meter_advisory_mask, dtype=float).tolist()
+                    raster_maps["ASMAE_1M_CERTIFIED_MASK"] = np.asarray(one_meter_certified_mask, dtype=float).tolist()
+                    raster_maps["ASMAE_2_5M_MODEL_ASSISTED_MASK"] = np.asarray(model_assisted_2_5m_mask, dtype=float).tolist()
+                    raster_maps["ASMAE_5M_GENERALIZED_MASK"] = np.asarray(generalized_5m_mask, dtype=float).tolist()
+                else:
+                    raster_maps["ASMAE_1M_ADVISORY_MASK"] = [[1.0 if one_meter_advisory_mask[rr][cc] else 0.0 for cc in range(target_w)] for rr in range(target_h)]
+                    raster_maps["ASMAE_1M_CERTIFIED_MASK"] = [[1.0 if one_meter_certified_mask[rr][cc] else 0.0 for cc in range(target_w)] for rr in range(target_h)]
+                    raster_maps["ASMAE_2_5M_MODEL_ASSISTED_MASK"] = [[1.0 if model_assisted_2_5m_mask[rr][cc] else 0.0 for cc in range(target_w)] for rr in range(target_h)]
+                    raster_maps["ASMAE_5M_GENERALIZED_MASK"] = [[1.0 if generalized_5m_mask[rr][cc] else 0.0 for cc in range(target_w)] for rr in range(target_h)]
                 raster_maps["ASMAE_EFFECTIVE_RESOLUTION_MAP"] = effective_resolution_map
 
                 # Emit support/diagnostic surfaces in raster_maps (only valid 2D grids)
@@ -3370,41 +3516,66 @@ class ASMAEEngine:
         from .config import N_STATES
         max_r = 0
         max_c = 0
-        for mz_id in mz_data:
+        parsed_rows: List[int] = []
+        parsed_cols: List[int] = []
+        parsed_vecs: List[Any] = []
+        all_uniform = True
+        for mz_id, state_vec in mz_data.items():
             parts = str(mz_id).split("_")
             if len(parts) >= 3:
                 try:
                     r = int(parts[1])
                     c = int(parts[2])
                     if r >= 0 and c >= 0:
-                        max_r = max(max_r, r)
-                        max_c = max(max_c, c)
+                        if r > max_r:
+                            max_r = r
+                        if c > max_c:
+                            max_c = c
+                        parsed_rows.append(r)
+                        parsed_cols.append(c)
+                        parsed_vecs.append(state_vec)
+                        if not (isinstance(state_vec, (list, tuple)) and len(state_vec) == N_STATES):
+                            all_uniform = False
                 except ValueError:
                     pass
 
         n_rows = max_r + 1
         n_cols = max_c + 1
 
+        if (
+            np is not None
+            and all_uniform
+            and parsed_vecs
+            and len(parsed_vecs) == n_rows * n_cols
+        ):
+            try:
+                vec_arr = np.asarray(parsed_vecs, dtype=float)
+                if vec_arr.ndim == 2 and vec_arr.shape == (len(parsed_vecs), N_STATES) and np.all(np.isfinite(vec_arr)):
+                    grid_cube = np.empty((N_STATES, n_rows, n_cols), dtype=float)
+                    r_idx = np.asarray(parsed_rows, dtype=np.intp)
+                    c_idx = np.asarray(parsed_cols, dtype=np.intp)
+                    grid_cube[:, r_idx, c_idx] = vec_arr.T
+                    return {
+                        name: grid_cube[s_idx].tolist()
+                        for s_idx, name in enumerate(STATE_NAMES)
+                    }
+            except (TypeError, ValueError):
+                pass
+
         result = {}
         for s_idx, name in enumerate(STATE_NAMES):
-            grid = [[None] * n_cols for _ in range(n_rows)]
-            for mz_id, state_vec in mz_data.items():
-                parts = str(mz_id).split("_")
-                if len(parts) >= 3:
-                    try:
-                        r = int(parts[1])
-                        c = int(parts[2])
-                        if r < 0 or c < 0 or r >= n_rows or c >= n_cols:
-                            continue
-                        if isinstance(state_vec, (list, tuple)) and s_idx < len(state_vec):
-                            val = state_vec[s_idx]
-                            if val is not None:
-                                fval = float(val)
-                                grid[r][c] = fval if math.isfinite(fval) else None
-                            else:
-                                grid[r][c] = None
-                    except (ValueError, TypeError, IndexError):
-                        pass
+            grid: List[List[Optional[float]]] = [[None] * n_cols for _ in range(n_rows)]
+            for r, c, state_vec in zip(parsed_rows, parsed_cols, parsed_vecs):
+                if isinstance(state_vec, (list, tuple)) and s_idx < len(state_vec):
+                    val = state_vec[s_idx]
+                    if val is not None:
+                        try:
+                            fval = float(val)
+                            grid[r][c] = fval if math.isfinite(fval) else None
+                        except (ValueError, TypeError):
+                            pass
+                    else:
+                        grid[r][c] = None
             result[name] = grid
 
         return result

@@ -188,7 +188,10 @@ def _enforce_ht_per_pixel(
     """
     from ..observation.pixel_extraction import extract_pixel_observations
     from ..observation.index_state_mapping import INDEX_STATE_REGISTRY
-    from ..config import STATE_NAMES
+    from ..observation.s2_forward_model import FORWARD_MODELS
+    from ..observation.s1_sar_model import SAR_FORWARD_MODELS
+    from ..assimilation.filter import _predict_observation_array
+    from ..config import N_STATES, STATE_NAMES
 
     results: Dict[str, Dict[str, Any]] = {}
     check_ledger: List[Dict[str, Any]] = []
@@ -237,6 +240,28 @@ def _enforce_ht_per_pixel(
         # V79B: Per-pixel observation extraction
         pixel_obs = extract_pixel_observations(scene)
 
+        node_missing = False
+        state_matrix = None
+        state_matrix_finite = False
+        if not snapshot_missing and scene_state_estimates is not None:
+            try:
+                import numpy as np
+                state_rows = [scene_state_estimates[nid] for nid in node_ids]
+                if state_rows:
+                    state_matrix = np.asarray(state_rows, dtype=float)
+                    state_matrix_finite = bool(
+                        state_matrix.ndim == 2
+                        and state_matrix.shape[1] >= N_STATES
+                        and np.all(np.isfinite(state_matrix))
+                    )
+                else:
+                    state_matrix = np.empty((0, N_STATES), dtype=float)
+                    state_matrix_finite = True
+            except KeyError:
+                node_missing = True
+            except (TypeError, ValueError, ImportError):
+                state_matrix = None
+
         for obs_name, pix_obs in pixel_obs.items():
             forward_fn = all_forward.get(obs_name)
             if forward_fn is None:
@@ -256,64 +281,71 @@ def _enforce_ht_per_pixel(
                 actual_method = "ht_missing_state_snapshot"
                 observation_source = "none"
                 rejection_reason = f"timeline_snapshot_missing_for_scene_{scene_id}"
+            elif node_missing:
+                actual_method = "ht_missing_node_state"
+                observation_source = "none"
+                rejection_reason = f"snapshot_missing_microzone_state_in_scene_{scene_id}"
             else:
-                # Compute h(x̂_t) per microzone using estimated state at time t
-                h_vector = []
-                node_missing = False
-                for nid in node_ids:
-                    if nid not in scene_state_estimates:
-                        node_missing = True
-                        break
-                    h_vector.append(forward_fn(scene_state_estimates[nid]))
+                try:
+                    import numpy as np
+                    sensor = (
+                        "S1" if obs_name in SAR_FORWARD_MODELS
+                        else ("S2" if obs_name in FORWARD_MODELS else "")
+                    )
+                    is_canonical = (
+                        (sensor == "S1" and forward_fn is SAR_FORWARD_MODELS.get(obs_name))
+                        or (sensor == "S2" and forward_fn is FORWARD_MODELS.get(obs_name))
+                    )
+                    h_vec = None
+                    if is_canonical and state_matrix is not None and state_matrix_finite:
+                        h_vec = _predict_observation_array(obs_name, state_matrix, sensor)
+                    if h_vec is None:
+                        h_vec = np.asarray(
+                            [forward_fn(scene_state_estimates[nid]) for nid in node_ids],
+                            dtype=float,
+                        )
+                    else:
+                        h_vec = np.asarray(h_vec, dtype=float)
 
-                if node_missing:
-                    actual_method = "ht_missing_node_state"
-                    observation_source = "none"
-                    rejection_reason = f"snapshot_missing_microzone_state_in_scene_{scene_id}"
-                else:
-                    try:
-                        import numpy as np
-                        h_vec = np.asarray(h_vector, dtype=float)
-
-                        if h_matrix.shape[1] != len(h_vector):
-                            actual_method = "ht_shape_mismatch"
-                            observation_source = "none"
-                            rejection_reason = "operator_columns_do_not_match_state_graph"
-                        elif not pix_obs.is_per_pixel:
-                            actual_method = "ht_scalar_observation_unsupported"
-                            observation_source = "scalar_mean"
-                            rejection_reason = "pixel_level_observation_required"
+                    if h_matrix.shape[1] != int(h_vec.size):
+                        actual_method = "ht_shape_mismatch"
+                        observation_source = "none"
+                        rejection_reason = "operator_columns_do_not_match_state_graph"
+                    elif not pix_obs.is_per_pixel:
+                        actual_method = "ht_scalar_observation_unsupported"
+                        observation_source = "scalar_mean"
+                        rejection_reason = "pixel_level_observation_required"
+                    else:
+                        y_pred = np.asarray(h_matrix @ h_vec, dtype=float).reshape(-1)
+                        n_pixels = int(y_pred.size)
+                        if pix_obs.n_pixels != n_pixels:
+                            actual_method = "ht_support_mismatch"
+                            observation_source = "misaligned_per_pixel"
+                            rejection_reason = (
+                                f"observation_pixels={pix_obs.n_pixels},"
+                                f"operator_rows={n_pixels}"
+                            )
                         else:
-                            y_pred = np.asarray(h_matrix @ h_vec, dtype=float).reshape(-1)
-                            n_pixels = int(y_pred.size)
-                            if pix_obs.n_pixels != n_pixels:
-                                actual_method = "ht_support_mismatch"
-                                observation_source = "misaligned_per_pixel"
-                                rejection_reason = (
-                                    f"observation_pixels={pix_obs.n_pixels},"
-                                    f"operator_rows={n_pixels}"
-                                )
+                            y_obs = np.asarray(pix_obs.values, dtype=float).reshape(-1)
+                            valid_mask = np.asarray(
+                                pix_obs.valid_mask, dtype=bool,
+                            ).reshape(-1)
+                            valid_mask &= np.isfinite(y_obs) & np.isfinite(y_pred)
+                            n_valid_pixels = int(np.count_nonzero(valid_mask))
+                            if n_valid_pixels == 0:
+                                actual_method = "ht_no_valid_support"
+                                rejection_reason = "no_finite_shared_pixel_support"
                             else:
-                                y_obs = np.asarray(pix_obs.values, dtype=float).reshape(-1)
-                                valid_mask = np.asarray(
-                                    pix_obs.valid_mask, dtype=bool,
-                                ).reshape(-1)
-                                valid_mask &= np.isfinite(y_obs) & np.isfinite(y_pred)
-                                n_valid_pixels = int(np.count_nonzero(valid_mask))
-                                if n_valid_pixels == 0:
-                                    actual_method = "ht_no_valid_support"
-                                    rejection_reason = "no_finite_shared_pixel_support"
-                                else:
-                                    residual = y_pred[valid_mask] - y_obs[valid_mask]
-                                    rmse = float(np.sqrt(np.mean(residual ** 2)))
-                    except ImportError:
-                        actual_method = "ht_runtime_unavailable"
-                        observation_source = "none"
-                        rejection_reason = "numpy_unavailable"
-                    except Exception as exc:
-                        actual_method = "ht_projection_failed"
-                        observation_source = "none"
-                        rejection_reason = f"{type(exc).__name__}:{exc}"
+                                residual = y_pred[valid_mask] - y_obs[valid_mask]
+                                rmse = float(np.sqrt(np.mean(residual ** 2)))
+                except ImportError:
+                    actual_method = "ht_runtime_unavailable"
+                    observation_source = "none"
+                    rejection_reason = "numpy_unavailable"
+                except Exception as exc:
+                    actual_method = "ht_projection_failed"
+                    observation_source = "none"
+                    rejection_reason = f"{type(exc).__name__}:{exc}"
 
             # Determine per-observation status
             is_primary = obs_name in PRIMARY_OBSERVATIONS
@@ -419,7 +451,10 @@ def _enforce_proxy_average(
 ) -> Dict[str, Any]:
     """Proxy average check (no Hₜ). Cannot pass for scientific purposes."""
     from ..observation.index_state_mapping import INDEX_STATE_REGISTRY
-    from ..config import STATE_NAMES
+    from ..observation.s2_forward_model import FORWARD_MODELS
+    from ..observation.s1_sar_model import SAR_FORWARD_MODELS
+    from ..assimilation.filter import _predict_observation_array
+    from ..config import N_STATES, STATE_NAMES
 
     results: Dict[str, Dict[str, Any]] = {}
     actions: List[str] = []
@@ -427,6 +462,20 @@ def _enforce_proxy_average(
     n_primary_rejected = 0
     blocked_states: set[str] = set()
     blocked_observations: set[str] = set()
+
+    state_matrix = None
+    state_matrix_finite = False
+    if state_estimates:
+        try:
+            import numpy as np
+            state_matrix = np.asarray(list(state_estimates.values()), dtype=float)
+            state_matrix_finite = bool(
+                state_matrix.ndim == 2
+                and state_matrix.shape[1] >= N_STATES
+                and np.all(np.isfinite(state_matrix))
+            )
+        except (TypeError, ValueError, ImportError):
+            state_matrix = None
 
     for obs_name, obs_value in observations.items():
         forward_fn = all_forward.get(obs_name)
@@ -437,11 +486,30 @@ def _enforce_proxy_average(
             obs_name, {"pass": 0.15, "reject": 0.30}
         )
 
-        predicted_values = [forward_fn(state) for state in state_estimates.values()]
-        if not predicted_values:
+        if not state_estimates:
             continue
 
-        pred_mean = sum(predicted_values) / len(predicted_values)
+        pred_mean: Optional[float] = None
+        if state_matrix is not None and state_matrix_finite:
+            sensor = (
+                "S1" if obs_name in SAR_FORWARD_MODELS
+                else ("S2" if obs_name in FORWARD_MODELS else "")
+            )
+            is_canonical = (
+                (sensor == "S1" and forward_fn is SAR_FORWARD_MODELS.get(obs_name))
+                or (sensor == "S2" and forward_fn is FORWARD_MODELS.get(obs_name))
+            )
+            if is_canonical:
+                vec = _predict_observation_array(obs_name, state_matrix, sensor)
+                if vec is not None:
+                    import numpy as np
+                    pred_mean = float(np.mean(vec))
+
+        if pred_mean is None:
+            predicted_values = [forward_fn(state) for state in state_estimates.values()]
+            if not predicted_values:
+                continue
+            pred_mean = sum(predicted_values) / len(predicted_values)
         rmse = abs(pred_mean - obs_value)
 
         is_primary = obs_name in PRIMARY_OBSERVATIONS

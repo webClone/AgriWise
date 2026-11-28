@@ -728,15 +728,17 @@ def run_retrovalidation(
 
     # ── Component 3: Temporal plausibility ──────────────────────────
     temporal_score = sum(
-        fold.get('temporal_score', _compute_temporal_plausibility(fold.get('training_timeline', [])))
+        fold['temporal_score'] if 'temporal_score' in fold
+        else _compute_temporal_plausibility(fold.get('training_timeline', []))
         for fold in successful_refits
     ) / len(successful_refits)
 
     # ── Component 4: Spatial agreement ─────────────────────────────
     spatial_score = sum(
-        fold.get('spatial_score', _compute_spatial_agreement(
+        fold['spatial_score'] if 'spatial_score' in fold
+        else _compute_spatial_agreement(
             fold.get('training_state', {}), fold.get('training_graph'),
-        ))
+        )
         for fold in successful_refits
     ) / len(successful_refits)
 
@@ -913,8 +915,12 @@ def _compute_temporal_plausibility(timeline: List[Dict[str, Any]]) -> float:
     """Score elapsed-time-normalized state changes across training events."""
     if not timeline or len(timeline) < 2:
         return 0.5
-    rates: List[float] = []
+    import numpy as np
+
+    rate_chunks: List[np.ndarray] = []
+    scalar_rates: List[float] = []
     previous = timeline[0]
+    target_cols = (0, 3, 4, 5)
     for current in timeline[1:]:
         delta_days = float(current.get('elapsed_days_since_previous_scene', 0.0) or 0.0)
         if delta_days <= 0.0:
@@ -922,17 +928,53 @@ def _compute_temporal_plausibility(timeline: List[Dict[str, Any]]) -> float:
             continue
         before = previous.get('means', {}) or {}
         after = current.get('means', {}) or {}
-        for node_id in set(before) & set(after):
-            left, right = before[node_id], after[node_id]
-            if isinstance(left, list) and isinstance(right, list):
-                for state_index in (0, 3, 4, 5):
-                    if state_index < len(left) and state_index < len(right):
-                        rates.append(abs(float(right[state_index]) - float(left[state_index])) / delta_days)
+        if before and after:
+            used_vec = False
+            try:
+                if list(before.keys()) == list(after.keys()):
+                    left_arr = np.asarray(list(before.values()), dtype=float)
+                    right_arr = np.asarray(list(after.values()), dtype=float)
+                else:
+                    common = [nid for nid in before if nid in after]
+                    if not common:
+                        previous = current
+                        continue
+                    left_arr = np.asarray([before[nid] for nid in common], dtype=float)
+                    right_arr = np.asarray([after[nid] for nid in common], dtype=float)
+                if (
+                    left_arr.ndim == 2
+                    and right_arr.ndim == 2
+                    and left_arr.shape[1] > 5
+                    and right_arr.shape[1] > 5
+                ):
+                    diff = np.abs(
+                        right_arr[:, target_cols] - left_arr[:, target_cols]
+                    ) / delta_days
+                    rate_chunks.append(diff.ravel())
+                    used_vec = True
+            except (TypeError, ValueError):
+                used_vec = False
+
+            if not used_vec:
+                for node_id in set(before) & set(after):
+                    left, right = before[node_id], after[node_id]
+                    if isinstance(left, list) and isinstance(right, list):
+                        for state_index in target_cols:
+                            if state_index < len(left) and state_index < len(right):
+                                scalar_rates.append(
+                                    abs(float(right[state_index]) - float(left[state_index])) / delta_days
+                                )
         previous = current
-    if not rates:
+
+    if scalar_rates:
+        rate_chunks.append(np.asarray(scalar_rates, dtype=float))
+    if not rate_chunks:
         return 0.0
-    rates.sort()
-    p95 = rates[min(len(rates) - 1, int(0.95 * len(rates)))]
+    all_rates = rate_chunks[0] if len(rate_chunks) == 1 else np.concatenate(rate_chunks)
+    if all_rates.size == 0:
+        return 0.0
+    p95_idx = min(int(all_rates.size) - 1, int(0.95 * int(all_rates.size)))
+    p95 = float(np.partition(all_rates, p95_idx)[p95_idx])
     if p95 < 0.03:
         return 0.95
     elif p95 < 0.08:
@@ -946,8 +988,66 @@ def _compute_spatial_agreement(means: Dict[str, Any], graph: Any) -> float:
     """Check neighbor consistency across microzone graph."""
     if not means:
         return 0.0
+    import numpy as np
 
-    # Simple: compute mean pairwise difference for vigor
+    if graph is not None and hasattr(graph, "node_ids_ordered"):
+        node_ids = graph.node_ids_ordered()
+        if list(means.keys()) == node_ids:
+            vigor_arr = np.fromiter(
+                (float(st[0]) if isinstance(st, list) and len(st) > 0 else math.nan for st in means.values()),
+                dtype=float,
+                count=len(node_ids),
+            )
+        else:
+            vigor_arr = np.fromiter(
+                (
+                    float(st[0]) if isinstance((st := means.get(nid)), list) and len(st) > 0 else math.nan
+                    for nid in node_ids
+                ),
+                dtype=float,
+                count=len(node_ids),
+            )
+        if int(np.count_nonzero(np.isfinite(vigor_arr))) < 2:
+            return 0.5
+
+        cached_edges = getattr(graph, "_cached_edge_arrays", None)
+        src_arr = None
+        tgt_arr = None
+        if cached_edges is not None and len(cached_edges) >= 2 and cached_edges[0].size > 0:
+            src_arr, tgt_arr = cached_edges[0], cached_edges[1]
+        elif hasattr(graph, "edges"):
+            edges = graph.edges()
+            if not edges:
+                return 0.5
+            node_pos = {nid: pos for pos, nid in enumerate(node_ids)}
+            srcs: List[int] = []
+            tgts: List[int] = []
+            for edge in edges:
+                s_idx = node_pos.get(getattr(edge, "source", None))
+                t_idx = node_pos.get(getattr(edge, "target", None))
+                if s_idx is not None and t_idx is not None:
+                    srcs.append(s_idx)
+                    tgts.append(t_idx)
+            if srcs:
+                src_arr = np.asarray(srcs, dtype=np.intp)
+                tgt_arr = np.asarray(tgts, dtype=np.intp)
+
+        if src_arr is not None and tgt_arr is not None and src_arr.size > 0:
+            diffs = np.abs(vigor_arr[src_arr] - vigor_arr[tgt_arr])
+            valid = np.isfinite(diffs)
+            if not np.any(valid):
+                return 0.5
+            mean_diff = float(np.mean(diffs[valid]))
+            if mean_diff < 0.05:
+                return 0.95
+            elif mean_diff < 0.15:
+                return 0.7
+            elif mean_diff < 0.3:
+                return 0.4
+            return 0.2
+        return 0.5
+
+    # Fallback for custom/minimal graph objects without node_ids_ordered
     vigor = {}
     for nid, state in means.items():
         if isinstance(state, list) and len(state) > 0:
