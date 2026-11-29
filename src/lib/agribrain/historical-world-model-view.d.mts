@@ -12,11 +12,45 @@ export interface ForecastMapHorizonSummary {
 export interface ContinuousQualificationView {
   passed: boolean;
   status: string | null;
+  qualificationScope: string | null;
   verifiedScoreCount: number;
   effectiveCycles: number;
+  uniqueObservationEvents: number;
+  effectiveIndependentObservations: number;
+  distinctSeasonsEvaluated: number;
+  distinctPlotsEvaluated: number;
   skillVsFrozenPersistence: number | null;
   spatialVerifiedCount: number;
+  byChannel: Record<string, any> | null;
   blockReasons: string[];
+}
+
+export interface GeographicalGridLineageView {
+  crs: string | null;
+  extent: number[] | null;
+  resolutionM: number | null;
+  cellFootprintAreaM2: number | null;
+  gridIdentityHash: string | null;
+  geometryHash: string | null;
+}
+
+export interface InterventionIntelligenceView {
+  evaluatedCount: number;
+  anomalyCount: number;
+  evaluatedInterventions: any[];
+  detectedAnomalies: any[];
+  epistemicDisclaimer: string;
+}
+
+export interface ControlledLearningView {
+  status: string | null;
+  parametersUpdated: boolean;
+  productionPromotionBlocked: boolean;
+  eligibleSampleCount: number;
+  candidateCrps: number | null;
+  baselineCrps: number | null;
+  previousParameterHash: string | null;
+  rollbackAvailable: boolean;
 }
 
 export interface WorldModelV1SummaryView {
@@ -50,6 +84,9 @@ export interface WorldModelV1SummaryView {
   prospectiveLedgerSqliteVerified: boolean;
   prospectiveLedgerWindowCounts: Record<string, number> | null;
   continuousQualification: ContinuousQualificationView | null;
+  geographicalGridLineage: GeographicalGridLineageView | null;
+  interventionIntelligence: InterventionIntelligenceView | null;
+  controlledLearning: ControlledLearningView | null;
   availableForecastMapHorizons: ForecastMapHorizonSummary[];
   causalIntegrityGates: boolean | null;
   causalIntegrityGateDetails: Record<string, boolean> | null;

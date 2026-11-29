@@ -1270,13 +1270,17 @@ def run_historical_intelligence_for_plot(
         res_disk["reconstruction"] = recon_disk
     ledger_root = artifacts_dir / "prospective_forecast_ledger"
     from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import (
-        ImmutableIssuanceError,
         ProspectiveForecastLedger,
     )
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        CanonicalForecastIssuanceService,
+    )
 
-    import sqlite3
-
-    prospective_ledger = ProspectiveForecastLedger(ledger_root, require_worldline_proof=True)
+    prospective_ledger = ProspectiveForecastLedger(
+        ledger_root,
+        require_worldline_proof=True,
+        enforce_server_issuance_clock=True,
+    )
     now_dt = datetime.now(timezone.utc)
     now_iso = now_dt.isoformat()
     issuance_errors: List[Dict[str, Any]] = []
@@ -1284,83 +1288,32 @@ def run_historical_intelligence_for_plot(
     already_issued_ids: List[str] = []
     newly_issued_ids: List[str] = []
     if record_prospective:
-        live_q = service.reconstructor.query_as_of(
+        issuance_svc = CanonicalForecastIssuanceService(
+            artifacts_dir=artifacts_dir,
+            worldline=worldline,
+            ledger=prospective_ledger,
+            reconstructor=service.reconstructor,
+            scene_store=scene_store,
+        )
+        can_res = issuance_svc.issue_canonical_prospective_forecasts(
+            tenant_id=tenant_id,
+            farm_id=farm_id,
             plot_id=plot_id,
             geometry_hash=canonical_geom_hash,
-            valid_time_T=now_iso,
-            knowledge_cutoff_K=now_iso,
-            tenant_id=tenant_id,
             namespace=ns_name,
+            forecast_horizons_days=(7, 14, 30),
+            polygon_geojson=geom_geojson,
             daily_weather=daily_weather,
             crop_context=crop_ctx,
             soil_context=soil_ctx,
             management_events=dom["confirmed_management"],
-            polygon_geojson=geom_geojson,
-            forecast_horizons_days=(7, 14, 30),
-            enforce_weather_publication_lag=True,
             crop_fusion=crop_fusion,
             domain_chronology=domain_chronology,
         )
-        bma_w_retro = dict((((res.get("reconstruction") or {}).get("retrovalidation") or {}).get("bma") or {}).get("weights") or {})
-        for fc_entry in live_q.get("causal_forecasts") or []:
-            h_days = int(fc_entry.get("horizon_days") or 0)
-            target_iso = str(fc_entry.get("target_valid_time") or "")
-            if h_days < 1 or not target_iso:
-                continue
-            fid = f"prosp_{plot_id}_{now_dt.strftime('%Y%m%dT%H%M')}_h{h_days}"
-            fc_bma_w = dict(fc_entry.get("bma_weights") or bma_w_retro or {"asmae_causal_calibrated": 1.0})
-            fc_weather_payload = dict(
-                fc_entry.get("weather_forecast")
-                or {
-                    "horizon_days": h_days,
-                    "target_valid_time": target_iso,
-                    "source": "era5_or_operational_cutoff_locked",
-                    "issued_cutoff": now_iso,
-                }
-            )
-            outcome, rec_receipt = _record_prospective_issuance_with_retry(
-                prospective_ledger,
-                issuance_kwargs={
-                    "forecast_id": fid,
-                    "plot_id": plot_id,
-                    "tenant_id": tenant_id,
-                    "farm_id": farm_id,
-                    "geometry_hash": canonical_geom_hash,
-                    "issued_at": now_iso,
-                    "knowledge_cutoff_time": live_q.get("knowledge_cutoff_K") or now_iso,
-                    "target_valid_time": target_iso,
-                    "target_window_start": fc_entry.get("target_window_start"),
-                    "target_window_end": fc_entry.get("target_window_end"),
-                    "horizon_days": h_days,
-                    "model_version": str(live_q.get("model_version") or ""),
-                    "calibration_version": str(live_q.get("calibration_version") or ""),
-                    "state_schema_version": str(recon.get("state_schema_version") or "asmae_state_v1_13"),
-                    "input_manifest_hash": str(live_q.get("input_manifest_hash") or ""),
-                    "observation_lineage_hash": str(live_q.get("observation_lineage_hash") or ""),
-                    "crop_chronology_hash": str(live_q.get("crop_chronology_hash") or ""),
-                    "weather_lineage_hash": str(live_q.get("weather_lineage_hash") or ""),
-                    "specialist_config_hash": str(live_q.get("specialist_config_hash") or ""),
-                    "complete_model_state": {
-                        "state_means": live_q.get("state_means") or {},
-                        "state_stds": live_q.get("state_stds") or {},
-                        "predicted_states": fc_entry.get("predicted_states") or {},
-                        "predicted_state_stds": fc_entry.get("predicted_state_stds") or {},
-                    },
-                    "crop_posterior": live_q.get("crop_context_as_of") or {},
-                    "weather_forecast": fc_weather_payload,
-                    "channel_calibration": live_q.get("channel_calibration") or {},
-                    "specialist_outputs": live_q.get("cross_layer_pre_priors") or {},
-                    "bma_weights": fc_bma_w,
-                    "predicted_channels": fc_entry.get("predicted_channels") or {},
-                },
-            )
-            issuance_attempt_receipts.append(rec_receipt)
-            if outcome == "issued":
-                newly_issued_ids.append(fid)
-            elif outcome == "already_issued":
-                already_issued_ids.append(fid)
-            else:
-                issuance_errors.append(rec_receipt)
+        newly_issued_ids.extend(list(can_res.get("newly_issued_ids") or []))
+        already_issued_ids.extend(list(can_res.get("already_issued_ids") or []))
+        issuance_attempt_receipts.extend(list(can_res.get("issuance_attempt_receipts") or []))
+        issuance_errors.extend(list(can_res.get("issuance_errors") or []))
 
     reconcile_res = prospective_ledger.reconcile_with_worldline(
         plot_id=plot_id,

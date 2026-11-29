@@ -3311,3 +3311,634 @@ def benchmark_enkf_scaling(
         "adaptive_ensemble_selection": adaptive_selection,
         "benchmarks": benchmarks,
     }
+
+
+def _get_process_rss_mb() -> Tuple[float, str]:
+    """Return actual OS process working-set RSS in MiB and measurement source.
+
+    Uses psutil if available, Windows ``GetProcessMemoryInfo`` via ctypes on
+    Win32, ``/proc/self/statm`` on Linux, and ``resource.getrusage`` fallback
+    on other POSIX platforms (never relying solely on ``tracemalloc``).
+    """
+    try:
+        import psutil  # type: ignore
+
+        rss_bytes = int(psutil.Process().memory_info().rss)
+        return rss_bytes / (1024.0 * 1024.0), "psutil"
+    except Exception:
+        pass
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wt.DWORD),
+                    ("PageFaultCount", wt.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetCurrentProcess.restype = wt.HANDLE
+            get_mem = getattr(k32, "K32GetProcessMemoryInfo", None)
+            if get_mem is None:
+                psapi = ctypes.WinDLL("psapi", use_last_error=True)
+                get_mem = psapi.GetProcessMemoryInfo
+            get_mem.argtypes = [wt.HANDLE, ctypes.POINTER(_PROCESS_MEMORY_COUNTERS), wt.DWORD]
+            get_mem.restype = wt.BOOL
+
+            counters = _PROCESS_MEMORY_COUNTERS()
+            counters.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
+            handle = k32.GetCurrentProcess()
+            if get_mem(handle, ctypes.byref(counters), counters.cb):
+                return float(counters.WorkingSetSize) / (1024.0 * 1024.0), "win32_GetProcessMemoryInfo"
+        except Exception:
+            pass
+
+    try:
+        import os as _os
+
+        with open("/proc/self/statm", "r", encoding="utf-8") as fh:
+            parts = fh.read().split()
+        if len(parts) >= 2:
+            rss_pages = int(parts[1])
+            page_size = int(_os.sysconf("SC_PAGE_SIZE"))
+            return (rss_pages * page_size) / (1024.0 * 1024.0), "proc_statm"
+    except Exception:
+        pass
+
+    try:
+        import resource
+
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        scale = 1.0 if sys.platform == "darwin" else 1024.0
+        return (float(usage.ru_maxrss) * scale) / (1024.0 * 1024.0), "resource_rusage"
+    except Exception:
+        return 0.0, "unavailable"
+
+
+def benchmark_enkf_production_workloads(
+    *,
+    n_ensemble: int = 20,
+    include_100k: bool = False,
+    include_500k_stress: bool = False,
+    concurrent_plots: int = 4,
+    concurrent_plot_shape: Tuple[int, int] = (25, 40),
+) -> Dict[str, Any]:
+    """Benchmark production-scale EnKF workloads from 100 up to 100k–500k spatial nodes.
+
+    Tiers:
+      - ``100`` nodes ``(10, 10)``: dict-reference numerical equivalence & speedup.
+      - ``400`` nodes ``(20, 20)``: dict-reference equivalence ``< 1e-12`` & speedup.
+      - ``10,000`` nodes ``(100, 100)``: intermediate chunked scaling.
+      - ``67,614`` nodes ``(354, 191)``: comprehensive production parcel workload.
+      - ``100,000`` nodes ``(250, 400)``: large parcel workload (when ``include_100k=True``).
+      - ``500,000`` nodes ``(500, 1000)``: bounded-memory streaming-tile stress tier
+        using ``ENKF_NODE_BATCH_SIZE = 8192`` without materializing Python node dicts
+        (when ``include_500k_stress=True``).
+
+    Measures per tier:
+      - ``forecast_step_ms``: state propagation latency.
+      - ``assimilation_update_ms``: observation assimilation latency for both
+        ``ht_per_pixel`` (sparse operator) and ``proxy_mean_level``.
+      - ``serialization_stats_ms``: posterior mean/sigma reduction + JSON serialization overhead.
+      - ``process_rss_mb``: actual OS working-set RSS (not only ``tracemalloc``).
+      - ``peak_heap_delta_mb``: ``tracemalloc`` peak heap delta.
+      - ``concurrent_plot_throughput_plots_per_sec``: multi-threaded throughput
+        running ``concurrent_plots`` plots on ``1,000``-node grids concurrently.
+    """
+    import concurrent.futures
+    import gc
+    import json
+    import time as _time
+    import tracemalloc
+    from datetime import timezone
+    from types import SimpleNamespace
+    from scipy import sparse
+
+    from ..geometry.support_contract import build_scene_valid_support
+
+    n_ens_int = max(2, int(n_ensemble))
+    t0 = datetime(2026, 7, 1, 10, 0, tzinfo=timezone.utc)
+    weather_day = {
+        "precipitation_mm": 2.5,
+        "et0_mm": 4.0,
+        "temp_max_c": 30.0,
+        "temp_mean_c": 21.5,
+        "humidity_mean_pct": 62.0,
+        "solar_radiation_mj_m2": 20.0,
+    }
+    soil = {"field_capacity": 0.33, "wilting_point": 0.14, "rooting_depth_m": 0.45}
+    crop = {"crop_coefficient": 1.0}
+    priors = {"layer2": {"usable_as_prior": True, "growth_position": 0.55}}
+
+    def _build_prod_scene(n_rows: int, n_cols: int, scene_tag: str) -> Any:
+        gen = np.random.default_rng(2026 + n_rows * 131 + n_cols)
+        b04 = np.full((n_rows, n_cols), 0.12, dtype=float) + gen.uniform(-0.005, 0.005, (n_rows, n_cols))
+        b08 = np.full((n_rows, n_cols), 0.12 * (1.0 + 0.58) / (1.0 - 0.58), dtype=float)
+        scene = SimpleNamespace(
+            scene_id=f"prod_s2_{scene_tag}",
+            sensor="S2",
+            acquisition_time=t0,
+            crs="EPSG:32631",
+            transform=(500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0),
+            width=n_cols,
+            height=n_rows,
+            source_reality="real_raster",
+            real_provider_product=True,
+            cloud_fraction=0.05,
+            valid_fraction=1.0,
+            crop_stage="vegetative",
+            temporal_aggregation_days=1.0,
+            bands={
+                "B04": b04,
+                "B08": b08,
+                "B05": np.full((n_rows, n_cols), 0.15, dtype=float),
+                "B06": np.full((n_rows, n_cols), 0.25, dtype=float),
+                "B8A": np.full((n_rows, n_cols), 0.35, dtype=float),
+                "B11": np.full((n_rows, n_cols), 0.20, dtype=float),
+                "B12": np.full((n_rows, n_cols), 0.14, dtype=float),
+            },
+            masks={"SCL": np.full((n_rows, n_cols), 4, dtype=np.int16), "DATAMASK": np.ones((n_rows, n_cols), dtype=np.uint8)},
+            valid_support=None,
+            valid_support_hash="",
+        )
+        build_scene_valid_support(scene)
+        return scene
+
+    def _build_sparse_ht_op(scene: Any, n_nodes: int, node_ids: Optional[List[str]] = None) -> Any:
+        return SimpleNamespace(
+            scene_id=scene.scene_id,
+            source_crs=scene.crs,
+            valid_support_hash=scene.valid_support_hash,
+            target_resolution_m=10,
+            H_matrix=sparse.eye(n_nodes, format="csr", dtype=float),
+            node_ids=node_ids,
+            registration_uncertainty_m=0.0,
+        )
+
+    def _compact_summary_json_bytes(means_arr: np.ndarray, sigmas_arr: np.ndarray) -> int:
+        summary = {
+            "n_nodes": int(means_arr.shape[0]),
+            "n_states": int(means_arr.shape[1]),
+            "state_mean_avg": [round(float(v), 6) for v in np.mean(means_arr, axis=0)],
+            "state_mean_min": [round(float(v), 6) for v in np.min(means_arr, axis=0)],
+            "state_mean_max": [round(float(v), 6) for v in np.max(means_arr, axis=0)],
+            "state_sigma_avg": [round(float(v), 6) for v in np.mean(sigmas_arr, axis=0)],
+            "float32_grid_bytes": int(means_arr.size * 4 * 2),
+        }
+        return len(json.dumps(summary, separators=(",", ":")).encode("utf-8"))
+
+    # Warm up NumPy/SciPy kernels once on a tiny 2x2 grid
+    warm_scene = _build_prod_scene(2, 2, "warm")
+    warm_ids = ["mz_0", "mz_1", "mz_2", "mz_3"]
+    warm_op = _build_sparse_ht_op(warm_scene, 4, warm_ids)
+    warm_ens, _ = initialize_ensemble(warm_ids, 4, priors, crop, random.Random(1), scenes=[warm_scene], return_array=True)
+    warm_ens = forecast_step(warm_ens, priors, crop, random.Random(2), weather_day=weather_day, soil_context=soil, delta_days=1.0)
+    warm_ens, _ = update_step_ht(warm_ens, warm_scene, warm_op, random.Random(3), node_ids=warm_ids)
+    warm_ens, _ = update_step_proxy(warm_ens, warm_scene, None, random.Random(4), node_ids=warm_ids)
+    del warm_ens, warm_op, warm_scene
+    gc.collect()
+
+    baseline_rss_mb, rss_source = _get_process_rss_mb()
+    peak_rss_mb = baseline_rss_mb
+
+    tier_specs: List[Tuple[str, int, int, bool]] = [
+        ("reference_100", 10, 10, False),
+        ("equivalence_400", 20, 20, False),
+        ("intermediate_10k", 100, 100, False),
+        ("comprehensive_67614", 354, 191, False),
+    ]
+    if include_100k:
+        tier_specs.append(("large_parcel_100k", 250, 400, False))
+    if include_500k_stress:
+        tier_specs.append(("stress_500k_chunked", 500, 1000, True))
+
+    tiers: List[Dict[str, Any]] = []
+    for tier_name, n_rows, n_cols, use_streaming_tiles in tier_specs:
+        gc.collect()
+        rss_before_mb, _ = _get_process_rss_mb()
+        n_nodes = int(n_rows) * int(n_cols)
+        seed_base = 5000 + n_nodes
+
+        if not use_streaming_tiles:
+            node_ids = [f"mz_{i:06d}" for i in range(n_nodes)] if n_nodes <= 10_000 else [f"n{i}" for i in range(n_nodes)]
+            scene = _build_prod_scene(n_rows, n_cols, tier_name)
+            op_ht = _build_sparse_ht_op(scene, n_nodes, node_ids)
+
+            def _run_single_pass(measure_stats: bool = True) -> Tuple[float, float, float, float, int, str, float, Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+                ens_ht, _ = initialize_ensemble(
+                    node_ids=node_ids,
+                    n_ensemble=n_ens_int,
+                    priors=priors,
+                    crop_context=crop,
+                    rng=random.Random(seed_base),
+                    scenes=[scene],
+                    return_array=True,
+                )
+
+                # 1. Forecast step latency
+                t_fc0 = _time.perf_counter_ns()
+                ens_ht = forecast_step(
+                    ens_ht,
+                    priors,
+                    crop,
+                    random.Random(seed_base + 1),
+                    scenes=[scene],
+                    weather_day=weather_day,
+                    soil_context=soil,
+                    process_day="2026-07-01",
+                    delta_days=1.0,
+                )
+                fc_ms = (_time.perf_counter_ns() - t_fc0) / 1_000_000.0
+
+                # 2a. Assimilation update latency: ht_per_pixel sparse operator (single live cube)
+                t_ht0 = _time.perf_counter_ns()
+                ens_ht, _ = update_step_ht(
+                    ens_ht, scene, op_ht, random.Random(seed_base + 2), node_ids=node_ids,
+                )
+                ens_ht = clamp_ensemble(ens_ht)
+                ht_elapsed_ms = (_time.perf_counter_ns() - t_ht0) / 1_000_000.0
+
+                # 3. Posterior statistics & serialization overhead
+                t_ser0 = _time.perf_counter_ns()
+                vec_ht_stats_out: Optional[Dict[str, Any]] = None
+                if n_nodes <= 10_000:
+                    stats_ht = compute_ensemble_statistics(ens_ht, node_ids)
+                    p_bytes = len(json.dumps(stats_ht, separators=(",", ":")).encode("utf-8"))
+                    s_mode = "full_dict_json"
+                    if measure_stats and n_nodes <= 400:
+                        vec_ht_stats_out = stats_ht
+                else:
+                    means_arr = np.mean(ens_ht, axis=1)
+                    sigmas_arr = np.std(ens_ht, axis=1, ddof=1)
+                    p_bytes = _compact_summary_json_bytes(means_arr, sigmas_arr)
+                    s_mode = "compact_array_stats_json"
+                    del means_arr, sigmas_arr
+                ser_elapsed_ms = (_time.perf_counter_ns() - t_ser0) / 1_000_000.0
+                rss_ht_mb, _ = _get_process_rss_mb()
+
+                # Release ht cube before proxy pass so peak memory reflects one live production cube
+                del ens_ht
+                gc.collect()
+
+                # 2b. Assimilation update latency: proxy_mean_level on identical prior forecast
+                ens_px, _ = initialize_ensemble(
+                    node_ids=node_ids,
+                    n_ensemble=n_ens_int,
+                    priors=priors,
+                    crop_context=crop,
+                    rng=random.Random(seed_base),
+                    scenes=[scene],
+                    return_array=True,
+                )
+                ens_px = forecast_step(
+                    ens_px,
+                    priors,
+                    crop,
+                    random.Random(seed_base + 1),
+                    scenes=[scene],
+                    weather_day=weather_day,
+                    soil_context=soil,
+                    process_day="2026-07-01",
+                    delta_days=1.0,
+                )
+                t_px0 = _time.perf_counter_ns()
+                ens_px, _ = update_step_proxy(
+                    ens_px, scene, None, random.Random(seed_base + 3), node_ids=node_ids,
+                )
+                ens_px = clamp_ensemble(ens_px)
+                px_elapsed_ms = (_time.perf_counter_ns() - t_px0) / 1_000_000.0
+                vec_px_stats_out = (
+                    compute_ensemble_statistics(ens_px, node_ids)
+                    if (measure_stats and n_nodes <= 400) else None
+                )
+                rss_px_mb, _ = _get_process_rss_mb()
+                del ens_px
+                gc.collect()
+                return (
+                    fc_ms,
+                    ht_elapsed_ms,
+                    px_elapsed_ms,
+                    ser_elapsed_ms,
+                    p_bytes,
+                    s_mode,
+                    max(rss_ht_mb, rss_px_mb),
+                    vec_ht_stats_out,
+                    vec_px_stats_out,
+                )
+
+            if n_nodes <= 10_000:
+                # 1. Uninstrumented wall-clock pass (no tracemalloc hook distortion)
+                (
+                    forecast_ms,
+                    ht_ms,
+                    proxy_ms,
+                    serialization_ms,
+                    payload_bytes,
+                    serialization_mode,
+                    rss_after_mb,
+                    vec_ht_stats,
+                    vec_px_stats,
+                ) = _run_single_pass(measure_stats=True)
+
+                # 2. Dedicated tracemalloc pass for peak Python+NumPy heap delta
+                was_tracing = tracemalloc.is_tracing()
+                if not was_tracing:
+                    tracemalloc.start()
+                tracemalloc.reset_peak()
+                heap_base_bytes, _ = tracemalloc.get_traced_memory()
+                _run_single_pass(measure_stats=False)
+                _, heap_peak_bytes = tracemalloc.get_traced_memory()
+                if not was_tracing:
+                    tracemalloc.stop()
+                peak_heap_delta_mb = max(0.0, float(heap_peak_bytes - heap_base_bytes)) / (1024.0 * 1024.0)
+            else:
+                was_tracing = tracemalloc.is_tracing()
+                if not was_tracing:
+                    tracemalloc.start()
+                tracemalloc.reset_peak()
+                heap_base_bytes, _ = tracemalloc.get_traced_memory()
+                (
+                    forecast_ms,
+                    ht_ms,
+                    proxy_ms,
+                    serialization_ms,
+                    payload_bytes,
+                    serialization_mode,
+                    rss_after_mb,
+                    vec_ht_stats,
+                    vec_px_stats,
+                ) = _run_single_pass(measure_stats=False)
+                _, heap_peak_bytes = tracemalloc.get_traced_memory()
+                if not was_tracing:
+                    tracemalloc.stop()
+                peak_heap_delta_mb = max(0.0, float(heap_peak_bytes - heap_base_bytes)) / (1024.0 * 1024.0)
+
+            peak_rss_mb = max(peak_rss_mb, rss_after_mb)
+
+            # 4. Dict-reference numerical equivalence for <= 400 nodes
+            dict_equiv: Optional[Dict[str, Any]] = None
+            if n_nodes <= 400 and vec_ht_stats is not None and vec_px_stats is not None:
+                dict_init, _ = initialize_ensemble(
+                    node_ids=node_ids,
+                    n_ensemble=n_ens_int,
+                    priors=priors,
+                    crop_context=crop,
+                    rng=random.Random(seed_base),
+                    scenes=[scene],
+                    return_array=False,
+                )
+                dict_fc = forecast_step(
+                    dict_init,
+                    priors,
+                    crop,
+                    random.Random(seed_base + 1),
+                    scenes=[scene],
+                    weather_day=weather_day,
+                    soil_context=soil,
+                    process_day="2026-07-01",
+                    delta_days=1.0,
+                )
+                dict_for_px = copy.deepcopy(dict_fc)
+
+                t_rht0 = _time.perf_counter_ns()
+                dict_ht, _ = _dict_reference_update_ht(dict_fc, scene, op_ht, node_ids)
+                dict_ht = clamp_ensemble(dict_ht)
+                ref_ht_ms = (_time.perf_counter_ns() - t_rht0) / 1_000_000.0
+                ref_ht_stats = _dict_reference_statistics(dict_ht, node_ids)
+
+                t_rpx0 = _time.perf_counter_ns()
+                dict_px, _ = _dict_reference_update_proxy(dict_for_px, scene, node_ids)
+                dict_px = clamp_ensemble(dict_px)
+                ref_px_ms = (_time.perf_counter_ns() - t_rpx0) / 1_000_000.0
+                ref_px_stats = _dict_reference_statistics(dict_px, node_ids)
+
+                dict_equiv = {
+                    "ht_max_abs_mean_diff": float(np.max(np.abs(
+                        np.asarray([vec_ht_stats["means"][n] for n in node_ids])
+                        - np.asarray([ref_ht_stats["means"][n] for n in node_ids])
+                    ))),
+                    "ht_max_abs_sigma_diff": float(np.max(np.abs(
+                        np.asarray([vec_ht_stats["sigmas"][n] for n in node_ids])
+                        - np.asarray([ref_ht_stats["sigmas"][n] for n in node_ids])
+                    ))),
+                    "proxy_max_abs_mean_diff": float(np.max(np.abs(
+                        np.asarray([vec_px_stats["means"][n] for n in node_ids])
+                        - np.asarray([ref_px_stats["means"][n] for n in node_ids])
+                    ))),
+                    "proxy_max_abs_sigma_diff": float(np.max(np.abs(
+                        np.asarray([vec_px_stats["sigmas"][n] for n in node_ids])
+                        - np.asarray([ref_px_stats["sigmas"][n] for n in node_ids])
+                    ))),
+                    "dict_ref_ht_ms": round(ref_ht_ms, 4),
+                    "dict_ref_proxy_ms": round(ref_px_ms, 4),
+                    "ht_speedup_vs_dict": round(ref_ht_ms / max(ht_ms, 1e-6), 4),
+                    "proxy_speedup_vs_dict": round(ref_px_ms / max(proxy_ms, 1e-6), 4),
+                }
+
+            del op_ht, scene, node_ids
+            gc.collect()
+        else:
+            # Bounded-memory streaming-tile execution at ENKF_NODE_BATCH_SIZE (8192)
+            # without materializing full 500k x n_ens x 13 cube or Python dicts.
+            batch_sz = ENKF_NODE_BATCH_SIZE
+            full_tile_rows, full_tile_cols = 64, 128  # 64 * 128 == 8192
+            assert full_tile_rows * full_tile_cols == batch_sz
+            full_tile_ids = [f"t{i}" for i in range(batch_sz)]
+            full_tile_scene = _build_prod_scene(full_tile_rows, full_tile_cols, f"{tier_name}_tile")
+            full_tile_op = _build_sparse_ht_op(full_tile_scene, batch_sz, full_tile_ids)
+
+            rem = n_nodes % batch_sz
+            rem_scene = _build_prod_scene(1, rem, f"{tier_name}_rem") if rem > 0 else None
+            rem_ids = [f"r{i}" for i in range(rem)] if rem > 0 else []
+            rem_op = _build_sparse_ht_op(rem_scene, rem, rem_ids) if rem > 0 else None
+
+            was_tracing = tracemalloc.is_tracing()
+            if not was_tracing:
+                tracemalloc.start()
+            tracemalloc.reset_peak()
+            heap_base_bytes, _ = tracemalloc.get_traced_memory()
+
+            post_means = np.empty((n_nodes, N_STATES), dtype=np.float32)
+            post_sigmas = np.empty((n_nodes, N_STATES), dtype=np.float32)
+            forecast_ns = 0
+            ht_ns = 0
+            proxy_ns = 0
+            ser_ns = 0
+
+            chunk_idx = 0
+            for start in range(0, n_nodes, batch_sz):
+                end = min(start + batch_sz, n_nodes)
+                chunk_n = end - start
+                if chunk_n == batch_sz:
+                    c_ids, c_scene, c_op = full_tile_ids, full_tile_scene, full_tile_op
+                else:
+                    c_ids, c_scene, c_op = rem_ids, rem_scene, rem_op
+
+                c_seed = seed_base + chunk_idx * 17
+                chunk_ens, _ = initialize_ensemble(
+                    node_ids=c_ids,
+                    n_ensemble=n_ens_int,
+                    priors=priors,
+                    crop_context=crop,
+                    rng=random.Random(c_seed),
+                    scenes=[c_scene],
+                    return_array=True,
+                )
+
+                t0_ns = _time.perf_counter_ns()
+                chunk_ens = forecast_step(
+                    chunk_ens,
+                    priors,
+                    crop,
+                    random.Random(c_seed + 1),
+                    scenes=[c_scene],
+                    weather_day=weather_day,
+                    soil_context=soil,
+                    process_day="2026-07-01",
+                    delta_days=1.0,
+                )
+                forecast_ns += _time.perf_counter_ns() - t0_ns
+
+                chunk_proxy = chunk_ens.copy()
+
+                t1_ns = _time.perf_counter_ns()
+                chunk_ht, _ = update_step_ht(
+                    chunk_ens, c_scene, c_op, random.Random(c_seed + 2), node_ids=c_ids,
+                )
+                chunk_ht = clamp_ensemble(chunk_ht)
+                ht_ns += _time.perf_counter_ns() - t1_ns
+
+                t2_ns = _time.perf_counter_ns()
+                chunk_px, _ = update_step_proxy(
+                    chunk_proxy, c_scene, None, random.Random(c_seed + 3), node_ids=c_ids,
+                )
+                chunk_px = clamp_ensemble(chunk_px)
+                proxy_ns += _time.perf_counter_ns() - t2_ns
+
+                t3_ns = _time.perf_counter_ns()
+                post_means[start:end] = np.mean(chunk_ht, axis=1, dtype=np.float64).astype(np.float32)
+                post_sigmas[start:end] = np.std(chunk_ht, axis=1, ddof=1, dtype=np.float64).astype(np.float32)
+                ser_ns += _time.perf_counter_ns() - t3_ns
+                chunk_idx += 1
+
+            t_json0 = _time.perf_counter_ns()
+            payload_bytes = _compact_summary_json_bytes(post_means, post_sigmas)
+            ser_ns += _time.perf_counter_ns() - t_json0
+            serialization_mode = "compact_array_stats_json"
+
+            forecast_ms = forecast_ns / 1_000_000.0
+            ht_ms = ht_ns / 1_000_000.0
+            proxy_ms = proxy_ns / 1_000_000.0
+            serialization_ms = ser_ns / 1_000_000.0
+            dict_equiv = None
+
+            rss_after_mb, _ = _get_process_rss_mb()
+            _, heap_peak_bytes = tracemalloc.get_traced_memory()
+            if not was_tracing:
+                tracemalloc.stop()
+            peak_heap_delta_mb = max(0.0, float(heap_peak_bytes - heap_base_bytes)) / (1024.0 * 1024.0)
+            peak_rss_mb = max(peak_rss_mb, rss_after_mb)
+
+            del post_means, post_sigmas, full_tile_scene, full_tile_op, rem_scene, rem_op
+            gc.collect()
+
+        tiers.append({
+            "tier": tier_name,
+            "plot_shape": [int(n_rows), int(n_cols)],
+            "n_nodes": n_nodes,
+            "n_ensemble": n_ens_int,
+            "chunked": bool(n_nodes > ENKF_NODE_BATCH_SIZE),
+            "streaming_tile_chunked": bool(use_streaming_tiles),
+            "forecast_step_ms": round(forecast_ms, 4),
+            "assimilation_update_ms": {
+                "ht_per_pixel": round(ht_ms, 4),
+                "proxy_mean_level": round(proxy_ms, 4),
+            },
+            "serialization_stats_ms": round(serialization_ms, 4),
+            "serialization_mode": serialization_mode,
+            "serialized_payload_bytes": int(payload_bytes),
+            "process_rss_mb": round(rss_after_mb, 3),
+            "process_rss_delta_mb": round(rss_after_mb - rss_before_mb, 3),
+            "peak_heap_delta_mb": round(peak_heap_delta_mb, 4),
+            "dict_reference_compared": dict_equiv is not None,
+            "dict_reference_equivalence": dict_equiv,
+        })
+
+    # Concurrent multi-plot throughput: run N plots on 1,000-node grids across threads
+    c_rows, c_cols = int(concurrent_plot_shape[0]), int(concurrent_plot_shape[1])
+    c_nodes = c_rows * c_cols
+    c_n_plots = max(1, int(concurrent_plots))
+    c_node_ids = [f"cp_{i:04d}" for i in range(c_nodes)]
+    c_scenes = [_build_prod_scene(c_rows, c_cols, f"conc_{p}") for p in range(c_n_plots)]
+    c_ops = [_build_sparse_ht_op(c_scenes[p], c_nodes, c_node_ids) for p in range(c_n_plots)]
+
+    def _run_single_plot(plot_idx: int) -> int:
+        s_local = c_scenes[plot_idx]
+        o_local = c_ops[plot_idx]
+        p_seed = 9000 + plot_idx * 101
+        arr, _ = initialize_ensemble(
+            node_ids=c_node_ids,
+            n_ensemble=n_ens_int,
+            priors=priors,
+            crop_context=crop,
+            rng=random.Random(p_seed),
+            scenes=[s_local],
+            return_array=True,
+        )
+        arr = forecast_step(
+            arr,
+            priors,
+            crop,
+            random.Random(p_seed + 1),
+            scenes=[s_local],
+            weather_day=weather_day,
+            soil_context=soil,
+            process_day="2026-07-01",
+            delta_days=1.0,
+        )
+        arr, _ = update_step_ht(arr, s_local, o_local, random.Random(p_seed + 2), node_ids=c_node_ids)
+        arr = clamp_ensemble(arr)
+        stats = compute_ensemble_statistics(arr, c_node_ids)
+        return len(stats["means"])
+
+    t_conc0 = _time.perf_counter_ns()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=c_n_plots) as pool:
+        conc_counts = list(pool.map(_run_single_plot, range(c_n_plots)))
+    conc_elapsed_s = max((_time.perf_counter_ns() - t_conc0) / 1_000_000_000.0, 1e-6)
+    conc_throughput = c_n_plots / conc_elapsed_s
+    conc_rss_mb, _ = _get_process_rss_mb()
+    peak_rss_mb = max(peak_rss_mb, conc_rss_mb)
+
+    del c_scenes, c_ops, c_node_ids
+    gc.collect()
+
+    return {
+        "node_batch_size": ENKF_NODE_BATCH_SIZE,
+        "n_ensemble": n_ens_int,
+        "rss_source": rss_source,
+        "baseline_process_rss_mb": round(baseline_rss_mb, 3),
+        "peak_process_rss_mb": round(peak_rss_mb, 3),
+        "concurrent_plot_throughput_plots_per_sec": round(conc_throughput, 4),
+        "concurrent_plot_throughput": {
+            "n_plots": c_n_plots,
+            "plot_shape": [c_rows, c_cols],
+            "n_nodes_per_plot": c_nodes,
+            "n_ensemble": n_ens_int,
+            "completed_node_counts": conc_counts,
+            "wall_time_ms": round(conc_elapsed_s * 1000.0, 4),
+            "concurrent_plot_throughput_plots_per_sec": round(conc_throughput, 4),
+            "process_rss_mb": round(conc_rss_mb, 3),
+        },
+        "tiers": tiers,
+    }

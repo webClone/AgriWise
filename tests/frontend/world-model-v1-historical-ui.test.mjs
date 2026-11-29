@@ -333,6 +333,50 @@ test("World Model V3.1 operational spatial intelligence: variable resolution, fo
   assert.match(panelSrc, /data-testid="hist-spatial-coverage-card"/);
   assert.match(panelSrc, /data-testid="hist-forecast-map-controls"/);
   assert.match(panelSrc, /data-testid="hist-engineering-diagnostics"/);
+  assert.match(panelSrc, /data-testid="hist-grid-lineage"/);
+  assert.match(panelSrc, /data-testid="hist-intervention-intelligence"/);
+  assert.match(panelSrc, /data-testid="hist-controlled-learning"/);
   assert.match(shellSrc, /detectIncrementalWorldlineUpdate/);
   assert.match(shellSrc, /spatial_forecast_surfaces/);
+
+  // 7. V4 geographical grid lineage, intervention intelligence, controlled learning & independent qualification fields
+  const v4View = summarizeWorldModelV1View({
+    geographical_grid_lineage: {
+      crs: "EPSG:4326",
+      extent: [2.655, 36.507, 2.660, 36.511],
+      resolution_m: 10,
+      cell_footprint_area_m2: 100,
+      grid_identity_hash: "sha256:grid1234567890",
+      geometry_hash: "sha256:geom123",
+    },
+    intervention_intelligence: {
+      evaluated_interventions: [{ event_id: "irr_1", event_type: "irrigation", hypothesis_verdict: "confounded_ambiguous" }],
+      detected_anomalies: [{ event_type: "rapid_vigor_drop" }],
+    },
+    controlled_learning: {
+      status: "CANDIDATE_SHADOW_ONLY",
+      parameters_updated: false,
+      production_promotion_blocked: true,
+      eligible_sample_count: 18,
+      rollback_parameters: { q_scale: 1.0 },
+    },
+    continuous_prospective_qualification: {
+      qualification_passed: false,
+      qualification_status: "HOLD_INSUFFICIENT_INDEPENDENT_CYCLES",
+      qualification_scope: "historical_as_of_cutoff",
+      unique_observation_event_count: 3,
+      effective_independent_observation_count: 2,
+      distinct_seasons_evaluated: 1,
+      distinct_plots_evaluated: 1,
+    },
+  });
+  assert.equal(v4View.geographicalGridLineage?.crs, "EPSG:4326");
+  assert.equal(v4View.geographicalGridLineage?.cellFootprintAreaM2, 100);
+  assert.equal(v4View.interventionIntelligence?.evaluatedCount, 1);
+  assert.equal(v4View.interventionIntelligence?.anomalyCount, 1);
+  assert.equal(v4View.controlledLearning?.status, "CANDIDATE_SHADOW_ONLY");
+  assert.equal(v4View.controlledLearning?.productionPromotionBlocked, true);
+  assert.equal(v4View.controlledLearning?.rollbackAvailable, true);
+  assert.equal(v4View.continuousQualification?.effectiveIndependentObservations, 2);
+  assert.equal(v4View.continuousQualification?.distinctSeasonsEvaluated, 1);
 });

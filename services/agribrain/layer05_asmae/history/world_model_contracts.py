@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 
 WORLD_MODEL_CONTRACT_VERSION = "asmae_world_model_v2"
@@ -253,6 +255,150 @@ def canonical_domain_cache_path(
     )
 
 
+def _finite_float_seq(values: Any, expected_len: int) -> Optional[List[float]]:
+    if not isinstance(values, (list, tuple)) or len(values) != expected_len:
+        return None
+    out: List[float] = []
+    for item in values:
+        if isinstance(item, bool) or item is None:
+            return None
+        try:
+            f = float(item)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(f):
+            return None
+        out.append(f)
+    return out
+
+
+def build_geographical_grid_identity(
+    *,
+    crs: Any,
+    transform: Sequence[float],
+    width: int,
+    height: int,
+    resolution_m: float,
+    geometry_hash: str,
+    bounds: Optional[Sequence[float]] = None,
+    geometry_version: Optional[str] = None,
+    valid_mask: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Build canonical geographical grid lineage identity for spatial rasters and forecasts (P2-01 / V4-D)."""
+    crs_norm = str(crs or "").strip().upper() or "EPSG:4326"
+    tf_vals = _finite_float_seq(list(transform) if transform is not None else None, 6)
+    if tf_vals is None:
+        raise ValueError(f"transform must contain exactly 6 finite floats, got: {transform!r}")
+    w_i = int(width)
+    h_i = int(height)
+    if w_i <= 0 or h_i <= 0:
+        raise ValueError(f"width and height must be positive integers, got: ({w_i}, {h_i})")
+    res_m = float(resolution_m)
+    if not math.isfinite(res_m) or res_m <= 0.0:
+        raise ValueError(f"resolution_m must be a positive finite float, got: {resolution_m!r}")
+
+    origin = [tf_vals[0], tf_vals[3]]
+    bounds_vals = _finite_float_seq(list(bounds) if bounds is not None else None, 4)
+    if bounds_vals is not None:
+        extent = bounds_vals
+    else:
+        # GDAL 6-tuple order: [x0, a, b, y0, d, e]
+        x0, a, b, y0, d, e = tf_vals
+        corners = [
+            (x0 + col * a + row * b, y0 + col * d + row * e)
+            for col in (0, w_i)
+            for row in (0, h_i)
+        ]
+        xs = [pt[0] for pt in corners]
+        ys = [pt[1] for pt in corners]
+        extent = [min(xs), min(ys), max(xs), max(ys)]
+
+    geom_hash_str = str(geometry_hash or "").strip()
+    geom_ver_str = (
+        str(geometry_version).strip()
+        if geometry_version is not None and str(geometry_version).strip()
+        else (geom_hash_str[:32] if geom_hash_str else None)
+    )
+
+    valid_mask_sha256: Optional[str] = None
+    if valid_mask is not None:
+        import numpy as np
+
+        mask_u8 = np.ascontiguousarray(np.asarray(valid_mask, dtype=bool), dtype=np.uint8)
+        valid_mask_sha256 = hashlib.sha256(
+            f"{mask_u8.shape}:".encode("utf-8") + mask_u8.tobytes()
+        ).hexdigest()
+
+    identity_core = {
+        "crs": crs_norm,
+        "affine_transform": [round(v, 9) for v in tf_vals],
+        "width": w_i,
+        "height": h_i,
+        "geometry_hash": geom_hash_str,
+    }
+    grid_identity_hash = hashlib.sha256(
+        json.dumps(identity_core, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    ).hexdigest()
+
+    return {
+        "crs": crs_norm,
+        "affine_transform": tf_vals,
+        "origin": origin,
+        "extent": extent,
+        "width": w_i,
+        "height": h_i,
+        "resolution_m": res_m,
+        "geometry_hash": geom_hash_str,
+        "geometry_version": geom_ver_str,
+        "cell_footprint_area_m2": round(res_m * res_m, 4),
+        "valid_mask_sha256": valid_mask_sha256,
+        "grid_identity_hash": grid_identity_hash,
+    }
+
+
+def verify_geographical_grid_alignment(
+    pred_grid_identity: Optional[Mapping[str, Any]],
+    obs_grid_identity: Optional[Mapping[str, Any]],
+    *,
+    tol: float = 1e-6,
+) -> Tuple[bool, Optional[str]]:
+    """Verify strict CRS, geometry, shape, affine transform, and extent alignment between two grids."""
+    if not isinstance(pred_grid_identity, Mapping) or not isinstance(obs_grid_identity, Mapping):
+        return False, "withheld_grid_identity_missing"
+    if not pred_grid_identity or not obs_grid_identity:
+        return False, "withheld_grid_identity_missing"
+
+    p_crs = str(pred_grid_identity.get("crs") or "").strip().upper()
+    o_crs = str(obs_grid_identity.get("crs") or "").strip().upper()
+    if not p_crs or not o_crs or p_crs != o_crs:
+        return False, "withheld_crs_mismatch"
+
+    p_gh = str(pred_grid_identity.get("geometry_hash") or "").strip()
+    o_gh = str(obs_grid_identity.get("geometry_hash") or "").strip()
+    if not p_gh or not o_gh or p_gh != o_gh:
+        return False, "withheld_geometry_hash_mismatch"
+
+    try:
+        p_w, p_h = int(pred_grid_identity["width"]), int(pred_grid_identity["height"])
+        o_w, o_h = int(obs_grid_identity["width"]), int(obs_grid_identity["height"])
+    except (KeyError, TypeError, ValueError):
+        return False, "withheld_grid_shape_mismatch"
+    if p_w != o_w or p_h != o_h or p_w <= 0 or p_h <= 0:
+        return False, "withheld_grid_shape_mismatch"
+
+    p_tf = _finite_float_seq(pred_grid_identity.get("affine_transform"), 6)
+    o_tf = _finite_float_seq(obs_grid_identity.get("affine_transform"), 6)
+    if p_tf is None or o_tf is None or not all(abs(a - b) <= tol for a, b in zip(p_tf, o_tf)):
+        return False, "withheld_affine_transform_mismatch"
+
+    p_ext = _finite_float_seq(pred_grid_identity.get("extent"), 4)
+    o_ext = _finite_float_seq(obs_grid_identity.get("extent"), 4)
+    if p_ext is None or o_ext is None or not all(abs(a - b) <= tol for a, b in zip(p_ext, o_ext)):
+        return False, "withheld_extent_mismatch"
+
+    return True, None
+
+
 __all__ = [
     "ALLOWED_CALIBRATION_AUTHORITIES",
     "CALIBRATION_STATUS_VENDOR_UNVERIFIED",
@@ -268,6 +414,8 @@ __all__ = [
     "ScientificFailureDiagnosis",
     "SoilRevisionRecord",
     "WORLD_MODEL_CONTRACT_VERSION",
+    "build_geographical_grid_identity",
     "canonical_domain_cache_path",
     "collision_safe_scope_token",
+    "verify_geographical_grid_alignment",
 ]

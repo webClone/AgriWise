@@ -1536,6 +1536,12 @@ def api_v2_historical_intelligence(
     from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
         ProspectiveObservationScoringPipeline,
     )
+    from services.agribrain.layer05_asmae.history.intervention_intelligence import (
+        CausalInterventionEvaluator,
+    )
+    from services.agribrain.layer05_asmae.history.controlled_learning import (
+        ControlledScientificLearner,
+    )
 
     scoring_pipeline = ProspectiveObservationScoringPipeline(
         worldline=worldline,
@@ -1550,6 +1556,59 @@ def api_v2_historical_intelligence(
         geometry_hash=geometry_hash,
         crop_identity_verified=bool((dom_identity_api or {}).get("crop_identity_verified")),
         as_of_time=target_T,
+    )
+
+    spatial_surfaces_out = q_res.get("spatial_surfaces") or []
+    geographical_grid_lineage = (
+        spatial_surfaces_out[0].get("grid_identity")
+        if spatial_surfaces_out and isinstance(spatial_surfaces_out[0], dict)
+        else None
+    )
+    if geographical_grid_lineage is None and isinstance(q_res.get("canonical_grid"), dict):
+        from services.agribrain.layer05_asmae.history.world_model_contracts import (
+            build_geographical_grid_identity,
+        )
+        cg = q_res["canonical_grid"]
+        if cg.get("transform") and cg.get("width") and cg.get("height"):
+            geographical_grid_lineage = build_geographical_grid_identity(
+                crs=str(cg.get("crs") or "EPSG:4326"),
+                transform=cg["transform"],
+                width=int(cg["width"]),
+                height=int(cg["height"]),
+                resolution_m=float(cg.get("resolution_m") or 10.0),
+                geometry_hash=geometry_hash,
+                bounds=cg.get("bounds"),
+            )
+
+    eval_traj = causal_traj_TK if not is_full_tail_epoch else (q_res.get("trajectory") or [])
+    eval_weather = (
+        causal_weather_TK
+        if not is_full_tail_epoch
+        else filter_causal_daily_weather_at_cutoff(
+            daily_weather, effective_cutoff_dt, knowledge_cutoff_dt=k_dt, enforce_publication_lag=True,
+        )
+    )
+    eval_mgmt = (
+        list(getattr(dom_chronology_api, "management_records", ()) or ())
+        if dom_chronology_api is not None
+        else []
+    )
+    intervention_intelligence = CausalInterventionEvaluator().evaluate_interventions_and_events(
+        trajectory=eval_traj,
+        daily_weather=eval_weather,
+        management_events=eval_mgmt,
+        valid_time_T=t_dt.isoformat(),
+        knowledge_cutoff_K=k_dt.isoformat(),
+        event_memory=causal_events,
+        soil_context=soil_ctx_tk,
+    )
+
+    bma_weights_cur = dict((causal_retro.get("bma") or {}).get("weights") or {"optical_physiology": 0.5, "sar_structure": 0.5})
+    controlled_learning = ControlledScientificLearner().propose_controlled_update(
+        current_bma_weights=bma_weights_cur,
+        prospective_score_receipts=(),
+        historical_walkforward_residuals=(),
+        plot_qualified=bool((causal_retro.get("qualification") or {}).get("passed") and continuous_prospective_qualification.get("qualification_passed")),
     )
 
     payload = {
@@ -1636,6 +1695,9 @@ def api_v2_historical_intelligence(
         "crop_identity_timeline": filtered_crop_timeline,
         "prospective_forecast_ledger": prospective_summary,
         "continuous_prospective_qualification": continuous_prospective_qualification,
+        "geographical_grid_lineage": geographical_grid_lineage,
+        "intervention_intelligence": intervention_intelligence,
+        "controlled_learning": controlled_learning,
         "epistemic_skill_separation": {
             "doctrine": "reconstruction_skill != prospective_forecast_skill != causal_intervention_skill",
             "reconstruction_scope": "historical_archive_backfill_diagnostic",
@@ -1703,6 +1765,7 @@ def _resolve_plot_world_model_runtime(plot_id: str, namespace: PlotNamespace) ->
     from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import ProspectiveForecastLedger
     from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
         ProspectiveObservationScoringPipeline,
+        load_canonical_plot_domain_context,
     )
     from services.agribrain.layer05_asmae.history.world_model_contracts import canonical_domain_cache_path
     from services.agribrain.scripts.run_archive_pilot import COHORT_GEOMETRIES, _wkt_to_geojson_and_centroid
@@ -1838,12 +1901,23 @@ def _resolve_plot_world_model_runtime(plot_id: str, namespace: PlotNamespace) ->
         f"|gh={geometry_hash[:12]}|dscope={dom_scope_sig}|wm=v3.1|rm={RECONSTRUCTOR_MODEL_VERSION}|cal={CALIBRATION_VERSION}"
     )
 
+    canonical_domain_ctx = load_canonical_plot_domain_context(
+        artifacts_dir=artifacts_dir,
+        tenant_id=namespace.tenant_id,
+        farm_id=namespace.farm_id,
+        plot_id=plot_id,
+        geometry_hash=geometry_hash,
+    )
+    if polygon_geojson is None and isinstance(canonical_domain_ctx.get("polygon_geojson"), dict):
+        polygon_geojson = canonical_domain_ctx["polygon_geojson"]
+
     return {
         "artifacts_dir": artifacts_dir,
         "ns_name": ns_name,
         "geometry_hash": geometry_hash,
         "polygon_geojson": polygon_geojson,
-        "crop_identity_verified": crop_identity_verified,
+        "crop_identity_verified": bool(crop_identity_verified or canonical_domain_ctx.get("crop_identity_verified")),
+        "canonical_domain_ctx": canonical_domain_ctx,
         "worldline": worldline,
         "scene_store": scene_store,
         "reconstructor": reconstructor,
@@ -1945,6 +2019,7 @@ async def api_v2_reconcile_prospective_observations(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON request body") from None
 
     ctx = _resolve_plot_world_model_runtime(plot_id, namespace)
+    dom_ctx = ctx.get("canonical_domain_ctx") or {}
     try:
         reconcile_res = ctx["pipeline"].reconcile_plot_prospective_scores(
             plot_id=plot_id,
@@ -1958,6 +2033,12 @@ async def api_v2_reconcile_prospective_observations(
             prediction_source=str(body_dict.get("prediction_source") or "calibrated"),
             issue_next_forecasts=bool(body_dict.get("issue_next_forecasts")),
             reconstructor=ctx["reconstructor"],
+            daily_weather=dom_ctx.get("daily_weather"),
+            crop_context=dom_ctx.get("crop_context"),
+            soil_context=dom_ctx.get("soil_context"),
+            management_events=dom_ctx.get("management_events"),
+            crop_fusion=dom_ctx.get("crop_fusion"),
+            domain_chronology=dom_ctx.get("domain_chronology"),
         )
         qualification = ctx["pipeline"].evaluate_continuous_qualification(
             plot_id=plot_id,
@@ -2006,6 +2087,7 @@ async def api_v2_ingest_and_score_prospective_observation(
         )
 
     ctx = _resolve_plot_world_model_runtime(plot_id, namespace)
+    dom_ctx = ctx.get("canonical_domain_ctx") or {}
     try:
         ingest_res = ctx["pipeline"].ingest_and_score_observation(
             plot_id=plot_id,
@@ -2021,6 +2103,12 @@ async def api_v2_ingest_and_score_prospective_observation(
             prediction_source=str(body_dict.get("prediction_source") or "calibrated"),
             issue_next_forecasts=bool(body_dict.get("issue_next_forecasts")),
             reconstructor=ctx["reconstructor"],
+            daily_weather=dom_ctx.get("daily_weather"),
+            crop_context=dom_ctx.get("crop_context"),
+            soil_context=dom_ctx.get("soil_context"),
+            management_events=dom_ctx.get("management_events"),
+            crop_fusion=dom_ctx.get("crop_fusion"),
+            domain_chronology=dom_ctx.get("domain_chronology"),
             crop_identity_verified=ctx["crop_identity_verified"],
         )
     except (ProspectiveLedgerError, TypeError) as exc:
@@ -2028,6 +2116,64 @@ async def api_v2_ingest_and_score_prospective_observation(
 
     _invalidate_hist_intel_cache_for_plot(namespace.stable_key(), plot_id)
     return ingest_res
+
+
+@app.post("/v2/plots/{plot_id}/autonomous-cycle")
+async def api_v2_run_autonomous_world_model_cycle(
+    plot_id: str,
+    request: Request,
+    namespace: PlotNamespace = Depends(require_internal_service_request),
+):
+    """Execute one autonomous V4 lifecycle cycle (discover -> admit -> pre-assimilation score -> assimilate -> forecast -> audit)."""
+    from services.agribrain.layer05_asmae.history.autonomous_lifecycle import (
+        AutonomousWorldModelLifecycle,
+    )
+    from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import (
+        ProspectiveLedgerError,
+    )
+
+    raw_body = await request.body()
+    body_dict: Dict[str, Any] = {}
+    if raw_body:
+        try:
+            parsed = json.loads(raw_body.decode("utf-8"))
+            if isinstance(parsed, dict):
+                body_dict = parsed
+        except Exception:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON request body") from None
+
+    ctx = _resolve_plot_world_model_runtime(plot_id, namespace)
+    dom_ctx = ctx.get("canonical_domain_ctx") or {}
+    lifecycle = AutonomousWorldModelLifecycle(
+        worldline=ctx["worldline"],
+        reconstructor=ctx["reconstructor"],
+        ledger=ctx["ledger"],
+        scene_store=ctx["scene_store"],
+        pipeline=ctx["pipeline"],
+    )
+    try:
+        receipt = lifecycle.run_cycle(
+            plot_id=plot_id,
+            tenant_id=namespace.tenant_id,
+            farm_id=namespace.farm_id,
+            geometry_hash=ctx["geometry_hash"],
+            polygon_geojson=ctx["polygon_geojson"],
+            namespace=ctx["ns_name"],
+            daily_weather=dom_ctx.get("daily_weather"),
+            crop_context=dom_ctx.get("crop_context"),
+            soil_context=dom_ctx.get("soil_context"),
+            management_events=dom_ctx.get("management_events"),
+            crop_fusion=dom_ctx.get("crop_fusion"),
+            domain_chronology=dom_ctx.get("domain_chronology"),
+            issue_next_forecasts=bool(body_dict.get("issue_next_forecasts", True)),
+            discover_from_scene_store=bool(body_dict.get("discover_from_scene_store", True)),
+            crop_identity_verified=ctx["crop_identity_verified"],
+        )
+    except (ProspectiveLedgerError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    _invalidate_hist_intel_cache_for_plot(namespace.stable_key(), plot_id)
+    return receipt.to_dict() if hasattr(receipt, "to_dict") else dict(receipt)
 
 
 _SENSITIVE_BENCHMARK_KEYS = {

@@ -324,6 +324,57 @@ def _atomic(path: Path, payload: Dict[str, Any]) -> None:
             pass
 
 
+def _write_immutable_exclusive(path: Path, payload: Dict[str, Any]) -> bool:
+    """Create an immutable JSON artifact atomically without a 0-byte visibility window.
+
+    Writes and fsyncs the full payload to a unique temp file in ``path.parent`` first,
+    then atomically links it to ``path`` via ``os.link``. Returns True if created by
+    this call, or False if ``path`` already existed.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp"
+    )
+    try:
+        with temporary.open("xb") as handle:
+            handle.write(_json_bytes(payload))
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(temporary, path)
+            return True
+        except FileExistsError:
+            return False
+        except OSError:
+            if path.exists():
+                return False
+            os.replace(temporary, path)
+            return True
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _read_with_retry(
+    path: Path,
+    required_key: str,
+    attempts: int = 100,
+    delay_s: float = 0.002,
+) -> Dict[str, Any]:
+    """Read a JSON dict artifact, retrying briefly if another process is finishing flush."""
+    existing = _read(path)
+    if existing and existing.get(required_key):
+        return existing
+    for _ in range(attempts):
+        time.sleep(delay_s)
+        existing = _read(path)
+        if existing and existing.get(required_key):
+            return existing
+    return existing
+
+
 _PLOT_MUTEXES: Dict[str, threading.Lock] = {}
 _PLOT_MUTEXES_LOCK = threading.Lock()
 
@@ -1024,17 +1075,6 @@ def publish_canonical_plot_snapshot(
         inv_hash = compute_surface_inventory_hash(surfaces)
         immutable_frontend_payload["surface_inventory_hash"] = inv_hash
 
-    publication_timestamp = datetime.now(timezone.utc).isoformat()
-    existing_node_for_retry = _read(node_path) if node_path.exists() else None
-    if existing_node_for_retry and existing_node_for_retry.get("published_at"):
-        published_at_str = str(existing_node_for_retry.get("published_at"))
-        publication_timestamp = str(existing_node_for_retry.get("recorded_at") or publication_timestamp)
-    else:
-        published_at_str = (
-            immutable_frontend_payload.get("published_at")
-            or immutable_frontend_payload.get("publishedAt")
-            or publication_timestamp
-        )
     evidence_cutoff_str = (
         scientific_result.get("evidence_cutoff_at")
         or scientific_result.get("evidence_cutoff")
@@ -1093,61 +1133,10 @@ def publish_canonical_plot_snapshot(
     else:
         crop_cycle_id = None
 
-    immutable_frontend_payload["published_at"] = published_at_str
     immutable_frontend_payload["evidence_cutoff_at"] = evidence_cutoff_str
     immutable_frontend_payload["observation_window"] = obs_win
     if crop_cycle_id:
         immutable_frontend_payload["crop_cycle_id"] = crop_cycle_id
-
-    envelope: Dict[str, Any] = {
-        "contract_version": PLOT_SNAPSHOT_CONTRACT_VERSION,
-        "snapshot_kind": normalized_kind,
-        "publication_authority": pub_auth,
-        "snapshot_id": snapshot_id,
-        "tenant_id": ns.tenant_id,
-        "farm_id": ns.farm_id,
-        "plot_id": ns.plot_id,
-        "geometry_hash": str(geometry_hash or ""),
-        "recorded_at": publication_timestamp,
-        "published_at": published_at_str,
-        "evidence_cutoff_at": evidence_cutoff_str,
-        "observation_window": obs_win,
-        "crop_cycle_id": crop_cycle_id,
-        "supersedes_snapshot_id": prior_head.get("snapshot_id"),
-        "job_id": str(job_id),
-        "manifest_hash": str(manifest_hash),
-        "crop_posterior_lineage": scientific_result.get("crop_posterior_lineage"),
-        "crop_worldline_event_id": scientific_result.get(
-            "crop_worldline_event_id"
-        ),
-        "phenology_worldline_event_id": scientific_result.get(
-            "phenology_worldline_event_id"
-        ),
-        "crop_evidence_ledger_hash": scientific_result.get(
-            "crop_evidence_ledger_hash"
-        ),
-        "crop_influence_manifest_hash": scientific_result.get(
-            "crop_influence_manifest_hash"
-        ),
-        "frontend_payload": immutable_frontend_payload,
-    }
-    if normalized_kind == "asmae":
-        envelope["asmae_content_hash"] = scientific_result.get("content_hash")
-        envelope["asmae"] = scientific_result
-    else:
-        envelope["scientific_content_hash"] = scientific_result.get("content_hash")
-        envelope["scientific_result"] = scientific_result
-
-    replay_receipt = (
-        scientific_result.get("bitemporal_replay_receipt")
-        or (execution_identity or {}).get("bitemporal_replay_receipt")
-    )
-    if replay_receipt:
-        envelope["bitemporal_replay_receipt"] = replay_receipt
-        envelope["evidence_set_digest"] = replay_receipt.get("evidence_set_digest")
-
-    hashable_envelope = {k: v for k, v in envelope.items() if not k.endswith("_ref")}
-    envelope["node_hash"] = hashlib.sha256(_json_bytes(hashable_envelope)).hexdigest()
 
     comparable_keys = (
         (
@@ -1169,29 +1158,16 @@ def publish_canonical_plot_snapshot(
         )
     )
 
-    if node_path.exists():
-        existing = _read(node_path)
-        if not existing or not existing.get("node_hash"):
-            for _ in range(50):
-                time.sleep(0.002)
-                existing = _read(node_path)
-                if existing and existing.get("node_hash"):
-                    break
-        if not existing or not existing.get("node_hash"):
-            with open(node_path, "wb") as handle:
-                handle.write(_json_bytes(envelope))
-                handle.flush()
-                os.fsync(handle.fileno())
-            existing = envelope
+    def _validate_existing_node(existing_node: Dict[str, Any], incoming_envelope: Dict[str, Any]) -> None:
         existing_num_hash = (
-            (existing.get("scientific_result") or {}).get("asmae_numerical_digest")
-            or ((existing.get("frontend_payload") or {}).get("asmae_posterior_numerical_record") or {}).get("numerical_vector_hash")
-            or (existing.get("asmae") or {}).get("asmae_numerical_digest")
+            (existing_node.get("scientific_result") or {}).get("asmae_numerical_digest")
+            or ((existing_node.get("frontend_payload") or {}).get("asmae_posterior_numerical_record") or {}).get("numerical_vector_hash")
+            or (existing_node.get("asmae") or {}).get("asmae_numerical_digest")
         )
         incoming_num_hash = (
-            (envelope.get("scientific_result") or {}).get("asmae_numerical_digest")
-            or ((envelope.get("frontend_payload") or {}).get("asmae_posterior_numerical_record") or {}).get("numerical_vector_hash")
-            or (envelope.get("asmae") or {}).get("asmae_numerical_digest")
+            (incoming_envelope.get("scientific_result") or {}).get("asmae_numerical_digest")
+            or ((incoming_envelope.get("frontend_payload") or {}).get("asmae_posterior_numerical_record") or {}).get("numerical_vector_hash")
+            or (incoming_envelope.get("asmae") or {}).get("asmae_numerical_digest")
             or ((immutable_frontend_payload.get("asmae_posterior_numerical_record") or {})).get("numerical_vector_hash")
         )
         if existing_num_hash and incoming_num_hash and existing_num_hash != incoming_num_hash:
@@ -1205,266 +1181,309 @@ def publish_canonical_plot_snapshot(
 
         if any(
             (
-                (existing.get(key) or "asmae") != envelope.get(key)
+                (existing_node.get(key) or "asmae") != incoming_envelope.get(key)
                 if key == "snapshot_kind" and normalized_kind == "asmae"
-                else existing.get(key) != envelope.get(key)
+                else existing_node.get(key) != incoming_envelope.get(key)
             )
             for key in comparable_keys
         ):
             raise ValueError("immutable plot snapshot collision")
-        existing_sci = existing.get("asmae") or existing.get("scientific_result")
-        incoming_sci = envelope.get("asmae") or envelope.get("scientific_result")
+
+        existing_sci = existing_node.get("asmae") or existing_node.get("scientific_result")
+        incoming_sci = incoming_envelope.get("asmae") or incoming_envelope.get("scientific_result")
         if existing_sci and incoming_sci and existing_sci != incoming_sci:
             raise ValueError("immutable plot snapshot collision: scientific result mismatch")
+
         existing_hashable = {
-            key: value for key, value in existing.items() if key != "node_hash"
+            key: value for key, value in existing_node.items() if key != "node_hash"
         }
-        if existing.get("node_hash") != hashlib.sha256(
+        if existing_node.get("node_hash") != hashlib.sha256(
             _json_bytes(existing_hashable)
         ).hexdigest():
             raise ValueError("existing immutable plot snapshot hash is invalid")
-        envelope = existing
-    else:
-        try:
-            descriptor = os.open(str(node_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(_json_bytes(envelope))
-                handle.flush()
-                os.fsync(handle.fileno())
-        except FileExistsError:
-            # Wait for winning publisher to finish flushing node file
-            existing = {}
-            for _ in range(200):
-                existing = _read(node_path)
-                if existing and existing.get("node_hash"):
-                    break
-                time.sleep(0.002)
 
-            existing_num_hash = (
-                (existing.get("scientific_result") or {}).get("asmae_numerical_digest")
-                or ((existing.get("frontend_payload") or {}).get("asmae_posterior_numerical_record") or {}).get("numerical_vector_hash")
-                or (existing.get("asmae") or {}).get("asmae_numerical_digest")
-            )
-            incoming_num_hash = (
-                (envelope.get("scientific_result") or {}).get("asmae_numerical_digest")
-                or ((envelope.get("frontend_payload") or {}).get("asmae_posterior_numerical_record") or {}).get("numerical_vector_hash")
-                or (envelope.get("asmae") or {}).get("asmae_numerical_digest")
-                or ((immutable_frontend_payload.get("asmae_posterior_numerical_record") or {})).get("numerical_vector_hash")
-            )
-            if existing_num_hash and incoming_num_hash and existing_num_hash != incoming_num_hash:
-                raise ValueError(
-                    f"immutable plot snapshot collision: numerical record mismatch (existing={existing_num_hash}, incoming={incoming_num_hash})"
-                )
-            if existing_num_hash and not incoming_num_hash:
-                raise ValueError("immutable plot snapshot collision: numerical record presence mismatch")
-            if not existing_num_hash and incoming_num_hash:
-                raise ValueError("immutable plot snapshot collision: numerical record presence mismatch")
-
-            if any(
-                (
-                    (existing.get(key) or "asmae") != envelope.get(key)
-                    if key == "snapshot_kind" and normalized_kind == "asmae"
-                    else existing.get(key) != envelope.get(key)
-                )
-                for key in comparable_keys
-            ):
-                raise ValueError("immutable plot snapshot collision")
-
-            existing_sci = existing.get("asmae") or existing.get("scientific_result")
-            incoming_sci = envelope.get("asmae") or envelope.get("scientific_result")
-            if existing_sci and incoming_sci and existing_sci != incoming_sci:
-                raise ValueError("immutable plot snapshot collision: scientific result mismatch")
-
-            if existing.get("node_hash") != envelope.get("node_hash"):
-                raise ValueError("immutable plot snapshot collision: node content hash mismatch")
-
-            envelope = existing
-
-    publication_dir = directory / "publications"
-    publication_dir.mkdir(parents=True, exist_ok=True)
-    safe_job_id = hashlib.sha256(str(job_id).encode("utf-8")).hexdigest()[:32]
-    publication_path = publication_dir / f"{safe_job_id}.json"
-    logical_publication_ref = str(publication_path)
-
-    publication = {
-        "contract_version": PLOT_PUBLICATION_CONTRACT_VERSION,
-        "snapshot_kind": normalized_kind,
-        "publication_authority": pub_auth,
-        "tenant_id": ns.tenant_id,
-        "farm_id": ns.farm_id,
-        "plot_id": ns.plot_id,
-        "geometry_hash": str(geometry_hash or ""),
-        "snapshot_id": snapshot_id,
-        "job_id": str(job_id),
-        "manifest_hash": str(manifest_hash),
-        "crop_posterior_lineage": envelope.get("crop_posterior_lineage"),
-        "crop_worldline_event_id": envelope.get("crop_worldline_event_id"),
-        "phenology_worldline_event_id": envelope.get(
-            "phenology_worldline_event_id"
-        ),
-        "node_ref": logical_node_ref,
-        "node_hash": envelope.get("node_hash"),
-        "frontend_payload": immutable_frontend_payload,
-        "published_at": published_at_str,
-        "evidence_cutoff_at": evidence_cutoff_str,
-        "observation_window": obs_win,
-        "crop_cycle_id": crop_cycle_id,
-        "recorded_at": publication_timestamp,
-    }
-    if envelope.get("bitemporal_replay_receipt"):
-        publication["bitemporal_replay_receipt"] = envelope["bitemporal_replay_receipt"]
-        publication["evidence_set_digest"] = envelope.get("evidence_set_digest")
-
-    hashable_pub = {k: v for k, v in publication.items() if not k.endswith("_ref")}
-    publication["publication_hash"] = hashlib.sha256(_json_bytes(hashable_pub)).hexdigest()
-
-    if publication_path.exists():
-        existing_publication = _read(publication_path)
-        if not existing_publication:
-            with open(publication_path, "wb") as handle:
-                handle.write(_json_bytes(publication))
-                handle.flush()
-                os.fsync(handle.fileno())
-            existing_publication = publication
+    def _validate_existing_publication(
+        existing_pub: Dict[str, Any],
+        incoming_pub: Dict[str, Any],
+        expected_node_hash: Any,
+    ) -> None:
         if (
-            existing_publication.get("job_id") != str(job_id)
-            or existing_publication.get("manifest_hash") != str(manifest_hash)
-            or existing_publication.get("snapshot_id") != snapshot_id
-            or existing_publication.get("node_hash") != envelope.get("node_hash")
-            or existing_publication.get("frontend_payload") != publication.get("frontend_payload")
+            existing_pub.get("job_id") != str(job_id)
+            or existing_pub.get("manifest_hash") != str(manifest_hash)
+            or existing_pub.get("snapshot_id") != snapshot_id
+            or existing_pub.get("node_hash") != expected_node_hash
+            or existing_pub.get("frontend_payload") != incoming_pub.get("frontend_payload")
         ):
             raise ValueError("immutable plot frontend publication collision")
         existing_hashable = {
-            key: value for key, value in existing_publication.items()
+            key: value for key, value in existing_pub.items()
             if not key.endswith("_ref") and key != "publication_hash"
         }
-        if existing_publication.get("publication_hash") != hashlib.sha256(
+        if existing_pub.get("publication_hash") != hashlib.sha256(
             _json_bytes(existing_hashable)
         ).hexdigest():
             raise ValueError("existing frontend publication hash is invalid")
-        publication = existing_publication
-    else:
-        try:
-            publication_descriptor = os.open(str(publication_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            with os.fdopen(publication_descriptor, "wb") as handle:
-                handle.write(_json_bytes(publication))
-                handle.flush()
-                os.fsync(handle.fileno())
-        except FileExistsError:
-            existing_publication = _read(publication_path)
-            if existing_publication.get("publication_hash") != publication.get("publication_hash"):
-                raise ValueError("immutable plot frontend publication collision")
-            publication = existing_publication
 
-    # Receipt construction is deliberately last: node -> publication ->
-    # receipt.  This avoids the former mutation cycle where receipt fields
-    # changed the already-hashed frontend payload.
-    receipt_dir = directory / "receipts"
-    receipt_dir.mkdir(parents=True, exist_ok=True)
-    receipt_path = receipt_dir / f"{safe_job_id}.json"
-    logical_receipt_ref = str(receipt_path)
-    identity = dict(execution_identity or {})
-    receipt = {
-        "contract_version": PLOT_SNAPSHOT_RECEIPT_CONTRACT_VERSION,
-        "snapshot_kind": normalized_kind,
-        "publication_authority": pub_auth,
-        "tenant_id": ns.tenant_id,
-        "farm_id": ns.farm_id,
-        "plot_id": ns.plot_id,
-        "geometry_hash": str(geometry_hash or ""),
-        "snapshot_id": snapshot_id,
-        "node_ref": logical_node_ref,
-        "node_hash": envelope.get("node_hash"),
-        "source_node_job_id": envelope.get("job_id"),
-        "source_node_manifest_hash": envelope.get("manifest_hash"),
-        "job_id": str(job_id),
-        "manifest_hash": str(manifest_hash),
-        "crop_posterior_lineage": envelope.get("crop_posterior_lineage"),
-        "crop_worldline_event_id": envelope.get("crop_worldline_event_id"),
-        "phenology_worldline_event_id": envelope.get(
-            "phenology_worldline_event_id"
-        ),
-        "worker_contract_version": identity.get("worker_contract_version"),
-        "capability_contract_version": identity.get("capability_contract_version"),
-        "capability_plan_hash": identity.get("capability_plan_hash"),
-        "frontend_publication_ref": logical_publication_ref,
-        "frontend_publication_hash": publication.get("publication_hash"),
-        "equivalence_reason": "scientific_content_hash_equivalent",
-        "recorded_at": datetime.now(timezone.utc).isoformat(),
-    }
-    if envelope.get("bitemporal_replay_receipt"):
-        receipt["bitemporal_replay_receipt"] = envelope["bitemporal_replay_receipt"]
-        receipt["evidence_set_digest"] = envelope.get("evidence_set_digest")
-
-    hashable_receipt = {
-        key: value for key, value in receipt.items() if not key.endswith("_ref")
-    }
-    receipt["receipt_hash"] = hashlib.sha256(
-        _json_bytes(hashable_receipt)
-    ).hexdigest()
-
-    if receipt_path.exists():
-        existing_receipt = _read(receipt_path)
-        if not existing_receipt:
-            with open(receipt_path, "wb") as handle:
-                handle.write(_json_bytes(receipt))
-                handle.flush()
-                os.fsync(handle.fileno())
-            existing_receipt = receipt
-        comparable = {k: receipt.get(k) for k in receipt if k not in {"recorded_at", "receipt_hash"}}
-        existing_comparable = {k: existing_receipt.get(k) for k in receipt if k not in {"recorded_at", "receipt_hash"}}
+    def _validate_existing_receipt(existing_rcpt: Dict[str, Any], incoming_rcpt: Dict[str, Any]) -> None:
+        comparable = {
+            k: incoming_rcpt.get(k) for k in incoming_rcpt if k not in {"recorded_at", "receipt_hash"}
+        }
+        existing_comparable = {
+            k: existing_rcpt.get(k) for k in incoming_rcpt if k not in {"recorded_at", "receipt_hash"}
+        }
         if comparable != existing_comparable:
             raise ValueError("immutable plot snapshot publication receipt collision")
-        receipt = existing_receipt
-    else:
-        try:
-            receipt_descriptor = os.open(str(receipt_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            with os.fdopen(receipt_descriptor, "wb") as handle:
-                handle.write(_json_bytes(receipt))
-                handle.flush()
-                os.fsync(handle.fileno())
-        except FileExistsError:
-            existing_receipt = _read(receipt_path)
-            comparable = {k: receipt.get(k) for k in receipt if k not in {"recorded_at", "receipt_hash"}}
-            existing_comparable = {k: existing_receipt.get(k) for k in receipt if k not in {"recorded_at", "receipt_hash"}}
-            if comparable != existing_comparable:
-                raise ValueError("immutable plot snapshot publication receipt collision")
-            receipt = existing_receipt
+        existing_rcpt_hashable = {
+            key: value for key, value in existing_rcpt.items()
+            if not key.endswith("_ref") and key != "receipt_hash"
+        }
+        if existing_rcpt.get("receipt_hash") != hashlib.sha256(
+            _json_bytes(existing_rcpt_hashable)
+        ).hexdigest():
+            raise ValueError("existing publication receipt hash is invalid")
 
-    head = {
-        "contract_version": PLOT_SNAPSHOT_CONTRACT_VERSION,
-        "snapshot_kind": normalized_kind,
-        "publication_authority": pub_auth,
-        "tenant_id": ns.tenant_id,
-        "farm_id": ns.farm_id,
-        "plot_id": ns.plot_id,
-        "geometry_hash": str(geometry_hash or ""),
-        "snapshot_id": snapshot_id,
-        "node_ref": logical_node_ref,
-        "node_hash": envelope.get("node_hash"),
-        "publication_job_id": str(job_id),
-        "publication_manifest_hash": str(manifest_hash),
-        "crop_posterior_lineage": envelope.get("crop_posterior_lineage"),
-        "crop_worldline_event_id": envelope.get("crop_worldline_event_id"),
-        "phenology_worldline_event_id": envelope.get(
-            "phenology_worldline_event_id"
-        ),
-        "publication_receipt_ref": logical_receipt_ref,
-        "publication_receipt_hash": receipt.get("receipt_hash"),
-        "frontend_publication_ref": logical_publication_ref,
-        "frontend_publication_hash": publication.get("publication_hash"),
-        "surface_inventory_hash": publication.get("frontend_payload", {}).get("surface_inventory_hash"),
-        "published_at": published_at_str,
-        "evidence_cutoff_at": evidence_cutoff_str,
-        "observation_window": obs_win,
-        "crop_cycle_id": crop_cycle_id,
-        "updated_at": publication_timestamp,
-    }
-    if envelope.get("bitemporal_replay_receipt"):
-        head["bitemporal_replay_receipt"] = envelope["bitemporal_replay_receipt"]
-        head["evidence_set_digest"] = envelope.get("evidence_set_digest")
-
+    # Serialize immutable artifact creation (node -> publication -> receipt)
+    # together with ledger commit & head supersession under the per-plot
+    # cross-process lock, while keeping prior_head captured before locking so
+    # competing supersession writers still detect concurrent head races.
     with _plot_publication_lock(directory):
+        publication_timestamp = datetime.now(timezone.utc).isoformat()
+        existing_node_for_retry = _read(node_path) if node_path.exists() else None
+        if existing_node_for_retry and existing_node_for_retry.get("published_at"):
+            published_at_str = str(existing_node_for_retry.get("published_at"))
+            publication_timestamp = str(existing_node_for_retry.get("recorded_at") or publication_timestamp)
+        else:
+            published_at_str = (
+                immutable_frontend_payload.get("published_at")
+                or immutable_frontend_payload.get("publishedAt")
+                or publication_timestamp
+            )
+        immutable_frontend_payload["published_at"] = published_at_str
+
+        envelope: Dict[str, Any] = {
+            "contract_version": PLOT_SNAPSHOT_CONTRACT_VERSION,
+            "snapshot_kind": normalized_kind,
+            "publication_authority": pub_auth,
+            "snapshot_id": snapshot_id,
+            "tenant_id": ns.tenant_id,
+            "farm_id": ns.farm_id,
+            "plot_id": ns.plot_id,
+            "geometry_hash": str(geometry_hash or ""),
+            "recorded_at": publication_timestamp,
+            "published_at": published_at_str,
+            "evidence_cutoff_at": evidence_cutoff_str,
+            "observation_window": obs_win,
+            "crop_cycle_id": crop_cycle_id,
+            "supersedes_snapshot_id": prior_head.get("snapshot_id"),
+            "job_id": str(job_id),
+            "manifest_hash": str(manifest_hash),
+            "crop_posterior_lineage": scientific_result.get("crop_posterior_lineage"),
+            "crop_worldline_event_id": scientific_result.get(
+                "crop_worldline_event_id"
+            ),
+            "phenology_worldline_event_id": scientific_result.get(
+                "phenology_worldline_event_id"
+            ),
+            "crop_evidence_ledger_hash": scientific_result.get(
+                "crop_evidence_ledger_hash"
+            ),
+            "crop_influence_manifest_hash": scientific_result.get(
+                "crop_influence_manifest_hash"
+            ),
+            "frontend_payload": immutable_frontend_payload,
+        }
+        if normalized_kind == "asmae":
+            envelope["asmae_content_hash"] = scientific_result.get("content_hash")
+            envelope["asmae"] = scientific_result
+        else:
+            envelope["scientific_content_hash"] = scientific_result.get("content_hash")
+            envelope["scientific_result"] = scientific_result
+
+        replay_receipt = (
+            scientific_result.get("bitemporal_replay_receipt")
+            or (execution_identity or {}).get("bitemporal_replay_receipt")
+        )
+        if replay_receipt:
+            envelope["bitemporal_replay_receipt"] = replay_receipt
+            envelope["evidence_set_digest"] = replay_receipt.get("evidence_set_digest")
+
+        hashable_envelope = {k: v for k, v in envelope.items() if not k.endswith("_ref")}
+        envelope["node_hash"] = hashlib.sha256(_json_bytes(hashable_envelope)).hexdigest()
+
+        if node_path.exists():
+            existing = _read_with_retry(node_path, "node_hash", attempts=50)
+            if (not existing or not existing.get("node_hash")) and node_path.stat().st_size == 0:
+                _atomic(node_path, envelope)
+                existing = envelope
+            _validate_existing_node(existing, envelope)
+            envelope = existing
+        else:
+            if not _write_immutable_exclusive(node_path, envelope):
+                existing = _read_with_retry(node_path, "node_hash", attempts=100)
+                if (not existing or not existing.get("node_hash")) and node_path.exists() and node_path.stat().st_size == 0:
+                    _atomic(node_path, envelope)
+                    existing = envelope
+                _validate_existing_node(existing, envelope)
+                envelope = existing
+
+        # Synchronize publication timestamps with the authoritative immutable node
+        # so concurrent identical writers compute identical frontend publication hashes.
+        if envelope.get("published_at"):
+            published_at_str = str(envelope.get("published_at"))
+            immutable_frontend_payload["published_at"] = published_at_str
+        if envelope.get("recorded_at"):
+            publication_timestamp = str(envelope.get("recorded_at"))
+
+        publication_dir = directory / "publications"
+        publication_dir.mkdir(parents=True, exist_ok=True)
+        safe_job_id = hashlib.sha256(str(job_id).encode("utf-8")).hexdigest()[:32]
+        publication_path = publication_dir / f"{safe_job_id}.json"
+        logical_publication_ref = str(publication_path)
+
+        publication = {
+            "contract_version": PLOT_PUBLICATION_CONTRACT_VERSION,
+            "snapshot_kind": normalized_kind,
+            "publication_authority": pub_auth,
+            "tenant_id": ns.tenant_id,
+            "farm_id": ns.farm_id,
+            "plot_id": ns.plot_id,
+            "geometry_hash": str(geometry_hash or ""),
+            "snapshot_id": snapshot_id,
+            "job_id": str(job_id),
+            "manifest_hash": str(manifest_hash),
+            "crop_posterior_lineage": envelope.get("crop_posterior_lineage"),
+            "crop_worldline_event_id": envelope.get("crop_worldline_event_id"),
+            "phenology_worldline_event_id": envelope.get(
+                "phenology_worldline_event_id"
+            ),
+            "node_ref": logical_node_ref,
+            "node_hash": envelope.get("node_hash"),
+            "frontend_payload": immutable_frontend_payload,
+            "published_at": published_at_str,
+            "evidence_cutoff_at": evidence_cutoff_str,
+            "observation_window": obs_win,
+            "crop_cycle_id": crop_cycle_id,
+            "recorded_at": publication_timestamp,
+        }
+        if envelope.get("bitemporal_replay_receipt"):
+            publication["bitemporal_replay_receipt"] = envelope["bitemporal_replay_receipt"]
+            publication["evidence_set_digest"] = envelope.get("evidence_set_digest")
+
+        hashable_pub = {k: v for k, v in publication.items() if not k.endswith("_ref")}
+        publication["publication_hash"] = hashlib.sha256(_json_bytes(hashable_pub)).hexdigest()
+
+        if publication_path.exists():
+            existing_publication = _read_with_retry(publication_path, "publication_hash", attempts=50)
+            if not existing_publication and publication_path.stat().st_size == 0:
+                _atomic(publication_path, publication)
+                existing_publication = publication
+            _validate_existing_publication(existing_publication, publication, envelope.get("node_hash"))
+            publication = existing_publication
+        else:
+            if not _write_immutable_exclusive(publication_path, publication):
+                existing_publication = _read_with_retry(publication_path, "publication_hash", attempts=100)
+                if not existing_publication and publication_path.exists() and publication_path.stat().st_size == 0:
+                    _atomic(publication_path, publication)
+                    existing_publication = publication
+                _validate_existing_publication(existing_publication, publication, envelope.get("node_hash"))
+                publication = existing_publication
+
+        # Receipt construction is deliberately last: node -> publication ->
+        # receipt.  This avoids the former mutation cycle where receipt fields
+        # changed the already-hashed frontend payload.
+        receipt_dir = directory / "receipts"
+        receipt_dir.mkdir(parents=True, exist_ok=True)
+        receipt_path = receipt_dir / f"{safe_job_id}.json"
+        logical_receipt_ref = str(receipt_path)
+        identity = dict(execution_identity or {})
+        receipt = {
+            "contract_version": PLOT_SNAPSHOT_RECEIPT_CONTRACT_VERSION,
+            "snapshot_kind": normalized_kind,
+            "publication_authority": pub_auth,
+            "tenant_id": ns.tenant_id,
+            "farm_id": ns.farm_id,
+            "plot_id": ns.plot_id,
+            "geometry_hash": str(geometry_hash or ""),
+            "snapshot_id": snapshot_id,
+            "node_ref": logical_node_ref,
+            "node_hash": envelope.get("node_hash"),
+            "source_node_job_id": envelope.get("job_id"),
+            "source_node_manifest_hash": envelope.get("manifest_hash"),
+            "job_id": str(job_id),
+            "manifest_hash": str(manifest_hash),
+            "crop_posterior_lineage": envelope.get("crop_posterior_lineage"),
+            "crop_worldline_event_id": envelope.get("crop_worldline_event_id"),
+            "phenology_worldline_event_id": envelope.get(
+                "phenology_worldline_event_id"
+            ),
+            "worker_contract_version": identity.get("worker_contract_version"),
+            "capability_contract_version": identity.get("capability_contract_version"),
+            "capability_plan_hash": identity.get("capability_plan_hash"),
+            "frontend_publication_ref": logical_publication_ref,
+            "frontend_publication_hash": publication.get("publication_hash"),
+            "equivalence_reason": "scientific_content_hash_equivalent",
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if envelope.get("bitemporal_replay_receipt"):
+            receipt["bitemporal_replay_receipt"] = envelope["bitemporal_replay_receipt"]
+            receipt["evidence_set_digest"] = envelope.get("evidence_set_digest")
+
+        hashable_receipt = {
+            key: value for key, value in receipt.items() if not key.endswith("_ref")
+        }
+        receipt["receipt_hash"] = hashlib.sha256(
+            _json_bytes(hashable_receipt)
+        ).hexdigest()
+
+        if receipt_path.exists():
+            existing_receipt = _read_with_retry(receipt_path, "receipt_hash", attempts=50)
+            if not existing_receipt and receipt_path.stat().st_size == 0:
+                _atomic(receipt_path, receipt)
+                existing_receipt = receipt
+            _validate_existing_receipt(existing_receipt, receipt)
+            receipt = existing_receipt
+        else:
+            if not _write_immutable_exclusive(receipt_path, receipt):
+                existing_receipt = _read_with_retry(receipt_path, "receipt_hash", attempts=100)
+                if not existing_receipt and receipt_path.exists() and receipt_path.stat().st_size == 0:
+                    _atomic(receipt_path, receipt)
+                    existing_receipt = receipt
+                _validate_existing_receipt(existing_receipt, receipt)
+                receipt = existing_receipt
+
+        head = {
+            "contract_version": PLOT_SNAPSHOT_CONTRACT_VERSION,
+            "snapshot_kind": normalized_kind,
+            "publication_authority": pub_auth,
+            "tenant_id": ns.tenant_id,
+            "farm_id": ns.farm_id,
+            "plot_id": ns.plot_id,
+            "geometry_hash": str(geometry_hash or ""),
+            "snapshot_id": snapshot_id,
+            "node_ref": logical_node_ref,
+            "node_hash": envelope.get("node_hash"),
+            "publication_job_id": str(job_id),
+            "publication_manifest_hash": str(manifest_hash),
+            "crop_posterior_lineage": envelope.get("crop_posterior_lineage"),
+            "crop_worldline_event_id": envelope.get("crop_worldline_event_id"),
+            "phenology_worldline_event_id": envelope.get(
+                "phenology_worldline_event_id"
+            ),
+            "publication_receipt_ref": logical_receipt_ref,
+            "publication_receipt_hash": receipt.get("receipt_hash"),
+            "frontend_publication_ref": logical_publication_ref,
+            "frontend_publication_hash": publication.get("publication_hash"),
+            "surface_inventory_hash": publication.get("frontend_payload", {}).get("surface_inventory_hash"),
+            "published_at": published_at_str,
+            "evidence_cutoff_at": evidence_cutoff_str,
+            "observation_window": obs_win,
+            "crop_cycle_id": crop_cycle_id,
+            "updated_at": publication_timestamp,
+        }
+        if envelope.get("bitemporal_replay_receipt"):
+            head["bitemporal_replay_receipt"] = envelope["bitemporal_replay_receipt"]
+            head["evidence_set_digest"] = envelope.get("evidence_set_digest")
+
         reconcile_publication_ledger_and_head(directory, ns)
         current_head_check = _read(_head_path(ns))
 

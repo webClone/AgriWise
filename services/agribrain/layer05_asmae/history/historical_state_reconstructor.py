@@ -75,6 +75,7 @@ from services.agribrain.world_model.canonical_worldline import (
     WorldlineEventProposal,
     _parse_utc_iso,
 )
+from .world_model_contracts import build_geographical_grid_identity
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +108,7 @@ def filter_causal_daily_weather_at_cutoff(
     *,
     knowledge_cutoff_dt: Optional[datetime] = None,
     enforce_publication_lag: bool = False,
+    strict_causal_availability: Optional[bool] = None,
     stats_out: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """Restrict daily weather aggregates strictly to what was observable by `cutoff_dt` (and optional K).
@@ -115,8 +117,15 @@ def filter_causal_daily_weather_at_cutoff(
     unless explicitly stamped with `observed_before` / `issued_at` / `as_of <= cutoff_dt`.
     When `enforce_publication_lag=True` and `knowledge_cutoff_dt` is supplied, records
     carrying `available_at` later than `knowledge_cutoff_dt` (e.g., 5-day ERA5 backfill lag)
-    are withheld as non-available at knowledge cutoff K.
+    are withheld as non-available at knowledge cutoff K. When `strict_causal_availability`
+    is True (or None with `enforce_publication_lag=True and knowledge_cutoff_dt is not None`),
+    records missing `available_at` fail closed and are excluded.
     """
+    strict_eff = (
+        bool(strict_causal_availability)
+        if strict_causal_availability is not None
+        else bool(enforce_publication_lag and knowledge_cutoff_dt is not None)
+    )
     c_day = cutoff_dt.date()
     c_iso = c_day.isoformat()
     is_day_end = cutoff_dt.hour >= 23 and cutoff_dt.minute >= 59
@@ -125,6 +134,8 @@ def filter_causal_daily_weather_at_cutoff(
     excluded_valid_cutoff = 0
     excluded_lag_k = 0
     excluded_invalid_avail = 0
+    missing_avail_days = 0
+    excluded_missing_avail_days = 0
     reanalysis_days = 0
     observed_days = 0
     max_lag_days = 0
@@ -159,6 +170,13 @@ def filter_causal_daily_weather_at_cutoff(
             if enforce_publication_lag and k_eff is not None and avail_dt > k_eff:
                 excluded_lag_k += 1
                 continue
+        else:
+            if str(w.get("source_role") or "") != "causal_doy_climatology_projection":
+                missing_avail_days += 1
+                if strict_eff:
+                    excluded_missing_avail_days += 1
+                    excluded_lag_k += 1
+                    continue
         row = dict(w)
         reality = str(row.get("source_reality") or "")
         if reality == "reanalysis_archive":
@@ -169,12 +187,23 @@ def filter_causal_daily_weather_at_cutoff(
         if lag_v > max_lag_days:
             max_lag_days = lag_v
         out[d_clean] = row
+    admitted_missing = missing_avail_days - excluded_missing_avail_days
+    availability_mode = (
+        "degraded_retrospective_missing_availability"
+        if admitted_missing > 0
+        else "strict_causal_availability_verified"
+    )
     if stats_out is not None:
         stats_out.update({
             "admitted_days": len(out),
             "excluded_after_valid_cutoff": excluded_valid_cutoff,
             "excluded_reanalysis_lag_count": excluded_lag_k,
+            "filtered_by_publication_lag_days": excluded_lag_k,
             "excluded_invalid_availability_count": excluded_invalid_avail,
+            "missing_availability_days": missing_avail_days,
+            "excluded_missing_availability_days": excluded_missing_avail_days,
+            "strict_causal_availability": bool(strict_eff),
+            "weather_availability_mode": availability_mode,
             "reanalysis_days": reanalysis_days,
             "observed_days": observed_days,
             "max_reanalysis_lag_days": max_lag_days,
@@ -187,6 +216,8 @@ def summarize_weather_provenance(
     daily_weather: Optional[Dict[str, Dict[str, Any]]],
     *,
     knowledge_cutoff_dt: Optional[datetime] = None,
+    excluded_missing_availability_days: int = 0,
+    strict_causal_availability: bool = False,
 ) -> Dict[str, Any]:
     """Summarize daily weather provenance roles, reanalysis publication lag, and K exposure."""
     rows = [w for w in (daily_weather or {}).values() if isinstance(w, dict)]
@@ -197,18 +228,28 @@ def summarize_weather_provenance(
     max_lag = max((int(w.get("reanalysis_lag_days") or 0) for w in rows), default=0)
     lag_exposed = 0
     invalid_avail = 0
-    if knowledge_cutoff_dt is not None:
-        for w in rows:
-            av = w.get("available_at")
-            if av is not None and str(av).strip() != "":
-                try:
-                    av_dt = _parse_utc_iso(av)
-                except Exception:
-                    av_dt = None
-                if av_dt is None:
-                    invalid_avail += 1
-                elif av_dt > knowledge_cutoff_dt:
-                    lag_exposed += 1
+    missing_avail = 0
+    for w in rows:
+        if str(w.get("source_role") or "") == "causal_doy_climatology_projection":
+            continue
+        av = w.get("available_at")
+        if av is None or str(av).strip() == "":
+            missing_avail += 1
+            continue
+        if knowledge_cutoff_dt is not None:
+            try:
+                av_dt = _parse_utc_iso(av)
+            except Exception:
+                av_dt = None
+            if av_dt is None:
+                invalid_avail += 1
+            elif av_dt > knowledge_cutoff_dt:
+                lag_exposed += 1
+    availability_mode = (
+        "degraded_retrospective_missing_availability"
+        if missing_avail > 0
+        else "strict_causal_availability_verified"
+    )
     return {
         "total_days": len(rows),
         "source_realities": realities,
@@ -218,10 +259,18 @@ def summarize_weather_provenance(
         "max_reanalysis_lag_days": max_lag,
         "days_beyond_reanalysis_lag_at_k": lag_exposed,
         "invalid_availability_days": invalid_avail,
+        "missing_availability_days": missing_avail,
+        "excluded_missing_availability_days": int(excluded_missing_availability_days),
+        "strict_causal_availability": bool(strict_causal_availability),
+        "weather_availability_mode": availability_mode,
         "weather_availability_note": (
             f"ERA5 reanalysis records carry {max_lag}d publication lag metadata (`available_at`); historical replay assumes full historical availability unless `enforce_publication_lag=True`."
             if reanalysis_cnt > 0
-            else "No reanalysis publication-lag records detected."
+            else (
+                f"{missing_avail} weather records lack `available_at` metadata (degraded retrospective mode)."
+                if missing_avail > 0
+                else "No reanalysis publication-lag records detected."
+            )
         ),
     }
 
@@ -234,6 +283,8 @@ def build_prospective_weather_series(
     strict_previous_complete_day: bool = True,
     knowledge_cutoff_dt: Optional[datetime] = None,
     enforce_publication_lag: bool = True,
+    strict_causal_availability: Optional[bool] = None,
+    stats_out: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """Build strictly causal weather dict without intraday afternoon leakage.
 
@@ -243,6 +294,11 @@ def build_prospective_weather_series(
     the weather record carries an explicit timestamp (`issued_at`/`observed_before`)
     `<= issue_dt`. Dates from the cutoff onward use causal DOY/trailing climatology.
     """
+    strict_eff = (
+        bool(strict_causal_availability)
+        if strict_causal_availability is not None
+        else bool(enforce_publication_lag and knowledge_cutoff_dt is not None)
+    )
     issue_day = issue_dt.date()
     end_day = horizon_end_dt.date()
     issue_iso = issue_day.isoformat()
@@ -257,6 +313,8 @@ def build_prospective_weather_series(
     out: Dict[str, Dict[str, Any]] = {}
     past_rows: List[Tuple[datetime, Dict[str, Any]]] = []
     k_eff = knowledge_cutoff_dt or issue_dt
+    missing_avail_days = 0
+    excluded_missing_avail_days = 0
     for d_str, w in (daily_weather or {}).items():
         d_clean = str(d_str)[:10]
         if not isinstance(w, dict):
@@ -271,6 +329,12 @@ def build_prospective_weather_series(
                 continue
             if enforce_publication_lag and k_eff is not None and avail_dt > k_eff:
                 continue
+        else:
+            if str(w.get("source_role") or "") != "causal_doy_climatology_projection":
+                missing_avail_days += 1
+                if strict_eff:
+                    excluded_missing_avail_days += 1
+                    continue
         allow_same_day = False
         if d_clean == issue_iso and d_clean > realized_cutoff_iso:
             ts_tag = w.get("observed_before") or w.get("issued_at") or w.get("as_of")
@@ -328,6 +392,18 @@ def build_prospective_weather_series(
                 "source_role": "causal_doy_climatology_projection",
             }
         cur += timedelta(days=1)
+    if stats_out is not None:
+        admitted_missing = missing_avail_days - excluded_missing_avail_days
+        stats_out.update({
+            "missing_availability_days": missing_avail_days,
+            "excluded_missing_availability_days": excluded_missing_avail_days,
+            "strict_causal_availability": bool(strict_eff),
+            "weather_availability_mode": (
+                "degraded_retrospective_missing_availability"
+                if admitted_missing > 0
+                else "strict_causal_availability_verified"
+            ),
+        })
     return out
 
 
@@ -1241,6 +1317,7 @@ def _compute_causal_input_lineage_hashes(
     daily_weather: Optional[Dict[str, Dict[str, Any]]] = None,
     management_events: Optional[Sequence[Any]] = None,
     enforce_weather_publication_lag: bool = True,
+    strict_weather_availability: bool = False,
     prefix_events: Optional[Sequence[Mapping[str, Any]]] = None,
     n_ensemble: int = 25,
     n_zone_rows: int = 2,
@@ -1428,9 +1505,11 @@ def _compute_causal_input_lineage_hashes(
         cutoff_utc,
         knowledge_cutoff_dt=k_utc,
         enforce_publication_lag=enforce_weather_publication_lag,
+        strict_causal_availability=strict_weather_availability,
     )
     weather_payload = {
         "enforce_weather_publication_lag": bool(enforce_weather_publication_lag),
+        "strict_weather_availability": bool(strict_weather_availability),
         "weather": filtered_w,
     }
     weather_hash = hashlib.sha256(
@@ -1858,6 +1937,7 @@ class HistoricalStateReconstructor:
         spatial_obs_count: Optional[np.ndarray] = None,
         valid_time_T: Optional[str] = None,
         knowledge_cutoff_K: Optional[str] = None,
+        geometry_hash: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Assemble Layer-10 compatible 2D state surfaces with spatially varying local effective resolution."""
         if not has_spatial_observations or canonical_grid is None or spatial_delta is None:
@@ -2016,6 +2096,20 @@ class HistoricalStateReconstructor:
             ]
             stype = surface_type_map[s_name]
             is_sar_driven = s_name in ("root_zone_water", "surface_wetness_event", "structure")
+            surf_grid_identity = (
+                build_geographical_grid_identity(
+                    crs=canonical_grid.get("crs", "EPSG:4326"),
+                    transform=canonical_grid["transform"],
+                    width=W,
+                    height=H,
+                    resolution_m=eff_res_m,
+                    geometry_hash=str(geometry_hash or canonical_grid.get("geometry_hash") or ""),
+                    bounds=bounds,
+                    valid_mask=inside & np.isfinite(arr),
+                )
+                if canonical_grid.get("transform")
+                else None
+            )
             surfaces.append({
                 "surface_id": f"hist_{stype.lower()}",
                 "valid_time_T": valid_time_T,
@@ -2037,6 +2131,7 @@ class HistoricalStateReconstructor:
                 "limiting_factor": res_info["limiting_factor"],
                 "certified_1m": False,
                 "bounds": bounds,
+                "grid_identity": surf_grid_identity,
                 "values": values_list,
                 "uncertainty": unc_list,
                 "observed_ratio": round(float(np.mean(inside)), 4),
@@ -2084,6 +2179,7 @@ class HistoricalStateReconstructor:
         issued_iso: str,
         knowledge_cutoff_iso: str,
         target_valid_iso: str,
+        geometry_hash: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Propagate causal spatial state anomalies + uncertainty forward to target_valid_iso and derive channel grids."""
         if not surfaces_T or canonical_grid is None:
@@ -2175,6 +2271,20 @@ class HistoricalStateReconstructor:
                     [round(float(fc_unc_arr[r, c]), 4) if bool(valid_px[r, c]) else None for c in range(W_g)]
                     for r in range(H_g)
                 ]
+                fc_surf_grid_identity = (
+                    build_geographical_grid_identity(
+                        crs=canonical_grid.get("crs", "EPSG:4326"),
+                        transform=canonical_grid["transform"],
+                        width=W_g,
+                        height=H_g,
+                        resolution_m=float(s_T.get("effective_resolution_m") or canonical_grid.get("resolution_m", 10.0) or 10.0),
+                        geometry_hash=str(geometry_hash or canonical_grid.get("geometry_hash") or ""),
+                        bounds=canonical_grid.get("bounds"),
+                        valid_mask=valid_px,
+                    )
+                    if canonical_grid.get("transform")
+                    else None
+                )
                 spatial_forecast_surfaces.append({
                     "surface_id": f"fc_h{int(horizon_days)}_{stype.lower()}",
                     "type": stype,
@@ -2190,6 +2300,7 @@ class HistoricalStateReconstructor:
                     "effective_resolution_m": s_T.get("effective_resolution_m"),
                     "resolution_m": s_T.get("resolution_m"),
                     "bounds": s_T.get("bounds"),
+                    "grid_identity": fc_surf_grid_identity,
                     "min": round(float(np.min(fc_vals_px)), 4),
                     "max": round(float(np.max(fc_vals_px)), 4),
                     "mean": round(float(np.mean(fc_vals_px)), 4),
@@ -2287,6 +2398,18 @@ class HistoricalStateReconstructor:
                 [round(float(ch_sig_grid[r, c]), 4) if bool(inside_g[r, c]) and math.isfinite(float(ch_sig_grid[r, c])) else None for c in range(W_g)]
                 for r in range(H_g)
             ]
+            if canonical_grid.get("transform"):
+                ch_res_m = float(frozen_channels[ch].get("effective_resolution_m") or canonical_grid.get("resolution_m", 10.0) or 10.0)
+                frozen_channels[ch]["grid_identity"] = build_geographical_grid_identity(
+                    crs=canonical_grid.get("crs", "EPSG:4326"),
+                    transform=canonical_grid["transform"],
+                    width=W_g,
+                    height=H_g,
+                    resolution_m=ch_res_m,
+                    geometry_hash=str(geometry_hash or canonical_grid.get("geometry_hash") or ""),
+                    bounds=canonical_grid.get("bounds"),
+                    valid_mask=inside_g & np.isfinite(ch_grid),
+                )
 
         return spatial_forecast_surfaces
 
@@ -2311,6 +2434,7 @@ class HistoricalStateReconstructor:
         crop_fusion: Optional[Dict[str, Any]] = None,
         domain_chronology: Optional[Any] = None,
         enforce_weather_publication_lag: bool = True,
+        strict_weather_availability: bool = False,
     ) -> Dict[str, Any]:
         """Reconstruct 13-state posterior history incrementally or via non-destructive late-arrival replay."""
         now_utc = datetime.now(timezone.utc).isoformat()
@@ -2365,6 +2489,7 @@ class HistoricalStateReconstructor:
                 daily_weather=weather_series,
                 management_events=mgmt_events,
                 enforce_weather_publication_lag=enforce_weather_publication_lag,
+                strict_weather_availability=strict_weather_availability,
                 prefix_events=eligible_events[:cp_obs_len],
                 n_ensemble=self.n_ensemble,
                 n_zone_rows=self.n_zone_rows,
@@ -2510,6 +2635,7 @@ class HistoricalStateReconstructor:
                 first_obs_dt,
                 knowledge_cutoff_dt=k_dt_obj,
                 enforce_publication_lag=enforce_weather_publication_lag,
+                strict_causal_availability=strict_weather_availability,
             )
             init_day_limit = min(first_obs_dt, k_dt_obj).date().isoformat()
             init_mgmt = [
@@ -2624,6 +2750,7 @@ class HistoricalStateReconstructor:
                 obs_time,
                 knowledge_cutoff_dt=k_dt_obj,
                 enforce_publication_lag=enforce_weather_publication_lag,
+                strict_causal_availability=strict_weather_availability,
             )
             step_day_limit = min(obs_time, k_dt_obj).date().isoformat()
             step_mgmt = [
@@ -2867,6 +2994,7 @@ class HistoricalStateReconstructor:
                     daily_weather=weather_series,
                     management_events=mgmt_events,
                     enforce_weather_publication_lag=enforce_weather_publication_lag,
+                    strict_weather_availability=strict_weather_availability,
                     prefix_events=eligible_events[: (global_i + 1)],
                     n_ensemble=self.n_ensemble,
                     n_zone_rows=self.n_zone_rows,
@@ -2995,6 +3123,7 @@ class HistoricalStateReconstructor:
             daily_weather=weather_series,
             management_events=mgmt_events,
             enforce_weather_publication_lag=enforce_weather_publication_lag,
+            strict_weather_availability=strict_weather_availability,
             prefix_events=eligible_events,
             n_ensemble=self.n_ensemble,
             n_zone_rows=self.n_zone_rows,
@@ -3230,6 +3359,7 @@ class HistoricalStateReconstructor:
                 spatial_obs_count=spatial_obs_count,
                 valid_time_T=tail_checkpoint.cutoff_valid_time,
                 knowledge_cutoff_K=cutoff_K,
+                geometry_hash=geometry_hash,
             )
 
         tail_cross_layer = (full_trajectory[-1].get("cross_layer_refined") or {}) if full_trajectory else {}
@@ -3302,6 +3432,7 @@ class HistoricalStateReconstructor:
         polygon_geojson: Optional[Dict[str, Any]] = None,
         forecast_horizons_days: Sequence[int] = (7, 14, 28),
         enforce_weather_publication_lag: bool = True,
+        strict_weather_availability: bool = False,
         crop_fusion: Optional[Dict[str, Any]] = None,
         domain_chronology: Optional[Any] = None,
         use_cross_layer_priors: bool = True,
@@ -3374,6 +3505,7 @@ class HistoricalStateReconstructor:
                 daily_weather=raw_daily_weather,
                 management_events=mgmt_all,
                 enforce_weather_publication_lag=enforce_weather_publication_lag,
+                strict_weather_availability=strict_weather_availability,
                 prefix_events=eligible_events[:cp_obs_len],
                 n_ensemble=self.n_ensemble,
                 n_zone_rows=self.n_zone_rows,
@@ -3414,6 +3546,7 @@ class HistoricalStateReconstructor:
             effective_cutoff_dt,
             knowledge_cutoff_dt=k_dt,
             enforce_publication_lag=enforce_weather_publication_lag,
+            strict_causal_availability=strict_weather_availability,
             stats_out=q_lag_stats,
         )
         if crop_fusion is not None or domain_chronology is not None:
@@ -3487,6 +3620,7 @@ class HistoricalStateReconstructor:
                 first_q_dt,
                 knowledge_cutoff_dt=k_dt,
                 enforce_publication_lag=enforce_weather_publication_lag,
+                strict_causal_availability=strict_weather_availability,
             )
             init_q_day = min(first_q_dt, k_dt).date().isoformat()
             init_q_mgmt = [
@@ -3549,6 +3683,7 @@ class HistoricalStateReconstructor:
                 obs_time,
                 knowledge_cutoff_dt=k_dt,
                 enforce_publication_lag=enforce_weather_publication_lag,
+                strict_causal_availability=strict_weather_availability,
             )
             step_day_q = min(obs_time, k_dt).date().isoformat()
             step_mgmt_q = [
@@ -3769,6 +3904,7 @@ class HistoricalStateReconstructor:
             spatial_obs_count=spatial_obs_count,
             valid_time_T=t_dt.isoformat(),
             knowledge_cutoff_K=k_dt.isoformat(),
+            geometry_hash=geometry_hash,
         )
         suppressed_spatial = {
             name: {
@@ -3861,11 +3997,14 @@ class HistoricalStateReconstructor:
         # Causal multi-horizon forward forecast issued at T using strict D-1 issuance weather + dynamic crop horizon context (known <= min(T, K))
         sorted_horizons = sorted({int(h) for h in forecast_horizons_days if int(h) > 0})
         max_h = max(sorted_horizons) if sorted_horizons else 28
+        fc_weather_stats: Dict[str, Any] = {}
         causal_fc_weather = build_prospective_weather_series(
             weather_series, t_dt, t_dt + timedelta(days=max_h),
             strict_previous_complete_day=True,
             knowledge_cutoff_dt=k_dt,
             enforce_publication_lag=enforce_weather_publication_lag,
+            strict_causal_availability=strict_weather_availability,
+            stats_out=fc_weather_stats,
         )
         causal_forecasts: List[Dict[str, Any]] = []
         fc_ens = copy.deepcopy(ensemble)
@@ -3970,7 +4109,22 @@ class HistoricalStateReconstructor:
                 issued_iso=t_dt.isoformat(),
                 knowledge_cutoff_iso=k_dt.isoformat(),
                 target_valid_iso=target_fc_dt.isoformat(),
+                geometry_hash=geometry_hash,
             )
+            if canonical_grid is not None and canonical_grid.get("transform"):
+                for ch_k, ch_payload in frozen_channels.items():
+                    if isinstance(ch_payload, dict) and ch_payload.get("grid_identity") is None:
+                        ch_res_m = float(ch_payload.get("effective_resolution_m") or canonical_grid.get("resolution_m", 10.0) or 10.0)
+                        ch_payload["grid_identity"] = build_geographical_grid_identity(
+                            crs=canonical_grid.get("crs", "EPSG:4326"),
+                            transform=canonical_grid["transform"],
+                            width=int(canonical_grid["width"]),
+                            height=int(canonical_grid["height"]),
+                            resolution_m=ch_res_m,
+                            geometry_hash=str(geometry_hash or canonical_grid.get("geometry_hash") or ""),
+                            bounds=canonical_grid.get("bounds"),
+                            valid_mask=canonical_grid.get("inside_mask"),
+                        )
             issue_day_iso = t_dt.date().isoformat()
             target_day_iso = target_fc_dt.date().isoformat()
             forcing_series = {
@@ -3988,11 +4142,18 @@ class HistoricalStateReconstructor:
                 "target_valid_time": target_fc_dt.isoformat(),
                 "strict_previous_complete_day": True,
                 "enforce_publication_lag": bool(enforce_weather_publication_lag),
+                "strict_causal_availability": bool(strict_weather_availability),
                 "forcing_day_count": len(forcing_series),
                 "weather_forcing_sha256": forcing_sha,
                 "daily_forcing": forcing_series,
                 "provenance_summary": summarize_weather_provenance(
-                    forcing_series, knowledge_cutoff_dt=fc_known_cutoff,
+                    forcing_series,
+                    knowledge_cutoff_dt=fc_known_cutoff,
+                    excluded_missing_availability_days=int(
+                        q_lag_stats.get("excluded_missing_availability_days", 0)
+                        + fc_weather_stats.get("excluded_missing_availability_days", 0)
+                    ),
+                    strict_causal_availability=bool(strict_weather_availability),
                 ),
             }
             causal_forecasts.append({
@@ -4028,6 +4189,7 @@ class HistoricalStateReconstructor:
             daily_weather=raw_daily_weather,
             management_events=mgmt_all,
             enforce_weather_publication_lag=enforce_weather_publication_lag,
+            strict_weather_availability=strict_weather_availability,
             prefix_events=eligible_events,
             n_ensemble=self.n_ensemble,
             n_zone_rows=self.n_zone_rows,
@@ -4081,6 +4243,8 @@ class HistoricalStateReconstructor:
                 **summarize_weather_provenance(
                     weather_series,
                     knowledge_cutoff_dt=k_dt,
+                    excluded_missing_availability_days=int(q_lag_stats.get("excluded_missing_availability_days", 0) or 0),
+                    strict_causal_availability=bool(strict_weather_availability),
                 ),
                 "filtered_by_publication_lag_days": int(q_lag_stats.get("filtered_by_publication_lag_days", 0) or 0),
                 "enforce_publication_lag": bool(enforce_weather_publication_lag),

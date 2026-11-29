@@ -125,13 +125,61 @@ export function summarizeWorldModelV1View(payload) {
       ? {
           passed: Boolean(contQual.qualification_passed),
           status: contQual.qualification_status || null,
+          qualificationScope: contQual.qualification_scope || null,
           verifiedScoreCount: Number(contQual.verified_score_count || 0),
           effectiveCycles: Number(contQual.effective_independent_cycle_count || 0),
+          uniqueObservationEvents: Number(contQual.unique_observation_event_count || 0),
+          effectiveIndependentObservations: Number(contQual.effective_independent_observation_count || 0),
+          distinctSeasonsEvaluated: Number(contQual.distinct_seasons_evaluated || 0),
+          distinctPlotsEvaluated: Number(contQual.distinct_plots_evaluated || 0),
           skillVsFrozenPersistence: finiteNum(contQual.mse_skill_vs_frozen_persistence),
           spatialVerifiedCount: Number(contQual.spatial_verified_score_count || 0),
+          byChannel: contQual.by_channel && typeof contQual.by_channel === "object" ? contQual.by_channel : null,
           blockReasons: Array.isArray(contQual.block_reasons) ? contQual.block_reasons : [],
         }
       : null,
+    geographicalGridLineage: (() => {
+      const gi =
+        payload?.geographical_grid_lineage ||
+        (Array.isArray(payload?.spatial_surfaces) ? payload.spatial_surfaces[0]?.grid_identity : null) ||
+        null;
+      if (!gi || typeof gi !== "object") return null;
+      return {
+        crs: gi.crs ? String(gi.crs) : null,
+        extent: Array.isArray(gi.extent) ? gi.extent : null,
+        resolutionM: finiteNum(gi.resolution_m),
+        cellFootprintAreaM2: finiteNum(gi.cell_footprint_area_m2),
+        gridIdentityHash: gi.grid_identity_hash ? String(gi.grid_identity_hash) : null,
+        geometryHash: gi.geometry_hash ? String(gi.geometry_hash) : null,
+      };
+    })(),
+    interventionIntelligence: (() => {
+      const ii = payload?.intervention_intelligence || null;
+      if (!ii || typeof ii !== "object") return null;
+      const evaluated = Array.isArray(ii.evaluated_interventions) ? ii.evaluated_interventions : [];
+      const anomalies = Array.isArray(ii.detected_anomalies) ? ii.detected_anomalies : [];
+      return {
+        evaluatedCount: evaluated.length,
+        anomalyCount: anomalies.length,
+        evaluatedInterventions: evaluated.slice(0, 6),
+        detectedAnomalies: anomalies.slice(0, 4),
+        epistemicDisclaimer: ii.epistemic_disclaimer || "Consistency is not standalone causal proof.",
+      };
+    })(),
+    controlledLearning: (() => {
+      const cl = payload?.controlled_learning || null;
+      if (!cl || typeof cl !== "object") return null;
+      return {
+        status: cl.status ? String(cl.status) : null,
+        parametersUpdated: Boolean(cl.parameters_updated),
+        productionPromotionBlocked: cl.production_promotion_blocked !== false,
+        eligibleSampleCount: Number(cl.eligible_sample_count || 0),
+        candidateCrps: finiteNum(cl.candidate_crps),
+        baselineCrps: finiteNum(cl.baseline_crps),
+        previousParameterHash: cl.previous_parameter_hash ? String(cl.previous_parameter_hash) : null,
+        rollbackAvailable: Boolean(cl.rollback_parameters),
+      };
+    })(),
     availableForecastMapHorizons,
     causalIntegrityGates:
       typeof payload?.causal_integrity_gates === "boolean"

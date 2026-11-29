@@ -1247,6 +1247,7 @@ def test_v31_query_as_of_freezes_baselines_spatial_surfaces_and_channel_grids_an
         ledger.record_forecast_issuance(**bad_pers_kw)
 
     # Record genuine h=7, 14, 30 prospective issuances
+    t_issue_dt = datetime.fromisoformat(t_issue)
     for h_d, fc_item in fcs.items():
         ledger.record_forecast_issuance(
             forecast_id=f"prosp_init_h{h_d}",
@@ -1279,6 +1280,7 @@ def test_v31_query_as_of_freezes_baselines_spatial_surfaces_and_channel_grids_an
             specialist_outputs={},
             bma_weights=fc_item["bma_weights"],
             predicted_channels=fc_item["predicted_channels"],
+            server_now_override=t_issue_dt,
         )
 
     pipeline = ProspectiveObservationScoringPipeline(
@@ -1388,9 +1390,12 @@ def test_v31_query_as_of_freezes_baselines_spatial_surfaces_and_channel_grids_an
     ndvi_rec = next(r for r in live_res["scored_receipts"] if r["channel"] == "ndvi")
     assert ndvi_rec["worldline_verified"] is True
     assert ndvi_rec["baseline_frozen_at_issuance"] is True
+    assert ndvi_rec["raster_content_hash_reverified"] is True
     assert ndvi_rec["persistence_squared_error"] is not None
     sp_v = ndvi_rec["spatial_verification"]
     assert sp_v is not None and sp_v["evaluated"] is True
+    assert sp_v["grid_identity_verified"] is True
+    assert isinstance(sp_v.get("grid_identity_hash"), str) and len(sp_v["grid_identity_hash"]) == 64
     assert sp_v["spatial_rmse"] is not None and sp_v["spatial_mae"] is not None
     assert sp_v["spatial_pearson_r"] is not None and sp_v["spatial_pearson_r"] > 0.75
     assert live_res["qualification"]["qualification_status"] == "HOLD_INSUFFICIENT_INDEPENDENT_CYCLES"
@@ -1468,7 +1473,7 @@ def test_v31_continuous_qualification_gates_progression(tmp_path: Path):
                 "y_pers_observed_at": (iss_dt - timedelta(days=2)).isoformat(),
                 "y_clim": 0.54,
             }
-            ledger.record_forecast_issuance(**kw)
+            ledger.record_forecast_issuance(**kw, server_now_override=iss_dt)
 
             ev = _commit_obs_event(
                 wl,
@@ -1588,3 +1593,1000 @@ def test_v31_workspace_legacy_18_issuances_strict_byte_for_byte_preservation(tmp
 
 
 
+
+
+def test_v4_p1_01_prevent_prospective_backdating_and_exclude_historical_simulations(tmp_path: Path):
+    """P1-01: Reject backdated live issuances, quarantine historical backtests, and enforce server UTC clock."""
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        ProspectiveObservationScoringPipeline,
+    )
+
+    wl = CanonicalWorldlineService(root=tmp_path / "wl_p101", require_durable_anchor=False)
+    strict_ledger = ProspectiveForecastLedger(
+        tmp_path / "ledger_p101",
+        require_worldline_proof=True,
+        enforce_server_issuance_clock=True,
+    )
+
+    # 1. Backdated issuance on clock-enforced ledger MUST raise CausalIssuanceViolation
+    backdated_kw = _make_base_issuance_kwargs(
+        forecast_id="fc_backdated_rejected",
+        plot_id="p_p101",
+        tenant_id="t_p101",
+        geometry_hash="g_p101",
+        issued_at="2025-10-02T12:00:00+00:00",
+        target_valid_time="2025-10-09T12:00:00+00:00",
+        horizon_days=7,
+    )
+    backdated_kw["farm_id"] = "f_p101"
+    with pytest.raises(CausalIssuanceViolation, match="prospective_issuance_backdating_forbidden"):
+        strict_ledger.record_forecast_issuance(**backdated_kw)
+
+    # 2. Explicit allow_historical_backtest=True is permitted but stamped NON_PROSPECTIVE & excluded from qualification
+    pipeline = ProspectiveObservationScoringPipeline(worldline=wl, ledger=strict_ledger)
+    base_dt = datetime(2025, 1, 1, 12, 0, tzinfo=timezone.utc)
+    for cyc in range(12):
+        iss_dt = base_dt + timedelta(days=cyc * 15)
+        for h_days in (7, 14):
+            target_dt = iss_dt + timedelta(days=h_days)
+            kw = _make_base_issuance_kwargs(
+                forecast_id=f"fc_sim_{cyc}_h{h_days}",
+                plot_id="p_p101",
+                tenant_id="t_p101",
+                geometry_hash="g_p101",
+                issued_at=iss_dt.isoformat(),
+                target_valid_time=target_dt.isoformat(),
+                horizon_days=h_days,
+            )
+            kw["farm_id"] = "f_p101"
+            kw["issuance_cycle_id"] = f"sim_cyc_{cyc:02d}"
+            kw["crop_posterior"] = {"crop": "citrus", "crop_identity_verified": True}
+            kw["predicted_channels"]["ndvi"] = {
+                "mean": 0.61 if cyc < 10 else 0.68,
+                "raw_mean": 0.60,
+                "bma_mean": 0.61,
+                "sigma": 0.05,
+                "raw_sigma": 0.06,
+                "bma_sigma": 0.05,
+                "y_pers": 0.50,
+                "y_pers_observed_at": (iss_dt - timedelta(days=2)).isoformat(),
+                "y_clim": 0.53,
+            }
+            iss_rec = strict_ledger.record_forecast_issuance(**kw, allow_historical_backtest=True)
+            assert iss_rec.issuance_authority_mode == "HISTORICAL_SIMULATION_NON_PROSPECTIVE"
+            assert iss_rec.prospective_qualification_eligible is False
+            assert iss_rec.server_recorded_at is not None
+
+            ev = _commit_obs_event(
+                wl,
+                plot_id="p_p101",
+                tenant_id="t_p101",
+                geometry_hash="g_p101",
+                scene_id=f"S2_SIM_{cyc}_{h_days}",
+                source="sentinel2",
+                acquired_at=target_dt.isoformat(),
+                committed_at=(target_dt + timedelta(hours=3)).isoformat(),
+                metrics={"ndvi_mean": 0.62},
+            )
+            pipeline.ingest_and_score_observation(
+                plot_id="p_p101",
+                tenant_id="t_p101",
+                farm_id="f_p101",
+                geometry_hash="g_p101",
+                observation_event_id=ev["event_id"],
+            )
+
+    qual = pipeline.evaluate_continuous_qualification(
+        plot_id="p_p101",
+        tenant_id="t_p101",
+        farm_id="f_p101",
+        geometry_hash="g_p101",
+        crop_identity_verified=True,
+    )
+    assert qual["qualification_passed"] is False
+    assert qual["live_prospective_score_count"] == 0
+    assert qual["excluded_historical_simulation_count"] == 24
+    assert any("historical_simulation_issuances_excluded" in r for r in qual["block_reasons"])
+
+    # 3. Live server-clock issuance passes & stamps LIVE_PROSPECTIVE_SERVER_CLOCK
+    now_utc = datetime.now(timezone.utc)
+    live_kw = _make_base_issuance_kwargs(
+        forecast_id="fc_live_clock_ok",
+        plot_id="p_p101",
+        tenant_id="t_p101",
+        geometry_hash="g_p101",
+        issued_at=now_utc.isoformat(),
+        target_valid_time=(now_utc + timedelta(days=7)).isoformat(),
+        horizon_days=7,
+    )
+    live_kw["farm_id"] = "f_p101"
+    live_rec = strict_ledger.record_forecast_issuance(**live_kw)
+    assert live_rec.issuance_authority_mode == "LIVE_PROSPECTIVE_SERVER_CLOCK"
+    assert live_rec.prospective_qualification_eligible is True
+
+
+def test_v4_p1_02_on_disk_raster_mutation_after_commit_rejected_before_scoring(tmp_path: Path):
+    """P1-02: Mutating or deleting on-disk .npz rasters after worldline commit fails closed during scoring."""
+    import numpy as np
+
+    from services.agribrain.geometry_contract import compute_geometry_hash
+    from services.agribrain.layer0.archive.raster_store import RasterStore
+    from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import (
+        compute_scene_raster_content_hash,
+    )
+
+    poly = {
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[2.655, 36.507], [2.660, 36.507], [2.660, 36.512], [2.655, 36.512], [2.655, 36.507]]],
+        },
+    }
+    gh = compute_geometry_hash(poly)
+    plot_id = "p_p102"
+    tenant_id = "t_p102"
+    farm_id = "f_p102"
+
+    class _LocalStore:
+        def __init__(self, base: Path) -> None:
+            self.base_dir = str(base)
+            base.mkdir(parents=True, exist_ok=True)
+            self.raster_store = RasterStore()
+
+    store = _LocalStore(tmp_path / "scenes" / plot_id)
+    sdir = Path(store.base_dir) / "S2_MUTATE_01"
+    sdir.mkdir(parents=True, exist_ok=True)
+    h, w = 16, 16
+    dx = (2.660 - 2.655) / w
+    dy = (36.512 - 36.507) / h
+    b04 = np.full((h, w), 0.08, dtype=np.float32)
+    b08_orig = np.full((h, w), 0.34, dtype=np.float32)
+    scl = np.full((h, w), 4, dtype=np.int16)
+    store.raster_store.save_band(str(sdir / "B04.npz"), b04)
+    store.raster_store.save_band(str(sdir / "B08.npz"), b08_orig)
+    store.raster_store.save_band(str(sdir / "SCL.npz"), scl)
+    (sdir / "metadata.json").write_text(
+        json.dumps({
+            "scene_id": "S2_MUTATE_01",
+            "sensor": "sentinel2",
+            "acquisition_datetime": "2026-11-08T10:30:00+00:00",
+            "crs": "EPSG:4326",
+            "transform": [2.655, dx, 0.0, 36.512, 0.0, -dy],
+            "width": w,
+            "height": h,
+        }),
+        encoding="utf-8",
+    )
+
+    orig_hash, _ = compute_scene_raster_content_hash(store, plot_id, {"scene_id": "S2_MUTATE_01"}, "sentinel2")
+    wl = CanonicalWorldlineService(root=tmp_path / "wl_p102", require_durable_anchor=False)
+    _commit_obs_event(
+        wl,
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        geometry_hash=gh,
+        scene_id="S2_MUTATE_01",
+        source="sentinel2",
+        acquired_at="2026-11-08T10:30:00+00:00",
+        committed_at="2026-11-08T14:00:00+00:00",
+        metrics={"ndvi_mean": 0.62},
+        source_content_hash=orig_hash,
+    )
+
+    ledger = ProspectiveForecastLedger(tmp_path / "ledger_p102", require_worldline_proof=True)
+    kw = _make_base_issuance_kwargs(
+        forecast_id="fc_p102_h7",
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        geometry_hash=gh,
+        issued_at="2026-11-01T12:00:00+00:00",
+        target_valid_time="2026-11-08T12:00:00+00:00",
+        horizon_days=7,
+    )
+    kw["farm_id"] = farm_id
+    ledger.record_forecast_issuance(**kw, server_now_override=datetime(2026, 11, 1, 12, 0, tzinfo=timezone.utc))
+
+    # Tamper with on-disk B08.npz AFTER worldline commit
+    store.raster_store.save_band(str(sdir / "B08.npz"), np.full((h, w), 0.72, dtype=np.float32))
+    rec_tampered = ledger.reconcile_with_worldline(
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        geometry_hash=gh,
+        worldline=wl,
+        scene_store=store,
+        polygon_geojson=poly,
+        as_of_time="2026-11-09T00:00:00+00:00",
+    )
+    assert rec_tampered["scored_now_count"] == 0
+    assert any("raster_content_hash_mismatch_after_commit" in str(r.get("reason")) for r in rec_tampered["rejection_samples"])
+
+    # Delete .npz files on disk -> fails closed with missing_on_disk_raster_for_hash_reverification
+    for f_npz in sdir.glob("*.npz"):
+        f_npz.unlink()
+    rec_deleted = ledger.reconcile_with_worldline(
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        geometry_hash=gh,
+        worldline=wl,
+        scene_store=store,
+        polygon_geojson=poly,
+        as_of_time="2026-11-09T00:00:00+00:00",
+    )
+    assert rec_deleted["scored_now_count"] == 0
+    assert any("missing_on_disk_raster_for_hash_reverification" in str(r.get("reason")) for r in rec_deleted["rejection_samples"])
+
+    # Restore exact committed rasters -> scores cleanly with raster_content_hash_reverified=True
+    store.raster_store.save_band(str(sdir / "B04.npz"), b04)
+    store.raster_store.save_band(str(sdir / "B08.npz"), b08_orig)
+    store.raster_store.save_band(str(sdir / "SCL.npz"), scl)
+    rec_ok = ledger.reconcile_with_worldline(
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        geometry_hash=gh,
+        worldline=wl,
+        scene_store=store,
+        polygon_geojson=poly,
+        as_of_time="2026-11-09T00:00:00+00:00",
+    )
+    assert rec_ok["scored_now_count"] == 1
+    assert rec_ok["scored_receipts"][0]["raster_content_hash_reverified"] is True
+
+
+def test_v4_p1_03_authoritative_metadata_rejects_missing_masks_and_caller_contradictions(tmp_path: Path):
+    """P1-03: Never default missing cloud/quality/valid_frac; reject missing optical masks, cloudy SCL, & caller lies."""
+    import numpy as np
+
+    from services.agribrain.geometry_contract import compute_geometry_hash
+    from services.agribrain.layer0.archive.raster_store import RasterStore
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        ProspectiveObservationScoringPipeline,
+    )
+
+    poly = {
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[2.655, 36.507], [2.660, 36.507], [2.660, 36.512], [2.655, 36.512], [2.655, 36.507]]],
+        },
+    }
+    gh = compute_geometry_hash(poly)
+    plot_id, tenant_id, farm_id = "p_p103", "t_p103", "f_p103"
+
+    class _LocalStore:
+        def __init__(self, base: Path) -> None:
+            self.base_dir = str(base)
+            base.mkdir(parents=True, exist_ok=True)
+            self.raster_store = RasterStore()
+
+    store = _LocalStore(tmp_path / "scenes" / plot_id)
+    wl = CanonicalWorldlineService(root=tmp_path / "wl_p103", require_durable_anchor=False)
+    pipeline = ProspectiveObservationScoringPipeline(worldline=wl, scene_store=store)
+
+    h, w = 12, 12
+    dx = (2.660 - 2.655) / w
+    dy = (36.512 - 36.507) / h
+
+    # 1. Optical S2 scene WITHOUT SCL.npz, CLM.npz, or metadata cloud_score -> MUST NOT default to 0.0!
+    sdir_nomask = Path(store.base_dir) / "S2_NO_MASK"
+    sdir_nomask.mkdir(parents=True)
+    store.raster_store.save_band(str(sdir_nomask / "B04.npz"), np.full((h, w), 0.08, dtype=np.float32))
+    store.raster_store.save_band(str(sdir_nomask / "B08.npz"), np.full((h, w), 0.34, dtype=np.float32))
+    (sdir_nomask / "metadata.json").write_text(
+        json.dumps({
+            "scene_id": "S2_NO_MASK",
+            "sensor": "sentinel2",
+            "acquisition_datetime": "2026-11-08T10:30:00+00:00",
+            "crs": "EPSG:4326",
+            "transform": [2.655, dx, 0.0, 36.512, 0.0, -dy],
+            "width": w,
+            "height": h,
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ObservationQualificationError, match="missing_mandatory_authoritative_qualification_metadata"):
+        pipeline.ingest_and_score_observation(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            geometry_hash=gh,
+            polygon_geojson=poly,
+            qualified_scene={
+                "scene_id": "S2_NO_MASK",
+                "source": "sentinel2",
+                "acquisition_time": "2026-11-08T10:30:00+00:00",
+                # Even if caller claims cloud_score=0.0, disk lacks SCL/CLM/metadata cloud_score -> MUST reject!
+                "cloud_score": 0.0,
+                "quality_score": 1.0,
+                "valid_pixel_fraction": 1.0,
+            },
+        )
+
+    # 2. Cloudy SCL.npz on disk (80% class 9 cloud) while caller claims cloud_score=0.01 -> rejected by disk mask!
+    sdir_cloudy = Path(store.base_dir) / "S2_CLOUDY_DISK"
+    sdir_cloudy.mkdir(parents=True)
+    store.raster_store.save_band(str(sdir_cloudy / "B04.npz"), np.full((h, w), 0.08, dtype=np.float32))
+    store.raster_store.save_band(str(sdir_cloudy / "B08.npz"), np.full((h, w), 0.34, dtype=np.float32))
+    scl_cloud = np.full((h, w), 9, dtype=np.int16)
+    scl_cloud[:2, :] = 4  # only 16.7% clear, 83.3% cloud
+    store.raster_store.save_band(str(sdir_cloudy / "SCL.npz"), scl_cloud)
+    (sdir_cloudy / "metadata.json").write_text(
+        json.dumps({
+            "scene_id": "S2_CLOUDY_DISK",
+            "sensor": "sentinel2",
+            "acquisition_datetime": "2026-11-08T10:30:00+00:00",
+            "crs": "EPSG:4326",
+            "transform": [2.655, dx, 0.0, 36.512, 0.0, -dy],
+            "width": w,
+            "height": h,
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ObservationQualificationError, match="cloud_score_exceeded"):
+        pipeline.ingest_and_score_observation(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            geometry_hash=gh,
+            polygon_geojson=poly,
+            qualified_scene={
+                "scene_id": "S2_CLOUDY_DISK",
+                "source": "sentinel2",
+                "acquisition_time": "2026-11-08T10:30:00+00:00",
+                "cloud_score": 0.01,
+                "quality_score": 0.99,
+                "valid_pixel_fraction": 1.0,
+            },
+        )
+
+    # 3. Caller contradicts authoritative metadata.json sensor or acquisition_datetime -> rejected!
+    sdir_clean = Path(store.base_dir) / "S2_CLEAN_AUTH"
+    sdir_clean.mkdir(parents=True)
+    store.raster_store.save_band(str(sdir_clean / "B04.npz"), np.full((h, w), 0.08, dtype=np.float32))
+    store.raster_store.save_band(str(sdir_clean / "B08.npz"), np.full((h, w), 0.34, dtype=np.float32))
+    store.raster_store.save_band(str(sdir_clean / "SCL.npz"), np.full((h, w), 4, dtype=np.int16))
+    (sdir_clean / "metadata.json").write_text(
+        json.dumps({
+            "scene_id": "S2_CLEAN_AUTH",
+            "sensor": "sentinel2",
+            "acquisition_datetime": "2026-11-08T10:30:00+00:00",
+            "crs": "EPSG:4326",
+            "transform": [2.655, dx, 0.0, 36.512, 0.0, -dy],
+            "width": w,
+            "height": h,
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ObservationQualificationError, match="caller_metadata_contradicts_authoritative_product_metadata:source"):
+        pipeline.ingest_and_score_observation(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            geometry_hash=gh,
+            polygon_geojson=poly,
+            qualified_scene={
+                "scene_id": "S2_CLEAN_AUTH",
+                "source": "sentinel1",
+                "acquisition_time": "2026-11-08T10:30:00+00:00",
+            },
+        )
+    with pytest.raises(ObservationQualificationError, match="caller_metadata_contradicts_authoritative_product_metadata:acquisition_time"):
+        pipeline.ingest_and_score_observation(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            geometry_hash=gh,
+            polygon_geojson=poly,
+            qualified_scene={
+                "scene_id": "S2_CLEAN_AUTH",
+                "source": "sentinel2",
+                "acquisition_time": "2026-11-10T10:30:00+00:00",
+            },
+        )
+
+
+def test_v4_p1_04_strict_causal_weather_excludes_missing_available_at():
+    """P1-04: Strict causal mode excludes weather records missing available_at and reports provenance accurately."""
+    from services.agribrain.layer05_asmae.history.historical_state_reconstructor import (
+        build_prospective_weather_series,
+        filter_causal_daily_weather_at_cutoff,
+        summarize_weather_provenance,
+    )
+
+    k_dt = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    wx = {
+        "2026-11-15": {"temp_max": 22.0, "temp_min": 11.0, "precipitation": 0.0, "et0": 2.5, "available_at": "2026-11-16T00:00:00+00:00"},
+        "2026-11-16": {"temp_max": 23.0, "temp_min": 12.0, "precipitation": 10.0, "et0": 2.6},  # missing available_at!
+        "2026-11-17": {"temp_max": 24.0, "temp_min": 13.0, "precipitation": 0.0, "et0": 2.8, "available_at": "2026-11-22T00:00:00+00:00"},
+    }
+
+    # Strict default (enforce_publication_lag=True and knowledge_cutoff_dt is not None) excludes missing available_at!
+    stats_strict: dict = {}
+    out_strict = filter_causal_daily_weather_at_cutoff(
+        wx, k_dt, knowledge_cutoff_dt=k_dt, enforce_publication_lag=True, stats_out=stats_strict,
+    )
+    assert "2026-11-15" in out_strict
+    assert "2026-11-16" not in out_strict
+    assert "2026-11-17" not in out_strict
+    assert stats_strict["excluded_missing_availability_days"] == 1
+    assert stats_strict["weather_availability_mode"] == "strict_causal_availability_verified"
+
+    # Explicit degraded retrospective mode keeps missing available_at but marks mode degraded
+    stats_deg: dict = {}
+    out_deg = filter_causal_daily_weather_at_cutoff(
+        wx, k_dt, knowledge_cutoff_dt=k_dt, enforce_publication_lag=True, strict_causal_availability=False, stats_out=stats_deg,
+    )
+    assert "2026-11-16" in out_deg
+    assert stats_deg["missing_availability_days"] == 1
+    assert stats_deg["excluded_missing_availability_days"] == 0
+    assert stats_deg["weather_availability_mode"] == "degraded_retrospective_missing_availability"
+
+    prov_deg = summarize_weather_provenance(out_deg, knowledge_cutoff_dt=k_dt)
+    assert prov_deg["missing_availability_days"] == 1
+    assert prov_deg["weather_availability_mode"] == "degraded_retrospective_missing_availability"
+
+    prov_strict = summarize_weather_provenance(
+        out_strict, knowledge_cutoff_dt=k_dt, excluded_missing_availability_days=1, strict_causal_availability=True,
+    )
+    assert prov_strict["missing_availability_days"] == 0
+    assert prov_strict["excluded_missing_availability_days"] == 1
+    assert prov_strict["weather_availability_mode"] == "strict_causal_availability_verified"
+
+    # build_prospective_weather_series in strict mode also excludes missing available_at from realized series!
+    prosp_stats: dict = {}
+    prosp_strict = build_prospective_weather_series(
+        wx,
+        datetime(2026, 11, 18, 10, 0, tzinfo=timezone.utc),
+        datetime(2026, 11, 25, 10, 0, tzinfo=timezone.utc),
+        knowledge_cutoff_dt=k_dt,
+        enforce_publication_lag=True,
+        strict_causal_availability=True,
+        stats_out=prosp_stats,
+    )
+    assert "2026-11-15" in prosp_strict
+    assert "2026-11-16" not in prosp_strict
+    assert prosp_stats["excluded_missing_availability_days"] == 1
+
+
+def test_v4_p1_05_bitemporal_qualification_cutoff_excludes_future_scores_and_crop_confirmations(tmp_path: Path):
+    """P1-05: Historical as_of_time excludes future scores, future issuances, and post-cutoff crop confirmations."""
+    from unittest.mock import patch
+
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        ProspectiveObservationScoringPipeline,
+    )
+
+    wl = CanonicalWorldlineService(root=tmp_path / "wl_p105", require_durable_anchor=False)
+    ledger = ProspectiveForecastLedger(tmp_path / "ledger_p105", require_worldline_proof=True)
+    pipeline = ProspectiveObservationScoringPipeline(worldline=wl, ledger=ledger)
+
+    pid, tid, fid, geom = "p_p105", "t_p105", "f_p105", "g_p105"
+    base_dt = datetime(2025, 1, 1, 12, 0, tzinfo=timezone.utc)
+    crop_conf_iso = "2025-08-15T00:00:00+00:00"
+
+    for cyc in range(12):
+        iss_dt = base_dt + timedelta(days=cyc * 15)
+        for h_days in (7, 14):
+            target_dt = iss_dt + timedelta(days=h_days)
+            kw = _make_base_issuance_kwargs(
+                forecast_id=f"fc_bi_{cyc}_h{h_days}",
+                plot_id=pid,
+                tenant_id=tid,
+                geometry_hash=geom,
+                issued_at=iss_dt.isoformat(),
+                target_valid_time=target_dt.isoformat(),
+                horizon_days=h_days,
+            )
+            kw["farm_id"] = fid
+            kw["issuance_cycle_id"] = f"bi_cyc_{cyc:02d}"
+            kw["crop_posterior"] = {
+                "crop": "citrus",
+                "crop_identity_verified": True,
+                "crop_confirmed_at": crop_conf_iso,
+            }
+            kw["predicted_channels"]["ndvi"] = {
+                "mean": 0.61 if cyc < 10 else 0.68,
+                "raw_mean": 0.60,
+                "bma_mean": 0.61,
+                "sigma": 0.05,
+                "raw_sigma": 0.06,
+                "bma_sigma": 0.05,
+                "y_pers": 0.50,
+                "y_pers_observed_at": (iss_dt - timedelta(days=2)).isoformat(),
+                "y_clim": 0.54,
+            }
+            ledger.record_forecast_issuance(**kw, server_now_override=iss_dt)
+
+            ev = _commit_obs_event(
+                wl,
+                plot_id=pid,
+                tenant_id=tid,
+                geometry_hash=geom,
+                scene_id=f"S2_BI_{cyc}_{h_days}",
+                source="sentinel2",
+                acquired_at=target_dt.isoformat(),
+                committed_at=(target_dt + timedelta(hours=4)).isoformat(),
+                metrics={"ndvi_mean": 0.62},
+            )
+            with patch(
+                "services.agribrain.layer05_asmae.history.prospective_scoring_pipeline.datetime"
+            ) as mock_dt:
+                mock_dt.now.return_value = target_dt + timedelta(hours=5)
+                mock_dt.side_effect = lambda *a, **k: datetime(*a, **k)
+                pipeline.ingest_and_score_observation(
+                    plot_id=pid,
+                    tenant_id=tid,
+                    farm_id=fid,
+                    geometry_hash=geom,
+                    observation_event_id=ev["event_id"],
+                    as_of_time=(target_dt + timedelta(hours=5)).isoformat(),
+                )
+
+    # 1. Early cutoff (before any observations arrived) -> 0 visible verified scores!
+    q_early = pipeline.evaluate_continuous_qualification(
+        plot_id=pid, tenant_id=tid, farm_id=fid, geometry_hash=geom,
+        as_of_time="2025-01-05T00:00:00+00:00",
+        crop_identity_verified=True,
+        crop_confirmed_at=crop_conf_iso,
+    )
+    assert q_early["qualification_scope"] == "historical_as_of_cutoff"
+    assert q_early["verified_score_count"] == 0
+    assert q_early["live_prospective_score_count"] == 0
+    assert q_early["excluded_future_as_of_count"] == 24
+    assert q_early["qualification_passed"] is False
+
+    # 2. Cutoff AFTER all 24 scores (last target ~2025-07-01) but BEFORE crop_confirmed_at (2025-08-15)
+    q_pre_crop = pipeline.evaluate_continuous_qualification(
+        plot_id=pid, tenant_id=tid, farm_id=fid, geometry_hash=geom,
+        as_of_time="2025-07-15T00:00:00+00:00",
+        crop_identity_verified=True,
+        crop_confirmed_at=crop_conf_iso,
+    )
+    assert q_pre_crop["live_prospective_score_count"] == 24
+    assert q_pre_crop["crop_identity_verified_as_of"] is False
+    assert q_pre_crop["crop_confirmed_after_as_of_cutoff"] is True
+    assert q_pre_crop["qualification_passed"] is False
+    assert "crop_confirmed_after_as_of_cutoff" in q_pre_crop["block_reasons"]
+
+    # 3. Cutoff AFTER crop_confirmed_at -> all gates pass!
+    q_post_crop = pipeline.evaluate_continuous_qualification(
+        plot_id=pid, tenant_id=tid, farm_id=fid, geometry_hash=geom,
+        as_of_time="2025-09-01T00:00:00+00:00",
+        crop_identity_verified=True,
+        crop_confirmed_at=crop_conf_iso,
+    )
+    assert q_post_crop["qualification_passed"] is True
+    assert q_post_crop["crop_identity_verified_as_of"] is True
+    assert q_post_crop["crop_confirmed_after_as_of_cutoff"] is False
+
+
+def test_v4_p1_06_independent_observations_unpooled_channels_and_multi_season_gate(tmp_path: Path):
+    """P1-06: Reject overlapping forecasts on 1 pass, failing secondary channel, and single-season cohorts."""
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        ProspectiveObservationScoringPipeline,
+    )
+
+    # Case A: 12 overlapping forecasts (12 different cycles!) scored against 1 single satellite observation event
+    wl_a = CanonicalWorldlineService(root=tmp_path / "wl_a", require_durable_anchor=False)
+    ledger_a = ProspectiveForecastLedger(tmp_path / "ledger_a", require_worldline_proof=True)
+    pipe_a = ProspectiveObservationScoringPipeline(worldline=wl_a, ledger=ledger_a)
+    obs_dt = datetime(2025, 5, 20, 10, 30, tzinfo=timezone.utc)
+    ev_single = _commit_obs_event(
+        wl_a, plot_id="p_overlap", tenant_id="t_o", geometry_hash="g_o",
+        scene_id="S2_SINGLE_PASS", source="sentinel2",
+        acquired_at=obs_dt.isoformat(), committed_at=(obs_dt + timedelta(hours=3)).isoformat(),
+        metrics={"ndvi_mean": 0.65},
+    )
+    for idx in range(12):
+        h_d = 7 if idx < 6 else 14
+        iss_dt = obs_dt - timedelta(days=h_d) + timedelta(hours=idx - 6)
+        target_dt = iss_dt + timedelta(days=h_d)
+        kw = _make_base_issuance_kwargs(
+            forecast_id=f"fc_overlap_{idx}",
+            plot_id="p_overlap", tenant_id="t_o", geometry_hash="g_o",
+            issued_at=iss_dt.isoformat(), target_valid_time=target_dt.isoformat(), horizon_days=h_d,
+        )
+        kw["farm_id"] = "f_o"
+        kw["issuance_cycle_id"] = f"overlap_cyc_{idx:02d}"
+        kw["crop_posterior"] = {"crop": "citrus", "crop_identity_verified": True}
+        kw["predicted_channels"]["ndvi"] = {
+            "mean": 0.64, "raw_mean": 0.64, "bma_mean": 0.64,
+            "sigma": 0.05, "raw_sigma": 0.05, "bma_sigma": 0.05,
+            "y_pers": 0.50, "y_pers_observed_at": (iss_dt - timedelta(days=1)).isoformat(),
+        }
+        ledger_a.record_forecast_issuance(**kw, server_now_override=iss_dt)
+
+    pipe_a.ingest_and_score_observation(
+        plot_id="p_overlap", tenant_id="t_o", farm_id="f_o", geometry_hash="g_o",
+        observation_event_id=ev_single["event_id"],
+    )
+    q_overlap = pipe_a.evaluate_continuous_qualification(
+        plot_id="p_overlap", tenant_id="t_o", farm_id="f_o", geometry_hash="g_o",
+        crop_identity_verified=True,
+    )
+    assert q_overlap["effective_independent_cycle_count"] == 12
+    assert q_overlap["unique_observation_event_count"] == 1
+    assert q_overlap["effective_independent_observation_count"] == 1
+    assert q_overlap["qualification_passed"] is False
+    assert any("insufficient_independent_observations:1<12" in r for r in q_overlap["block_reasons"])
+
+    # Case B: Per-channel unpooled skill -> NDVI beats persistence (+), SAR VV loses to persistence (-) -> MUST fail!
+    wl_b = CanonicalWorldlineService(root=tmp_path / "wl_b", require_durable_anchor=False)
+    ledger_b = ProspectiveForecastLedger(tmp_path / "ledger_b", require_worldline_proof=True)
+    pipe_b = ProspectiveObservationScoringPipeline(worldline=wl_b, ledger=ledger_b)
+    base_b = datetime(2025, 1, 1, 12, 0, tzinfo=timezone.utc)
+    for cyc in range(12):
+        iss_dt = base_b + timedelta(days=cyc * 15)
+        for h_d in (7, 14):
+            t_dt = iss_dt + timedelta(days=h_d)
+            kw = _make_base_issuance_kwargs(
+                forecast_id=f"fc_ch_{cyc}_h{h_d}",
+                plot_id="p_ch", tenant_id="t_ch", geometry_hash="g_ch",
+                issued_at=iss_dt.isoformat(), target_valid_time=t_dt.isoformat(), horizon_days=h_d,
+            )
+            kw["farm_id"] = "f_ch"
+            kw["issuance_cycle_id"] = f"ch_cyc_{cyc:02d}"
+            kw["crop_posterior"] = {"crop": "citrus", "crop_identity_verified": True}
+            kw["predicted_channels"] = {
+                "ndvi": {
+                    "mean": 0.61 if cyc < 9 else 0.67, "raw_mean": 0.61, "bma_mean": 0.61,
+                    "sigma": 0.05, "raw_sigma": 0.05, "bma_sigma": 0.05,
+                    "y_pers": 0.40, "y_pers_observed_at": (iss_dt - timedelta(days=1)).isoformat(),
+                },
+                "sar_vv": {
+                    # Deliberately worse than frozen persistence y_pers=0.50 when y_obs~0.50!
+                    "mean": 0.72, "raw_mean": 0.72, "bma_mean": 0.72,
+                    "sigma": 0.25, "raw_sigma": 0.25, "bma_sigma": 0.25,
+                    "y_pers": 0.50, "y_pers_observed_at": (iss_dt - timedelta(days=1)).isoformat(),
+                },
+            }
+            ledger_b.record_forecast_issuance(**kw, server_now_override=iss_dt)
+            ev_s2 = _commit_obs_event(
+                wl_b, plot_id="p_ch", tenant_id="t_ch", geometry_hash="g_ch",
+                scene_id=f"S2_CH_{cyc}_{h_d}", source="sentinel2",
+                acquired_at=t_dt.isoformat(), committed_at=(t_dt + timedelta(hours=3)).isoformat(),
+                metrics={"ndvi_mean": 0.62},
+            )
+            ev_s1 = _commit_obs_event(
+                wl_b, plot_id="p_ch", tenant_id="t_ch", geometry_hash="g_ch",
+                scene_id=f"S1_CH_{cyc}_{h_d}", source="sentinel1",
+                acquired_at=(t_dt + timedelta(hours=2)).isoformat(), committed_at=(t_dt + timedelta(hours=5)).isoformat(),
+                metrics={"vv_mean_db": -12.0},
+            )
+            pipe_b.ingest_and_score_observation(
+                plot_id="p_ch", tenant_id="t_ch", farm_id="f_ch", geometry_hash="g_ch",
+                observation_event_id=ev_s2["event_id"],
+            )
+            pipe_b.ingest_and_score_observation(
+                plot_id="p_ch", tenant_id="t_ch", farm_id="f_ch", geometry_hash="g_ch",
+                observation_event_id=ev_s1["event_id"],
+            )
+
+    q_ch = pipe_b.evaluate_continuous_qualification(
+        plot_id="p_ch", tenant_id="t_ch", farm_id="f_ch", geometry_hash="g_ch",
+        crop_identity_verified=True,
+    )
+    assert q_ch["by_channel"]["ndvi"]["mse_skill_vs_frozen_persistence"] > 0.5
+    assert q_ch["by_channel"]["sar_vv"]["mse_skill_vs_frozen_persistence"] < 0.0
+    assert q_ch["qualification_passed"] is False
+    assert any("per_channel_skill_below_frozen_persistence" in r for r in q_ch["block_reasons"])
+
+    # Case C: 12 temporally separated observations all inside a SINGLE season (2025-Q1) -> fails seasonal diversity gate!
+    wl_c = CanonicalWorldlineService(root=tmp_path / "wl_c", require_durable_anchor=False)
+    ledger_c = ProspectiveForecastLedger(tmp_path / "ledger_c", require_worldline_proof=True)
+    pipe_c = ProspectiveObservationScoringPipeline(worldline=wl_c, ledger=ledger_c)
+    # 12 observations spaced 6 days apart inside Q1: Jan 15 .. Mar 22 (66 days total, all in 2025-Q1!)
+    for idx in range(12):
+        t_dt = datetime(2025, 1, 15, 10, 0, tzinfo=timezone.utc) + timedelta(days=idx * 6)
+        h_d = 7 if idx % 2 == 0 else 14
+        iss_dt = t_dt - timedelta(days=h_d)
+        kw = _make_base_issuance_kwargs(
+            forecast_id=f"fc_q1_{idx}",
+            plot_id="p_q1", tenant_id="t_q1", geometry_hash="g_q1",
+            issued_at=iss_dt.isoformat(), target_valid_time=t_dt.isoformat(), horizon_days=h_d,
+        )
+        kw["farm_id"] = "f_q1"
+        kw["issuance_cycle_id"] = f"q1_cyc_{idx:02d}"
+        kw["crop_posterior"] = {"crop": "citrus", "crop_identity_verified": True}
+        kw["predicted_channels"]["ndvi"] = {
+            "mean": 0.61 if idx < 10 else 0.68, "raw_mean": 0.61, "bma_mean": 0.61,
+            "sigma": 0.05, "raw_sigma": 0.05, "bma_sigma": 0.05,
+            "y_pers": 0.50, "y_pers_observed_at": (iss_dt - timedelta(days=1)).isoformat(),
+        }
+        ledger_c.record_forecast_issuance(**kw, server_now_override=iss_dt)
+        ev_q1 = _commit_obs_event(
+            wl_c, plot_id="p_q1", tenant_id="t_q1", geometry_hash="g_q1",
+            scene_id=f"S2_Q1_{idx}", source="sentinel2",
+            acquired_at=t_dt.isoformat(), committed_at=(t_dt + timedelta(hours=3)).isoformat(),
+            metrics={"ndvi_mean": 0.62},
+        )
+        pipe_c.ingest_and_score_observation(
+            plot_id="p_q1", tenant_id="t_q1", farm_id="f_q1", geometry_hash="g_q1",
+            observation_event_id=ev_q1["event_id"],
+        )
+
+    q_season = pipe_c.evaluate_continuous_qualification(
+        plot_id="p_q1", tenant_id="t_q1", farm_id="f_q1", geometry_hash="g_q1",
+        crop_identity_verified=True,
+    )
+    assert q_season["effective_independent_observation_count"] == 12
+    assert q_season["distinct_seasons_evaluated"] == 1
+    assert q_season["qualification_passed"] is False
+    assert q_season["qualification_status"] == "HOLD_INSUFFICIENT_SEASONAL_DIVERSITY"
+    assert any("insufficient_seasonal_diversity:1<2_seasons" in r for r in q_season["block_reasons"])
+
+
+def test_v4_p2_01_geographical_grid_identity_withholds_crs_transform_extent_and_geom_mismatches():
+    """P2-01 / V4-D: Spatial verification withholds CRS, affine transform, extent, and geometry mismatches despite identical shape."""
+    from services.agribrain.layer05_asmae.history.world_model_contracts import (
+        build_geographical_grid_identity,
+        verify_geographical_grid_alignment,
+    )
+
+    tf_base = [2.655, 0.0002, 0.0, 36.512, 0.0, -0.0002]
+    pred_id = build_geographical_grid_identity(
+        crs="EPSG:4326",
+        transform=tf_base,
+        width=2,
+        height=2,
+        resolution_m=10.0,
+        geometry_hash="sha256:" + "a" * 64,
+        valid_mask=[[True, True], [True, False]],
+    )
+    assert len(pred_id["grid_identity_hash"]) == 64
+    assert len(pred_id["valid_mask_sha256"]) == 64
+    assert pred_id["cell_footprint_area_m2"] == pytest.approx(100.0)
+
+    iss = {
+        "predicted_channels": {
+            "ndvi": {
+                "effective_resolution_m": 10.0,
+                "spatial_grid": [[0.50, 0.60], [0.70, float("nan")]],
+                "grid_identity": pred_id,
+            }
+        }
+    }
+    obs_arr = [[0.51, 0.59], [0.69, 0.45]]
+
+    # 1. CRS mismatch (identical 2x2 array shape!) -> withheld_crs_mismatch
+    obs_crs_bad = build_geographical_grid_identity(
+        crs="EPSG:32631", transform=tf_base, width=2, height=2, resolution_m=10.0, geometry_hash="sha256:" + "a" * 64,
+    )
+    r_crs = ProspectiveForecastLedger._compute_aligned_spatial_verification(
+        iss, {"observation_resolution_m": 10.0, "obs_grid": obs_arr, "grid_identity": obs_crs_bad}, "ndvi",
+    )
+    assert r_crs["evaluated"] is False
+    assert r_crs["status"] == "withheld_crs_mismatch"
+
+    # 2. Shifted affine transform (identical 2x2 shape & CRS!) -> withheld_affine_transform_mismatch
+    obs_tf_bad = build_geographical_grid_identity(
+        crs="EPSG:4326",
+        transform=[2.656, 0.0002, 0.0, 36.512, 0.0, -0.0002],
+        width=2, height=2, resolution_m=10.0, geometry_hash="sha256:" + "a" * 64,
+    )
+    r_tf = ProspectiveForecastLedger._compute_aligned_spatial_verification(
+        iss, {"observation_resolution_m": 10.0, "obs_grid": obs_arr, "grid_identity": obs_tf_bad}, "ndvi",
+    )
+    assert r_tf["evaluated"] is False
+    assert r_tf["status"] == "withheld_affine_transform_mismatch"
+
+    # 3. Geometry hash mismatch -> withheld_geometry_hash_mismatch
+    obs_geom_bad = build_geographical_grid_identity(
+        crs="EPSG:4326", transform=tf_base, width=2, height=2, resolution_m=10.0, geometry_hash="sha256:" + "b" * 64,
+    )
+    r_geom = ProspectiveForecastLedger._compute_aligned_spatial_verification(
+        iss, {"observation_resolution_m": 10.0, "obs_grid": obs_arr, "grid_identity": obs_geom_bad}, "ndvi",
+    )
+    assert r_geom["evaluated"] is False
+    assert r_geom["status"] == "withheld_geometry_hash_mismatch"
+
+    # 4. Extent mismatch -> withheld_extent_mismatch
+    obs_ext_bad = dict(pred_id)
+    obs_ext_bad["extent"] = [2.655, 36.500, 2.656, 36.512]
+    ok_ext, reason_ext = verify_geographical_grid_alignment(pred_id, obs_ext_bad)
+    assert ok_ext is False and reason_ext == "withheld_extent_mismatch"
+
+    # 5. Missing obs grid_identity when pred has grid_identity -> withheld_grid_identity_missing
+    r_miss = ProspectiveForecastLedger._compute_aligned_spatial_verification(
+        iss, {"observation_resolution_m": 10.0, "obs_grid": obs_arr}, "ndvi",
+    )
+    assert r_miss["evaluated"] is False
+    assert r_miss["status"] == "withheld_grid_identity_missing"
+
+    # 6. Exact aligned grid identity -> evaluated with grid_identity_verified=True & grid_identity_hash!
+    r_ok = ProspectiveForecastLedger._compute_aligned_spatial_verification(
+        iss, {"observation_resolution_m": 10.0, "obs_grid": obs_arr, "grid_identity": pred_id}, "ndvi",
+    )
+    assert r_ok["evaluated"] is True
+    assert r_ok["grid_identity_verified"] is True
+    assert r_ok["grid_identity_hash"] == pred_id["grid_identity_hash"]
+
+
+def test_v4_p2_02_canonical_issuance_service_loads_scoped_context_and_issues_v4_forecasts(tmp_path: Path):
+    """P2-02: Single CanonicalForecastIssuanceService loads scoped weather/domain/crop/soil/mgmt & issues V4 forecasts."""
+    import numpy as np
+
+    from services.agribrain.geometry_contract import compute_geometry_hash
+    from services.agribrain.layer0.archive.raster_store import RasterStore
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        CanonicalForecastIssuanceService,
+        load_canonical_plot_domain_context,
+    )
+    from services.agribrain.layer05_asmae.history.world_model_contracts import canonical_domain_cache_path
+
+    artifacts_dir = tmp_path / "artifacts_p202"
+    tenant_id, farm_id, plot_id = "t_p202", "f_p202", "p_p202"
+    poly = {
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[2.655, 36.507], [2.660, 36.507], [2.660, 36.512], [2.655, 36.512], [2.655, 36.507]]],
+        },
+    }
+    gh = compute_geometry_hash(poly)
+
+    # Seed scoped report + weather cache (with available_at + one day missing available_at to verify P1-04 exclusion!)
+    scoped_rpt_dir = artifacts_dir / "archive_pilot_reports" / tenant_id / farm_id / plot_id
+    scoped_rpt_dir.mkdir(parents=True, exist_ok=True)
+    (scoped_rpt_dir / "historical_state_intelligence_summary.json").write_text(
+        json.dumps({
+            "tenant_id": tenant_id,
+            "farm_id": farm_id,
+            "plot_id": plot_id,
+            "geometry_hash": gh,
+            "polygon_geojson": poly,
+        }),
+        encoding="utf-8",
+    )
+    now_dt = datetime.now(timezone.utc)
+    wx_days = {}
+    for off in range(-25, 0):
+        d = (now_dt + timedelta(days=off)).date()
+        wx_days[d.isoformat()] = {
+            "temp_max": 23.0,
+            "temp_min": 12.0,
+            "precipitation": 1.0 if off % 5 == 0 else 0.0,
+            "et0": 2.9,
+            "available_at": (d + timedelta(days=1)).isoformat() + "T00:00:00+00:00",
+        }
+    # Inject 1 weather day WITHOUT available_at -> MUST be excluded under P1-04 strict mode!
+    missing_avail_day = (now_dt - timedelta(days=26)).date().isoformat()
+    wx_days[missing_avail_day] = {"temp_max": 45.0, "temp_min": 30.0, "precipitation": 99.0, "et0": 9.0}
+    (scoped_rpt_dir / "historical_weather_cache.json").write_text(
+        json.dumps({
+            "tenant_id": tenant_id,
+            "farm_id": farm_id,
+            "plot_id": plot_id,
+            "geometry_hash": gh,
+            "daily_weather": wx_days,
+        }),
+        encoding="utf-8",
+    )
+
+    # Seed canonical 4-part scoped domain cache
+    dom_path = canonical_domain_cache_path(
+        artifacts_dir, tenant_id=tenant_id, farm_id=farm_id, plot_id=plot_id, geometry_hash=gh,
+    )
+    dom_path.parent.mkdir(parents=True, exist_ok=True)
+    (dom_path).write_text(
+        json.dumps({
+            "scope_binding": {"tenant_id": tenant_id, "farm_id": farm_id, "plot_id": plot_id, "geometry_hash": gh},
+            "plot_doc": {"_id": plot_id, "farmId": farm_id, "soilType": "LOAM", "geoJson": poly},
+            "farm_doc": {"_id": farm_id, "userId": tenant_id},
+            "soil_analyses": [
+                {"_id": "sa_1", "texture": "CLAY_LOAM", "ph": 7.1, "date": "2026-01-10T00:00:00+00:00", "createdAt": "2026-01-11T00:00:00+00:00"}
+            ],
+            "confirmed_crop_labels": [
+                {
+                    "_id": "ccl_1",
+                    "cropCode": "citrus",
+                    "authority": "FARMER_CONFIRMED",
+                    "plantingDate": "2025-01-01T00:00:00+00:00",
+                    "confirmedAt": "2026-02-01T00:00:00+00:00",
+                    "createdAt": "2026-02-01T00:00:00+00:00",
+                    "synthetic": False,
+                    "labelSource": "farmer_confirmed",
+                }
+            ],
+            "crop_tasks": [
+                {
+                    "_id": "tk_1",
+                    "type": "IRRIGATION",
+                    "title": "Drip cycle",
+                    "completed": True,
+                    "completedAt": (now_dt - timedelta(days=10)).isoformat(),
+                    "createdAt": (now_dt - timedelta(days=10)).isoformat(),
+                }
+            ],
+            "crop_observations": [],
+        }),
+        encoding="utf-8",
+    )
+
+    ctx = load_canonical_plot_domain_context(
+        artifacts_dir, tenant_id=tenant_id, farm_id=farm_id, plot_id=plot_id, geometry_hash=gh,
+    )
+    assert ctx["domain_cache_scope_verified"] is True
+    assert ctx["crop_identity_verified"] is True
+    assert ctx["crop_context"]["crop"] == "citrus"
+    assert len(ctx["daily_weather"]) == len(wx_days)
+    assert len(ctx["confirmed_management"]) == 1
+    assert ctx["polygon_geojson"] is not None
+
+    # Seed worldline + real scene raster so spatial grids + grid_identity are produced
+    class _LocalStore:
+        def __init__(self, base: Path) -> None:
+            self.base_dir = str(base)
+            base.mkdir(parents=True, exist_ok=True)
+            self.raster_store = RasterStore()
+
+    store = _LocalStore(artifacts_dir / "real_scenes" / plot_id)
+    h, w = 16, 16
+    dx = (2.660 - 2.655) / w
+    dy = (36.512 - 36.507) / h
+    wl = CanonicalWorldlineService(root=artifacts_dir / "historical_intelligence_worldlines", require_durable_anchor=False)
+    for d_back, ndvi_v in [(12, 0.56), (4, 0.60)]:
+        sid = f"S2_P202_{d_back}"
+        acq = (now_dt - timedelta(days=d_back)).isoformat()
+        sdir = Path(store.base_dir) / sid
+        sdir.mkdir(parents=True, exist_ok=True)
+        b04 = np.full((h, w), 0.08, dtype=np.float32)
+        b08 = (b04 * (1.0 + ndvi_v) / (1.0 - ndvi_v)).astype(np.float32)
+        store.raster_store.save_band(str(sdir / "B04.npz"), b04)
+        store.raster_store.save_band(str(sdir / "B08.npz"), b08)
+        store.raster_store.save_band(str(sdir / "SCL.npz"), np.full((h, w), 4, dtype=np.int16))
+        (sdir / "metadata.json").write_text(
+            json.dumps({
+                "scene_id": sid,
+                "sensor": "sentinel2",
+                "acquisition_datetime": acq,
+                "crs": "EPSG:4326",
+                "transform": [2.655, dx, 0.0, 36.512, 0.0, -dy],
+                "width": w,
+                "height": h,
+            }),
+            encoding="utf-8",
+        )
+        _commit_obs_event(
+            wl, plot_id=plot_id, tenant_id=tenant_id, geometry_hash=gh,
+            scene_id=sid, source="sentinel2",
+            acquired_at=acq, committed_at=(now_dt - timedelta(days=d_back) + timedelta(hours=2)).isoformat(),
+            metrics={"ndvi_mean": ndvi_v},
+        )
+
+    svc = CanonicalForecastIssuanceService(
+        artifacts_dir=artifacts_dir,
+        worldline=wl,
+        scene_store=store,
+    )
+    out = svc.issue_canonical_prospective_forecasts(
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        plot_id=plot_id,
+        geometry_hash=gh,
+        forecast_horizons_days=(7, 14, 30),
+    )
+    assert len(out["issued_forecast_ids"]) == 3
+    assert out["weather_provenance_summary"]["excluded_missing_availability_days"] >= 1
+    assert out["weather_provenance_summary"]["weather_availability_mode"] == "strict_causal_availability_verified"
+    assert out["domain_context_summary"]["crop_identity_verified"] is True
+
+    # Verify stored V4 issuance carries server clock authority, grid_identity, spatial surfaces, and frozen y_pers
+    scope = svc.ledger._resolve_scope(plot_id=plot_id, tenant_id=tenant_id, farm_id=farm_id, geometry_hash=gh)
+    chain = svc.ledger._verify_chain_unlocked(scope)
+    assert chain["chain_valid"] is True
+    assert chain["issuance_count"] == 3
+    first_iss = chain["issuances"][0]
+    assert first_iss["ledger_schema_version"] == "asmae_prospective_issuance_v4"
+    assert first_iss["issuance_authority_mode"] == "LIVE_PROSPECTIVE_SERVER_CLOCK"
+    assert first_iss["prospective_qualification_eligible"] is True
+    assert first_iss["predicted_channels"]["ndvi"]["y_pers"] is not None
+    assert first_iss["predicted_channels"]["ndvi"]["y_pers_observed_at"] is not None
+    assert first_iss["predicted_channels"]["ndvi"]["grid_identity"]["geometry_hash"] == gh
+    assert len(first_iss["complete_model_state"]["spatial_forecast_surfaces"]) >= 1
+    assert first_iss["complete_model_state"]["spatial_forecast_surfaces"][0]["grid_identity"]["geometry_hash"] == gh

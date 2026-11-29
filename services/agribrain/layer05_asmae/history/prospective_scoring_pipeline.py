@@ -1,20 +1,26 @@
-"""Real-Time Prospective Observation-to-Score Pipeline & Continuous Qualification Tracker (V3.1-B).
+"""Real-Time Prospective Observation-to-Score Pipeline, Canonical Issuance & Continuous Qualification (V4-A / V4-D).
 
 Bridges live physical satellite/sensor arrivals in ``SceneProductStore`` and
-``CanonicalWorldlineService`` to the immutable V3 ``ProspectiveForecastLedger``:
-  1. Authoritative observation ingestion (cryptographic SHA-256 verification over
-     on-disk ``.npz`` band arrays, zero trust for caller-supplied ``y_obs`` scalars
-     or retroactive ``committed_at`` timestamps, idempotent worldline commit).
-  2. Automatic 4-part scoped forecast matching, scalar + aligned 2D pixel spatial
-     verification, duplicate-delivery idempotency, and optional next-cycle forward
-     issuance (``+7d``, ``+14d``, ``+30d``).
-  3. Continuous scientific qualification gate evaluation strictly over worldline-verified
-     scores with frozen-at-issuance persistence baselines.
+``CanonicalWorldlineService`` to the immutable V4 ``ProspectiveForecastLedger``:
+  1. Authoritative on-disk metadata & mask qualification (P1-03): derives sensor,
+     acquisition time, cloud score, valid pixel fraction, and quality score strictly
+     from ``metadata.json`` + on-disk masks (``SCL.npz``/``CLM.npz``/``DATAMASK.npz``)
+     and fails closed on missing mandatory metadata or caller contradictions.
+  2. Cryptographic SHA-256 verification over on-disk ``.npz`` band arrays (P1-02),
+     reused identically at ingestion and pre-scoring reconciliation.
+  3. Server-authoritative canonical forecast issuance (P1-01 / P1-04 / P2-02):
+     single canonical context loader + server UTC clock + strict causal weather
+     availability (`available_at` mandatory) + 2D grid lineage (`grid_identity`).
+  4. Bitemporal & statistically independent continuous scientific qualification
+     (P1-05 / P1-06): enforces strict ``as_of_time`` cutoffs, quarantines historical
+     simulations, counts temporally separated unique observation events, evaluates
+     unpooled per-channel skill vs frozen persistence, and enforces multi-season
+     and verified crop identity gates.
 """
 
 from __future__ import annotations
 
-import hashlib
+import json
 import math
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,20 +49,670 @@ from .prospective_forecast_ledger import (
     ProspectiveForecastLedger,
     ProspectiveLedgerError,
     _finite_float_or_none,
+    _is_valid_sha256_hex,
     _LedgerProcessLock,
     _norm_utc_iso,
+    _strip_sha256_prefix,
+    compute_scene_raster_content_hash,
 )
+from .world_model_contracts import canonical_domain_cache_path
 
 
-def _strip_sha256_prefix(digest: str) -> str:
-    clean = str(digest or "").strip().lower()
-    if clean.startswith("sha256:"):
-        return clean[len("sha256:") :]
-    return clean
+def _sensor_family(source_raw: str) -> str:
+    s = str(source_raw or "").strip().lower()
+    if any(tok in s for tok in ("sentinel2", "sentinel-2", "s2")):
+        return "sentinel2"
+    if any(tok in s for tok in ("sentinel1", "sentinel-1", "s1")):
+        return "sentinel1"
+    return s
 
 
-def _is_valid_sha256_hex(hex_str: str) -> bool:
-    return len(hex_str) == 64 and all(ch in "0123456789abcdef" for ch in hex_str)
+def _is_optical_source(source_raw: str) -> bool:
+    fam = _sensor_family(source_raw)
+    return fam in {"sentinel2", "landsat", "planet"} or any(
+        tok in fam for tok in ("sentinel2", "landsat", "planet")
+    )
+
+
+def _resolve_authoritative_scene_metadata(
+    safe_dir: Path,
+    scene_store: Any,
+    qualified_scene: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Derive authoritative product metadata and quality masks directly from disk (P1-03).
+
+    NEVER defaults missing ``cloud_score`` to ``0.0``, ``quality_score`` to ``1.0``,
+    or ``valid_pixel_fraction`` to ``1.0``. Rejects missing mandatory fields and any
+    caller-supplied ``source`` / ``acquisition_time`` / ``scene_id`` that contradicts
+    authoritative on-disk ``metadata.json``.
+    """
+    meta_path = safe_dir / "metadata.json"
+    if not meta_path.is_file():
+        raise ObservationQualificationError(
+            f"missing_mandatory_authoritative_qualification_metadata:metadata_json:{safe_dir.name}"
+        )
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ObservationQualificationError(
+            f"corrupt_authoritative_metadata_json:{safe_dir.name}:{exc}"
+        ) from exc
+    if not isinstance(meta, dict):
+        raise ObservationQualificationError(
+            f"corrupt_authoritative_metadata_json:{safe_dir.name}:not_a_json_object"
+        )
+
+    # 1. Authoritative scene_id
+    auth_scene_id = str(meta.get("scene_id") or "").strip()
+    caller_scene_id = str(qualified_scene.get("scene_id") or "").strip()
+    if not auth_scene_id:
+        raise ObservationQualificationError(
+            "missing_mandatory_authoritative_qualification_metadata:scene_id"
+        )
+    if caller_scene_id and caller_scene_id != auth_scene_id:
+        raise ObservationQualificationError(
+            f"caller_metadata_contradicts_authoritative_product_metadata:scene_id:{caller_scene_id}!={auth_scene_id}"
+        )
+
+    # 2. Authoritative physical source / sensor
+    auth_source_raw = str(meta.get("sensor") or meta.get("source") or "").strip().lower()
+    if not auth_source_raw:
+        raise ObservationQualificationError(
+            "missing_mandatory_authoritative_qualification_metadata:source"
+        )
+    caller_source_raw = str(qualified_scene.get("source") or "").strip().lower()
+    if caller_source_raw:
+        if any(bad in caller_source_raw for bad in _DISALLOWED_SYNTHETIC_SOURCES):
+            raise ObservationQualificationError(f"synthetic_or_disallowed_source:{caller_source_raw}")
+        if _sensor_family(caller_source_raw) != _sensor_family(auth_source_raw):
+            raise ObservationQualificationError(
+                f"caller_metadata_contradicts_authoritative_product_metadata:source:{caller_source_raw}!={auth_source_raw}"
+            )
+    source_norm = _sensor_family(auth_source_raw)
+
+    # 3. Authoritative acquisition_time
+    auth_acq_raw = meta.get("acquisition_datetime") or meta.get("acquisition_time")
+    if auth_acq_raw is None or str(auth_acq_raw).strip() == "":
+        raise ObservationQualificationError(
+            "missing_mandatory_authoritative_qualification_metadata:acquisition_time"
+        )
+    auth_acq_dt = _norm_utc_iso(auth_acq_raw, field_name="metadata.acquisition_datetime")
+    caller_acq_raw = qualified_scene.get("acquisition_time") or qualified_scene.get("acquisition_datetime")
+    if caller_acq_raw is not None and str(caller_acq_raw).strip() != "":
+        caller_acq_dt = _norm_utc_iso(caller_acq_raw, field_name="qualified_scene.acquisition_time")
+        if abs((caller_acq_dt - auth_acq_dt).total_seconds()) > 60.0:
+            raise ObservationQualificationError(
+                f"caller_metadata_contradicts_authoritative_product_metadata:"
+                f"acquisition_time:{caller_acq_dt.isoformat()}!={auth_acq_dt.isoformat()}"
+            )
+
+    # 4. Compute valid_pixel_fraction affirmatively from on-disk band arrays + DATAMASK + SCL
+    rs = getattr(scene_store, "raster_store", None)
+    if rs is None:
+        raise ObservationQualificationError("scene_store_with_raster_store_required_for_qualified_scene")
+
+    band_valid: Optional[np.ndarray] = None
+    if source_norm == "sentinel2":
+        b04_p = safe_dir / "B04.npz"
+        b08_p = safe_dir / "B08.npz"
+        if not b04_p.is_file() or not b08_p.is_file():
+            raise ObservationQualificationError(f"missing_required_s2_npz_bands:{auth_scene_id}")
+        b04 = np.asarray(rs.load_band(str(b04_p)), dtype=np.float64)
+        b08 = np.asarray(rs.load_band(str(b08_p)), dtype=np.float64)
+        if b04.shape != b08.shape or b04.size == 0:
+            raise ObservationQualificationError(f"invalid_s2_band_shape:{auth_scene_id}")
+        band_valid = np.isfinite(b04) & np.isfinite(b08) & ((b08 + b04) > 1e-6)
+    elif source_norm == "sentinel1":
+        vv_p = safe_dir / "VV.npz"
+        if not vv_p.is_file():
+            raise ObservationQualificationError(f"missing_required_s1_vv_npz_band:{auth_scene_id}")
+        vv = np.asarray(rs.load_band(str(vv_p)), dtype=np.float64)
+        if vv.size == 0:
+            raise ObservationQualificationError(f"invalid_s1_band_shape:{auth_scene_id}")
+        band_valid = np.isfinite(vv)
+    else:
+        npz_cands = sorted(safe_dir.glob("*.npz"), key=lambda p: p.name)
+        if not npz_cands:
+            raise ObservationQualificationError(f"no_npz_band_files_found_in_scene_store:{auth_scene_id}")
+        first_arr = np.asarray(rs.load_band(str(npz_cands[0])), dtype=np.float64)
+        if first_arr.size == 0:
+            raise ObservationQualificationError(f"empty_or_all_nan_npz_band:{npz_cands[0].name}")
+        band_valid = np.isfinite(first_arr)
+
+    dm_p = safe_dir / "DATAMASK.npz"
+    if not dm_p.is_file():
+        dm_p = safe_dir / "dataMask.npz"
+    if dm_p.is_file():
+        dm_arr = np.asarray(rs.load_band(str(dm_p)), dtype=np.float64)
+        if dm_arr.shape == band_valid.shape:
+            band_valid = band_valid & (dm_arr > 0)
+
+    scl_p = safe_dir / "SCL.npz"
+    clm_p = safe_dir / "CLM.npz"
+    auth_cloud: Optional[float] = None
+    clear_valid = band_valid.copy()
+    if scl_p.is_file():
+        scl_arr = np.rint(np.asarray(rs.load_band(str(scl_p)), dtype=np.float64)).astype(np.int32)
+        if scl_arr.shape == band_valid.shape:
+            non_nodata = band_valid & (~np.isin(scl_arr, [-9999, 0, 1]))
+            cloud_mask = np.isin(scl_arr, [3, 8, 9, 10])
+            clear_valid = non_nodata & (~cloud_mask) & (scl_arr != 11)
+            denom_mask = band_valid & (~np.isin(scl_arr, [-9999, 0]))
+            auth_cloud = round(
+                float(np.mean(cloud_mask[denom_mask])) if np.any(denom_mask) else 1.0,
+                6,
+            )
+    if auth_cloud is None and clm_p.is_file():
+        clm_arr = np.asarray(rs.load_band(str(clm_p)), dtype=np.float64)
+        if clm_arr.shape == band_valid.shape:
+            clm_cloud = np.isfinite(clm_arr) & (clm_arr > 0)
+            clear_valid = clear_valid & (~clm_cloud)
+            auth_cloud = round(
+                float(np.mean(clm_cloud[band_valid])) if np.any(band_valid) else 1.0,
+                6,
+            )
+    if auth_cloud is None:
+        meta_cloud = _finite_float_or_none(meta.get("cloud_score"))
+        if meta_cloud is not None:
+            auth_cloud = round(max(0.0, min(1.0, meta_cloud)), 6)
+        elif _is_optical_source(source_norm):
+            raise ObservationQualificationError(
+                "missing_mandatory_authoritative_qualification_metadata:optical_cloud_score_or_scl_clm_mask"
+            )
+        else:
+            # Active microwave SAR penetrates cloud cover; radar scenes carry zero optical cloud occlusion.
+            auth_cloud = 0.0
+
+    disk_valid_frac = round(float(np.mean(clear_valid)), 6)
+    meta_valid_frac = _finite_float_or_none(meta.get("valid_pixel_fraction"))
+    auth_valid_frac = min(disk_valid_frac, meta_valid_frac) if meta_valid_frac is not None else disk_valid_frac
+
+    derived_qual = round(max(0.0, min(1.0, (1.0 - float(auth_cloud)) * float(auth_valid_frac))), 6)
+    meta_qual = _finite_float_or_none(meta.get("quality_score"))
+    auth_qual = min(meta_qual, derived_qual) if meta_qual is not None else derived_qual
+
+    res_m = _finite_float_or_none(
+        meta.get("resolution_m")
+        or meta.get("raw_resolution_m")
+        or qualified_scene.get("resolution_m")
+        or qualified_scene.get("raw_resolution_m")
+    )
+    if res_m is None:
+        res_m = 10.0 if source_norm == "sentinel2" else 20.0
+
+    return {
+        "scene_id": auth_scene_id,
+        "source": source_norm,
+        "acquisition_time": auth_acq_dt.isoformat(),
+        "crs": str(meta.get("crs") or qualified_scene.get("crs") or "EPSG:4326"),
+        "transform": meta.get("transform"),
+        "width": meta.get("width") if meta.get("width") is not None else int(band_valid.shape[1]),
+        "height": meta.get("height") if meta.get("height") is not None else int(band_valid.shape[0]),
+        "resolution_m": float(res_m),
+        "cloud_score": float(auth_cloud),
+        "valid_pixel_fraction": float(auth_valid_frac),
+        "quality_score": float(auth_qual),
+        "product_level": str(
+            meta.get("product_level")
+            or qualified_scene.get("product_level")
+            or ("L2A" if source_norm == "sentinel2" else "GRD")
+        ),
+        "provider_product_id": meta.get("provider_product_id") or qualified_scene.get("provider_product_id"),
+        "catalog_item_id": meta.get("catalog_item_id") or qualified_scene.get("catalog_item_id"),
+        "authoritative_metadata_verified": True,
+    }
+
+
+def _record_visible_at_dt(
+    rec: Mapping[str, Any],
+    *,
+    cutoff_dt: datetime,
+    valid_keys: Tuple[str, ...],
+    known_keys: Tuple[str, ...],
+) -> bool:
+    v_dt: Optional[datetime] = None
+    for k in valid_keys:
+        if rec.get(k) not in (None, ""):
+            try:
+                parsed = _parse_utc_iso(rec[k])
+                v_dt = parsed.astimezone(timezone.utc) if parsed is not None else None
+                break
+            except Exception:
+                return False
+    k_dt: Optional[datetime] = None
+    for k in known_keys:
+        if rec.get(k) not in (None, ""):
+            try:
+                parsed = _parse_utc_iso(rec[k])
+                k_dt = parsed.astimezone(timezone.utc) if parsed is not None else None
+                break
+            except Exception:
+                return False
+    if v_dt is not None and v_dt > cutoff_dt:
+        return False
+    eff_known = k_dt or v_dt
+    if eff_known is not None and eff_known > cutoff_dt:
+        return False
+    return True
+
+
+def load_canonical_plot_domain_context(
+    artifacts_dir: Path,
+    *,
+    tenant_id: str,
+    farm_id: str,
+    plot_id: str,
+    geometry_hash: str,
+    as_of_dt: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Load scoped weather, domain chronology, crop fusion, soil/crop/management & polygon identically (P2-02)."""
+    from .domain_chronology import (
+        build_domain_chronology,
+        filter_domain_chronology_as_of,
+        validate_domain_cache_scope,
+    )
+    from .independent_field_validation import build_soil_and_crop_context_from_domain
+
+    base_dir = Path(artifacts_dir)
+    t_id = str(tenant_id or "").strip()
+    f_id = str(farm_id or "").strip()
+    p_id = str(plot_id or "").strip()
+    g_hash = str(geometry_hash or "").strip()
+    eff_dt = (as_of_dt.astimezone(timezone.utc) if as_of_dt is not None else datetime.now(timezone.utc))
+
+    scoped_report_dir = base_dir / "archive_pilot_reports" / t_id / f_id / p_id
+    summary_path = scoped_report_dir / "historical_state_intelligence_summary.json"
+    summary_data: Dict[str, Any] = {}
+    if summary_path.is_file():
+        try:
+            loaded_sum = json.loads(summary_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(loaded_sum, dict)
+                and str(loaded_sum.get("tenant_id") or "").strip() == t_id
+                and str(loaded_sum.get("farm_id") or "").strip() == f_id
+                and str(loaded_sum.get("plot_id") or "").strip() == p_id
+                and (
+                    not loaded_sum.get("geometry_hash")
+                    or str(loaded_sum.get("geometry_hash")).strip() == g_hash
+                )
+            ):
+                summary_data = loaded_sum
+        except Exception:
+            summary_data = {}
+
+    polygon_geojson: Optional[Dict[str, Any]] = (
+        summary_data.get("polygon_geojson")
+        if isinstance(summary_data.get("polygon_geojson"), dict)
+        else None
+    )
+    crop_fusion: Optional[Dict[str, Any]] = (
+        summary_data.get("crop_fusion")
+        if isinstance(summary_data.get("crop_fusion"), dict)
+        else None
+    )
+
+    daily_weather: Dict[str, Dict[str, Any]] = {}
+    wx_path_used: Optional[Path] = None
+    geom_wx_name = f"historical_weather_cache_{g_hash.replace(':', '_')}.json"
+    for cand_wx in (scoped_report_dir / geom_wx_name, scoped_report_dir / "historical_weather_cache.json"):
+        if not cand_wx.is_file():
+            continue
+        try:
+            wc = json.loads(cand_wx.read_text(encoding="utf-8"))
+            if not isinstance(wc, dict):
+                continue
+            if wc.get("tenant_id") and str(wc.get("tenant_id")).strip() != t_id:
+                continue
+            if wc.get("farm_id") and str(wc.get("farm_id")).strip() != f_id:
+                continue
+            if wc.get("plot_id") and str(wc.get("plot_id")).strip() != p_id:
+                continue
+            if wc.get("geometry_hash") and str(wc.get("geometry_hash")).strip() != g_hash:
+                continue
+            dw = wc.get("daily_weather")
+            if isinstance(dw, dict) and dw:
+                daily_weather = dict(dw)
+                wx_path_used = cand_wx
+                break
+        except Exception:
+            continue
+
+    scoped_dom_path = canonical_domain_cache_path(
+        base_dir,
+        tenant_id=t_id,
+        farm_id=f_id,
+        plot_id=p_id,
+        geometry_hash=g_hash,
+    )
+    dom_scope_ok = False
+    dom_scope_reason = "domain_cache_absent"
+    domain_chronology = None
+    soil_context: Dict[str, Any] = {}
+    crop_context: Dict[str, Any] = {
+        "crop": "unknown",
+        "crop_type": "unknown",
+        "crop_identity_verified": False,
+        "crop_coefficient": 0.80,
+        "max_root_depth_cm": 75.0,
+    }
+    confirmed_management: List[Dict[str, Any]] = []
+    crop_identity_verified = False
+    crop_confirmed_at: Optional[str] = None
+
+    if scoped_dom_path.is_file():
+        try:
+            raw_dom = json.loads(scoped_dom_path.read_text(encoding="utf-8"))
+            dom_scope_ok, dom_scope_reason = validate_domain_cache_scope(
+                raw_dom,
+                expected_tenant_id=t_id,
+                expected_farm_id=f_id,
+                expected_plot_id=p_id,
+                expected_geometry_hash=g_hash,
+                geometry_hash_fn=compute_geometry_hash,
+            )
+            if dom_scope_ok and isinstance(raw_dom, dict):
+                if polygon_geojson is None and isinstance((raw_dom.get("plot_doc") or {}).get("geoJson"), dict):
+                    polygon_geojson = raw_dom["plot_doc"]["geoJson"]
+                sa_tk = [
+                    r for r in (raw_dom.get("soil_analyses") or [])
+                    if isinstance(r, dict)
+                    and _record_visible_at_dt(
+                        r,
+                        cutoff_dt=eff_dt,
+                        valid_keys=("validFrom", "date", "sampledAt", "createdAt"),
+                        known_keys=("knownFrom", "createdAt", "updatedAt"),
+                    )
+                ]
+                _, dom_full = build_domain_chronology(
+                    plot_id=p_id,
+                    plot_doc=raw_dom.get("plot_doc"),
+                    farm_doc=raw_dom.get("farm_doc"),
+                    crop_cycles=raw_dom.get("crop_cycles"),
+                    confirmed_crop_labels=raw_dom.get("confirmed_crop_labels"),
+                    soil_analyses=sa_tk,
+                    crop_tasks=raw_dom.get("crop_tasks"),
+                    crop_observations=raw_dom.get("crop_observations"),
+                    explicit_tenant_id=t_id,
+                    tenant_provenance="local_domain_metadata_cache",
+                    tenant_verified_at=raw_dom.get("tenant_verified_at"),
+                )
+                domain_chronology = filter_domain_chronology_as_of(
+                    dom_full,
+                    valid_time_T=eff_dt,
+                    knowledge_cutoff_K=eff_dt,
+                )
+                dom_as_of = domain_chronology.as_of(eff_dt, knowledge_cutoff_K=eff_dt)
+
+                def _sa_key(sa: Mapping[str, Any]) -> Tuple[float, float]:
+                    v_raw = sa.get("validFrom") or sa.get("date") or sa.get("sampledAt") or sa.get("createdAt")
+                    k_raw = sa.get("knownFrom") or sa.get("createdAt") or v_raw
+                    v_ts = _parse_utc_iso(v_raw).timestamp() if v_raw and _parse_utc_iso(v_raw) else 0.0
+                    k_ts = _parse_utc_iso(k_raw).timestamp() if k_raw and _parse_utc_iso(k_raw) else v_ts
+                    return (v_ts, k_ts)
+
+                latest_sa = sorted(sa_tk, key=_sa_key, reverse=True)[0] if sa_tk else None
+                active_cycle = dom_as_of.get("active_crop_cycle")
+                verified_crop = dom_as_of.get("verified_crop_code") if dom_as_of.get("crop_verified_as_of_k") else None
+                soil_context, base_crop = build_soil_and_crop_context_from_domain(
+                    plot_doc=raw_dom.get("plot_doc"),
+                    soil_analysis=latest_sa,
+                    crop_cycle=(
+                        {
+                            "cropCode": verified_crop,
+                            "variety": (active_cycle or {}).get("variety"),
+                            "stage": (active_cycle or {}).get("status"),
+                        }
+                        if verified_crop
+                        else None
+                    ),
+                    fallback_crop="unknown",
+                )
+                if verified_crop:
+                    crop_identity_verified = True
+                    crop_confirmed_at = (
+                        (active_cycle or {}).get("known_from")
+                        or (active_cycle or {}).get("declared_at")
+                        or getattr(domain_chronology.identity, "crop_declared_at", None)
+                    )
+                    crop_context = {
+                        **base_crop,
+                        "crop": verified_crop,
+                        "crop_type": verified_crop,
+                        "crop_identity_verified": True,
+                        "crop_confirmed_at": crop_confirmed_at,
+                    }
+                for m_rec in getattr(domain_chronology, "management_records", ()) or ():
+                    m_dict = m_rec.to_dict() if hasattr(m_rec, "to_dict") else dict(m_rec)
+                    if bool(m_dict.get("is_confirmed_execution")) and bool(m_dict.get("completed")):
+                        confirmed_management.append({
+                            "record_id": m_dict.get("record_id"),
+                            "task_type": m_dict.get("task_type"),
+                            "title": m_dict.get("title"),
+                            "effective_start": m_dict.get("valid_from"),
+                            "known_from": m_dict.get("known_from"),
+                            "source": m_dict.get("source"),
+                            "completed": True,
+                            "is_confirmed_execution": True,
+                        })
+        except Exception:
+            dom_scope_ok = False
+            dom_scope_reason = "domain_cache_parse_error"
+
+    return {
+        "tenant_id": t_id,
+        "farm_id": f_id,
+        "plot_id": p_id,
+        "geometry_hash": g_hash,
+        "polygon_geojson": polygon_geojson,
+        "daily_weather": daily_weather,
+        "weather_cache_path": str(wx_path_used) if wx_path_used else None,
+        "domain_cache_path": str(scoped_dom_path) if scoped_dom_path.is_file() else None,
+        "domain_cache_scope_verified": dom_scope_ok,
+        "domain_cache_scope_reason": dom_scope_reason,
+        "domain_chronology": domain_chronology,
+        "crop_fusion": crop_fusion,
+        "crop_context": crop_context,
+        "soil_context": soil_context,
+        "confirmed_management": confirmed_management,
+        "crop_identity_verified": crop_identity_verified,
+        "crop_confirmed_at": crop_confirmed_at,
+    }
+
+
+class CanonicalForecastIssuanceService:
+    """Single canonical V4 prospective forecast issuance service shared by API and archive pilot (P2-02)."""
+
+    def __init__(
+        self,
+        *,
+        artifacts_dir: Path,
+        worldline: CanonicalWorldlineService,
+        ledger: Optional[ProspectiveForecastLedger] = None,
+        reconstructor: Optional[HistoricalStateReconstructor] = None,
+        scene_store: Any = None,
+    ) -> None:
+        self.artifacts_dir = Path(artifacts_dir)
+        self.worldline = worldline
+        self.scene_store = scene_store
+        if ledger is not None:
+            if not bool(ledger.require_worldline_proof):
+                raise ObservationQualificationError(
+                    "CanonicalForecastIssuanceService requires ledger.require_worldline_proof=True"
+                )
+            self.ledger = ledger
+        else:
+            self.ledger = ProspectiveForecastLedger(
+                self.artifacts_dir / "prospective_forecast_ledger",
+                require_worldline_proof=True,
+                enforce_server_issuance_clock=True,
+            )
+        self.reconstructor = reconstructor or HistoricalStateReconstructor(
+            worldline=self.worldline,
+            checkpoint_root=self.artifacts_dir / "historical_intelligence_checkpoints",
+            scene_store=self.scene_store,
+        )
+
+    def issue_canonical_prospective_forecasts(
+        self,
+        *,
+        tenant_id: str,
+        farm_id: str,
+        plot_id: str,
+        geometry_hash: str,
+        namespace: str = "default",
+        forecast_horizons_days: Sequence[int] = (7, 14, 30),
+        polygon_geojson: Optional[Dict[str, Any]] = None,
+        daily_weather: Optional[Dict[str, Dict[str, Any]]] = None,
+        crop_context: Optional[Dict[str, Any]] = None,
+        soil_context: Optional[Dict[str, Any]] = None,
+        management_events: Optional[List[Any]] = None,
+        crop_fusion: Optional[Dict[str, Any]] = None,
+        domain_chronology: Optional[Any] = None,
+        server_now_override: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Load canonical scoped context, run strict-causal reconstruction, and record V4 issuances."""
+        p_id = str(plot_id or "").strip()
+        t_id = str(tenant_id or "").strip()
+        f_id = str(farm_id or "").strip()
+        g_hash = str(geometry_hash or "").strip()
+        if not p_id or not t_id or not f_id or not g_hash:
+            raise ProspectiveLedgerError(
+                f"complete_4part_scope_required:tenant_id={t_id},farm_id={f_id},plot_id={p_id},geometry_hash={g_hash}"
+            )
+
+        # P1-01: ALWAYS derive issuance timestamp from server UTC clock (never caller as_of_time)
+        issue_dt = (
+            server_now_override.astimezone(timezone.utc)
+            if server_now_override is not None
+            else datetime.now(timezone.utc)
+        )
+        issue_iso = issue_dt.isoformat()
+
+        canon_ctx = load_canonical_plot_domain_context(
+            self.artifacts_dir,
+            tenant_id=t_id,
+            farm_id=f_id,
+            plot_id=p_id,
+            geometry_hash=g_hash,
+            as_of_dt=issue_dt,
+        )
+        eff_poly = polygon_geojson if polygon_geojson is not None else canon_ctx["polygon_geojson"]
+        eff_weather = daily_weather if daily_weather is not None else canon_ctx["daily_weather"]
+        eff_crop = crop_context if crop_context is not None else canon_ctx["crop_context"]
+        eff_soil = soil_context if soil_context is not None else canon_ctx["soil_context"]
+        eff_mgmt = management_events if management_events is not None else canon_ctx["confirmed_management"]
+        eff_fusion = crop_fusion if crop_fusion is not None else canon_ctx["crop_fusion"]
+        eff_chron = domain_chronology if domain_chronology is not None else canon_ctx["domain_chronology"]
+
+        # P1-04: Live prospective forecasts enforce both publication lag and strict `available_at`
+        self.reconstructor.reconstruct(
+            plot_id=p_id,
+            geometry_hash=g_hash,
+            tenant_id=t_id,
+            namespace=namespace,
+            valid_time_T=issue_iso,
+            knowledge_cutoff_K=issue_iso,
+            daily_weather=eff_weather,
+            crop_context=eff_crop,
+            soil_context=eff_soil,
+            management_events=eff_mgmt,
+            polygon_geojson=eff_poly,
+            emit_worldline_posterior=False,
+            crop_fusion=eff_fusion,
+            domain_chronology=eff_chron,
+            enforce_weather_publication_lag=True,
+            strict_weather_availability=True,
+        )
+        q_out = self.reconstructor.query_as_of(
+            plot_id=p_id,
+            geometry_hash=g_hash,
+            valid_time_T=issue_iso,
+            knowledge_cutoff_K=issue_iso,
+            tenant_id=t_id,
+            namespace=namespace,
+            daily_weather=eff_weather,
+            crop_context=eff_crop,
+            soil_context=eff_soil,
+            management_events=eff_mgmt,
+            polygon_geojson=eff_poly,
+            forecast_horizons_days=forecast_horizons_days,
+            crop_fusion=eff_fusion,
+            domain_chronology=eff_chron,
+            enforce_weather_publication_lag=True,
+            strict_weather_availability=True,
+        )
+
+        cycle_id = f"{p_id}_{issue_dt.strftime('%Y%m%dT%H%M%SZ')}"
+        issued_ids: List[str] = []
+        duplicate_ids: List[str] = []
+        crop_post_payload = dict(q_out.get("crop_context_as_of") or {})
+        if canon_ctx.get("crop_confirmed_at") and not crop_post_payload.get("crop_confirmed_at"):
+            crop_post_payload["crop_confirmed_at"] = canon_ctx["crop_confirmed_at"]
+
+        for fc_entry in q_out.get("causal_forecasts") or []:
+            h_days = int(fc_entry.get("horizon_days") or 0)
+            target_iso = str(fc_entry.get("target_valid_time") or "")
+            if h_days < 1 or not target_iso:
+                continue
+            fid = f"prosp_{p_id}_{issue_dt.strftime('%Y%m%dT%H%M%SZ')}_h{h_days}"
+            try:
+                self.ledger.record_forecast_issuance(
+                    forecast_id=fid,
+                    plot_id=p_id,
+                    tenant_id=t_id,
+                    farm_id=f_id,
+                    geometry_hash=g_hash,
+                    issued_at=issue_iso,
+                    knowledge_cutoff_time=str(q_out.get("knowledge_cutoff_K") or issue_iso),
+                    target_valid_time=target_iso,
+                    target_window_start=fc_entry.get("target_window_start"),
+                    target_window_end=fc_entry.get("target_window_end"),
+                    issuance_cycle_id=cycle_id,
+                    horizon_days=h_days,
+                    model_version=str(q_out.get("model_version") or ""),
+                    calibration_version=str(q_out.get("calibration_version") or ""),
+                    state_schema_version="asmae_state_v1_13",
+                    input_manifest_hash=str(q_out.get("input_manifest_hash") or ""),
+                    observation_lineage_hash=str(q_out.get("observation_lineage_hash") or ""),
+                    crop_chronology_hash=str(q_out.get("crop_chronology_hash") or ""),
+                    weather_lineage_hash=str(q_out.get("weather_lineage_hash") or ""),
+                    specialist_config_hash=str(q_out.get("specialist_config_hash") or ""),
+                    complete_model_state={
+                        "state_means": q_out.get("state_means") or {},
+                        "state_stds": q_out.get("state_stds") or {},
+                        "predicted_states": fc_entry.get("predicted_states") or {},
+                        "predicted_state_stds": fc_entry.get("predicted_state_stds") or {},
+                        "spatial_forecast_surfaces": fc_entry.get("spatial_forecast_surfaces") or [],
+                    },
+                    crop_posterior=crop_post_payload,
+                    weather_forecast=fc_entry.get("weather_forecast") or {},
+                    channel_calibration=q_out.get("channel_calibration") or {},
+                    specialist_outputs=q_out.get("cross_layer_pre_priors") or {},
+                    bma_weights=fc_entry.get("bma_weights") or {"asmae_causal_calibrated": 1.0},
+                    predicted_channels=fc_entry.get("predicted_channels") or {},
+                    allow_historical_backtest=False,
+                    enforce_server_clock=True,
+                    server_now_override=issue_dt,
+                )
+                issued_ids.append(fid)
+            except ImmutableIssuanceError:
+                duplicate_ids.append(fid)
+
+        return {
+            "issued_at": issue_iso,
+            "issuance_cycle_id": cycle_id,
+            "issued_forecast_ids": issued_ids,
+            "duplicate_skipped_ids": duplicate_ids,
+            "weather_provenance_summary": q_out.get("weather_provenance_summary") or {},
+            "domain_context_summary": {
+                "weather_cache_path": canon_ctx["weather_cache_path"],
+                "domain_cache_path": canon_ctx["domain_cache_path"],
+                "domain_cache_scope_verified": canon_ctx["domain_cache_scope_verified"],
+                "weather_day_count": len(eff_weather or {}),
+                "confirmed_management_count": len(eff_mgmt or []),
+                "crop_identity_verified": bool(crop_post_payload.get("crop_identity_verified")),
+            },
+        }
 
 
 class ProspectiveObservationScoringPipeline:
@@ -70,10 +726,16 @@ class ProspectiveObservationScoringPipeline:
         ledger_root: Optional[Path] = None,
         scene_store: Any = None,
         reconstructor: Optional[HistoricalStateReconstructor] = None,
+        artifacts_dir: Optional[Path] = None,
     ) -> None:
         if worldline is None:
             raise ValueError("worldline is required for ProspectiveObservationScoringPipeline")
         self.worldline = worldline
+        self.artifacts_dir = (
+            Path(artifacts_dir)
+            if artifacts_dir is not None
+            else self.worldline.root.parent
+        )
         if ledger is not None:
             if not bool(ledger.require_worldline_proof):
                 raise ObservationQualificationError(
@@ -81,8 +743,12 @@ class ProspectiveObservationScoringPipeline:
                 )
             self.ledger = ledger
         else:
-            eff_root = Path(ledger_root) if ledger_root is not None else (self.worldline.root.parent / "prospective_forecast_ledger")
-            self.ledger = ProspectiveForecastLedger(eff_root, require_worldline_proof=True)
+            eff_root = Path(ledger_root) if ledger_root is not None else (self.artifacts_dir / "prospective_forecast_ledger")
+            self.ledger = ProspectiveForecastLedger(
+                eff_root,
+                require_worldline_proof=True,
+                enforce_server_issuance_clock=True,
+            )
         self.scene_store = scene_store
         self.reconstructor = reconstructor
 
@@ -91,6 +757,7 @@ class ProspectiveObservationScoringPipeline:
         meta: Mapping[str, Any],
         *,
         authority_fallback: str = "",
+        require_mandatory_metrics: bool = True,
     ) -> Tuple[str, Optional[float], Optional[float], Optional[float]]:
         source_raw = str(meta.get("source") or authority_fallback or "").strip().lower()
         role_raw = str(meta.get("observation_role") or "").strip().lower()
@@ -108,6 +775,19 @@ class ProspectiveObservationScoringPipeline:
         valid_frac = _finite_float_or_none(meta.get("valid_pixel_fraction"))
         qual = _finite_float_or_none(meta.get("quality_score"))
         if not is_probe:
+            if require_mandatory_metrics:
+                if valid_frac is None:
+                    raise ObservationQualificationError(
+                        "missing_mandatory_authoritative_qualification_metadata:valid_pixel_fraction"
+                    )
+                if qual is None:
+                    raise ObservationQualificationError(
+                        "missing_mandatory_authoritative_qualification_metadata:quality_score"
+                    )
+                if _is_optical_source(source_raw) and cloud is None:
+                    raise ObservationQualificationError(
+                        "missing_mandatory_authoritative_qualification_metadata:cloud_score"
+                    )
             if cloud is not None and cloud > 0.35:
                 raise ObservationQualificationError(f"cloud_score_exceeded:{cloud}")
             if valid_frac is not None and valid_frac < 0.50:
@@ -125,13 +805,6 @@ class ProspectiveObservationScoringPipeline:
         source_raw: str,
     ) -> Tuple[str, Path]:
         """Compute canonical sha256:<hex> directly over decoded .npz raster band arrays on disk."""
-        if scene_store is None or not hasattr(scene_store, "base_dir") or not hasattr(scene_store, "raster_store"):
-            raise ObservationQualificationError("scene_store_with_raster_store_required_for_qualified_scene")
-
-        scene_id = str(qualified_scene.get("scene_id") or "").strip()
-        if not scene_id:
-            raise ObservationQualificationError("qualified_scene_missing_scene_id")
-
         caller_hash_raw = str(
             qualified_scene.get("source_content_hash")
             or qualified_scene.get("content_hash")
@@ -144,41 +817,10 @@ class ProspectiveObservationScoringPipeline:
             if not _is_valid_sha256_hex(_strip_sha256_prefix(caller_hash_raw)):
                 raise ObservationQualificationError(f"malformed_source_content_hash:{caller_hash_raw}")
 
-        store_base = Path(str(scene_store.base_dir))
-        safe_dir = _resolve_safe_dir(store_base, plot_id, dict(qualified_scene))
-        if safe_dir is None or not safe_dir.is_dir() or not (safe_dir / "metadata.json").is_file():
-            raise ObservationQualificationError(
-                f"missing_scene_raster_directory_or_metadata:{plot_id}:{scene_id}"
-            )
-
-        if "s2" in source_raw or "sentinel2" in source_raw or "sentinel-2" in source_raw:
-            if not (safe_dir / "B04.npz").is_file() or not (safe_dir / "B08.npz").is_file():
-                raise ObservationQualificationError(f"missing_required_s2_npz_bands:{scene_id}")
-        elif "s1" in source_raw or "sentinel1" in source_raw or "sentinel-1" in source_raw:
-            if not (safe_dir / "VV.npz").is_file():
-                raise ObservationQualificationError(f"missing_required_s1_vv_npz_band:{scene_id}")
-
-        npz_files = sorted(safe_dir.glob("*.npz"), key=lambda p: p.name)
-        if not npz_files:
-            raise ObservationQualificationError(f"no_npz_band_files_found_in_scene_store:{scene_id}")
-
-        hasher = hashlib.sha256()
-        for npz_path in npz_files:
-            try:
-                band_arr = np.asarray(scene_store.raster_store.load_band(str(npz_path)), dtype=np.float64)
-            except Exception as exc:
-                raise ObservationQualificationError(
-                    f"corrupt_or_unreadable_npz_band:{npz_path.name}:{exc}"
-                ) from exc
-            if band_arr.size == 0 or not np.any(np.isfinite(band_arr)):
-                raise ObservationQualificationError(f"empty_or_all_nan_npz_band:{npz_path.name}")
-            canon = np.ascontiguousarray(band_arr, dtype="<f8")
-            hasher.update(f"{npz_path.name}:{canon.shape}:{canon.dtype}".encode("utf-8"))
-            hasher.update(canon.tobytes())
-
-        computed_hex = hasher.hexdigest()
-        computed_hash = f"sha256:{computed_hex}"
-
+        computed_hash, safe_dir = compute_scene_raster_content_hash(
+            scene_store, plot_id, qualified_scene, source_raw,
+        )
+        computed_hex = _strip_sha256_prefix(computed_hash)
         if caller_hash_raw and _strip_sha256_prefix(caller_hash_raw) != computed_hex:
             raise ObservationQualificationError(
                 f"source_content_hash_mismatch_against_on_disk_rasters:{caller_hash_raw}!={computed_hash}"
@@ -209,6 +851,7 @@ class ProspectiveObservationScoringPipeline:
         domain_chronology: Optional[Any] = None,
         forecast_horizons_days: Sequence[int] = (7, 14, 30),
         crop_identity_verified: Optional[bool] = None,
+        crop_confirmed_at: Optional[str] = None,
         **extra_kwargs: Any,
     ) -> Dict[str, Any]:
         """Authoritatively ingest/verify a physical observation, score matching forecasts, and update qualification."""
@@ -266,16 +909,49 @@ class ProspectiveObservationScoringPipeline:
                     f"geometry_hash_mismatch:{sc_geom}!={g_hash}"
                 )
 
-            source_raw, cloud, valid_frac, qual = self._validate_physical_source_and_quality(qualified_scene)
-            acq_dt = _norm_utc_iso(
-                qualified_scene.get("acquisition_time") or qualified_scene.get("acquisition_datetime"),
-                field_name="qualified_scene.acquisition_time",
-            )
-            acq_iso = acq_dt.isoformat()
-            scene_id = str(qualified_scene.get("scene_id") or "").strip()
+            if eff_scene_store is None or not hasattr(eff_scene_store, "base_dir") or not hasattr(eff_scene_store, "raster_store"):
+                raise ObservationQualificationError("scene_store_with_raster_store_required_for_qualified_scene")
 
+            caller_sid = str(qualified_scene.get("scene_id") or "").strip()
+            if not caller_sid:
+                raise ObservationQualificationError("qualified_scene_missing_scene_id")
+
+            # Reject mock / malformed caller hash immediately
+            caller_hash_raw = str(
+                qualified_scene.get("source_content_hash")
+                or qualified_scene.get("content_hash")
+                or ""
+            ).strip()
+            if caller_hash_raw:
+                lower_h = caller_hash_raw.lower()
+                if lower_h in {"hash_mock", "mock", "unverified"} or "mock" in lower_h:
+                    raise ObservationQualificationError(f"rejected_mock_source_content_hash:{caller_hash_raw}")
+                if not _is_valid_sha256_hex(_strip_sha256_prefix(caller_hash_raw)):
+                    raise ObservationQualificationError(f"malformed_source_content_hash:{caller_hash_raw}")
+
+            store_base = Path(str(eff_scene_store.base_dir))
+            safe_dir = _resolve_safe_dir(store_base, p_id, dict(qualified_scene))
+            if safe_dir is None or not safe_dir.is_dir() or not (safe_dir / "metadata.json").is_file():
+                raise ObservationQualificationError(
+                    f"missing_scene_raster_directory_or_metadata:{p_id}:{caller_sid}"
+                )
+
+            # P1-03: Derive authoritative metadata & masks from disk, rejecting missing metadata or contradictions
+            auth_meta = _resolve_authoritative_scene_metadata(safe_dir, eff_scene_store, qualified_scene)
+            source_raw, cloud, valid_frac, qual = self._validate_physical_source_and_quality(
+                auth_meta, require_mandatory_metrics=True,
+            )
+            acq_iso = auth_meta["acquisition_time"]
+            scene_id = auth_meta["scene_id"]
+
+            # P1-02: Compute canonical SHA-256 directly over on-disk .npz bands
+            hash_probe = {
+                **auth_meta,
+                "source_content_hash": qualified_scene.get("source_content_hash"),
+                "content_hash": qualified_scene.get("content_hash"),
+            }
             computed_hash, _ = self._verify_and_hash_scene_rasters(
-                qualified_scene=qualified_scene,
+                qualified_scene=hash_probe,
                 scene_store=eff_scene_store,
                 plot_id=p_id,
                 source_raw=source_raw,
@@ -285,8 +961,8 @@ class ProspectiveObservationScoringPipeline:
             # Strip any caller-supplied scalar metrics so extraction comes 100% from on-disk .npz rasters
             raster_probe_record = {
                 "scene_id": scene_id,
-                "provider_product_id": qualified_scene.get("provider_product_id"),
-                "catalog_item_id": qualified_scene.get("catalog_item_id"),
+                "provider_product_id": auth_meta.get("provider_product_id"),
+                "catalog_item_id": auth_meta.get("catalog_item_id"),
                 "source": source_raw,
                 "acquisition_time": acq_iso,
                 "source_content_hash": computed_hash,
@@ -332,11 +1008,7 @@ class ProspectiveObservationScoringPipeline:
                 already_committed = True
                 committed_event = matched_existing
             else:
-                res_m = _finite_float_or_none(
-                    qualified_scene.get("resolution_m") or qualified_scene.get("raw_resolution_m")
-                )
-                if res_m is None:
-                    res_m = 10.0 if ("s2" in source_raw or "sentinel2" in source_raw) else 20.0
+                assert cloud is not None and qual is not None and valid_frac is not None
                 verified_metrics = {f"{ch}_mean": round(val, 6) for ch, val in sorted(extracted_channels.items())}
                 oq_payload = {
                     "schema_version": "observation_qualified_v1",
@@ -344,16 +1016,14 @@ class ProspectiveObservationScoringPipeline:
                     "geometry_hash": g_hash,
                     "scene_id": scene_id,
                     "source": source_raw,
-                    "product_level": str(
-                        qualified_scene.get("product_level")
-                        or ("L2A" if ("s2" in source_raw or "sentinel2" in source_raw) else "GRD")
-                    ),
+                    "product_level": str(auth_meta["product_level"]),
                     "acquisition_time": acq_iso,
-                    "cloud_score": float(cloud if cloud is not None else 0.0),
-                    "quality_score": float(qual if qual is not None else 1.0),
-                    "valid_pixel_fraction": float(valid_frac if valid_frac is not None else 1.0),
-                    "raw_resolution_m": float(res_m),
-                    "crs": str(qualified_scene.get("crs") or "EPSG:4326"),
+                    "cloud_score": float(cloud),
+                    "quality_score": float(qual),
+                    "valid_pixel_fraction": float(valid_frac),
+                    "raw_resolution_m": float(auth_meta["resolution_m"]),
+                    "crs": str(auth_meta["crs"]),
+                    "authoritative_metadata_verified": True,
                     "source_content_hash": computed_hash,
                     "metrics": verified_metrics,
                 }
@@ -364,7 +1034,7 @@ class ProspectiveObservationScoringPipeline:
                     payload={"observation_qualified": oq_payload},
                     model_version="asmae_archive_observation_v1",
                     calibration_version="unassimilated_observation_v1",
-                    authority_contract_version="auth_prospective_pipeline_v3",
+                    authority_contract_version="auth_prospective_pipeline_v4",
                     authority_ref=f"verified_scene_store:{source_raw}",
                     state_schema_version="observation_qualified_v1",
                     observation_or_valid_time=acq_iso,
@@ -398,7 +1068,9 @@ class ProspectiveObservationScoringPipeline:
                     f"geometry_hash_mismatch:{oq_ev.get('geometry_hash')}!={g_hash}"
                 )
             self._validate_physical_source_and_quality(
-                oq_ev, authority_fallback=str(found_ev.get("authority_ref") or "")
+                oq_ev,
+                authority_fallback=str(found_ev.get("authority_ref") or ""),
+                require_mandatory_metrics=True,
             )
             content_hash_out = str(
                 oq_ev.get("source_content_hash") or found_ev.get("evidence_set_hash") or ""
@@ -455,7 +1127,8 @@ class ProspectiveObservationScoringPipeline:
             farm_id=f_id,
             geometry_hash=g_hash,
             crop_identity_verified=crop_identity_verified,
-            as_of_time=eff_as_of,
+            crop_confirmed_at=crop_confirmed_at,
+            as_of_time=as_of_time,
         )
 
         return {
@@ -472,6 +1145,53 @@ class ProspectiveObservationScoringPipeline:
             "reconciliation": reconcile_out,
             "qualification": qualification,
         }
+
+    def issue_canonical_prospective_forecasts(
+        self,
+        *,
+        tenant_id: str,
+        farm_id: str,
+        plot_id: str,
+        geometry_hash: str,
+        namespace: str = "default",
+        forecast_horizons_days: Sequence[int] = (7, 14, 30),
+        polygon_geojson: Optional[Dict[str, Any]] = None,
+        daily_weather: Optional[Dict[str, Dict[str, Any]]] = None,
+        crop_context: Optional[Dict[str, Any]] = None,
+        soil_context: Optional[Dict[str, Any]] = None,
+        management_events: Optional[List[Any]] = None,
+        crop_fusion: Optional[Dict[str, Any]] = None,
+        domain_chronology: Optional[Any] = None,
+        reconstructor: Optional[HistoricalStateReconstructor] = None,
+        server_now_override: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Delegate live prospective forecast issuance to CanonicalForecastIssuanceService (P2-02)."""
+        eff_recon = reconstructor or self.reconstructor
+        if eff_recon is None:
+            raise ProspectiveLedgerError("reconstructor_required_when_issue_next_forecasts_is_true")
+        svc = CanonicalForecastIssuanceService(
+            artifacts_dir=self.artifacts_dir,
+            worldline=self.worldline,
+            ledger=self.ledger,
+            reconstructor=eff_recon,
+            scene_store=self.scene_store or eff_recon.scene_store,
+        )
+        return svc.issue_canonical_prospective_forecasts(
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            plot_id=plot_id,
+            geometry_hash=geometry_hash,
+            namespace=namespace,
+            forecast_horizons_days=forecast_horizons_days,
+            polygon_geojson=polygon_geojson,
+            daily_weather=daily_weather,
+            crop_context=crop_context,
+            soil_context=soil_context,
+            management_events=management_events,
+            crop_fusion=crop_fusion,
+            domain_chronology=domain_chronology,
+            server_now_override=server_now_override,
+        )
 
     def reconcile_plot_prospective_scores(
         self,
@@ -524,89 +1244,24 @@ class ProspectiveObservationScoringPipeline:
 
         next_cycle_ids: List[str] = []
         if issue_next_forecasts:
-            eff_recon = reconstructor or self.reconstructor
-            if eff_recon is None:
-                raise ProspectiveLedgerError("reconstructor_required_when_issue_next_forecasts_is_true")
-            issue_dt = _norm_utc_iso(as_of_time, field_name="as_of_time") if as_of_time else datetime.now(timezone.utc)
-            issue_iso = issue_dt.isoformat()
-            eff_recon.reconstruct(
+            # P1-01 / P1-04 / P2-02: Always issue under server UTC clock & strict causal weather availability!
+            issue_out = self.issue_canonical_prospective_forecasts(
+                tenant_id=t_id,
+                farm_id=f_id,
                 plot_id=p_id,
                 geometry_hash=g_hash,
-                tenant_id=t_id,
                 namespace=namespace,
-                valid_time_T=issue_iso,
-                knowledge_cutoff_K=issue_iso,
-                daily_weather=daily_weather,
-                crop_context=crop_context,
-                soil_context=soil_context,
-                management_events=management_events,
-                polygon_geojson=polygon_geojson,
-                emit_worldline_posterior=False,
-                crop_fusion=crop_fusion,
-                domain_chronology=domain_chronology,
-            )
-            q_out = eff_recon.query_as_of(
-                plot_id=p_id,
-                geometry_hash=g_hash,
-                valid_time_T=issue_iso,
-                knowledge_cutoff_K=issue_iso,
-                tenant_id=t_id,
-                namespace=namespace,
-                daily_weather=daily_weather,
-                crop_context=crop_context,
-                soil_context=soil_context,
-                management_events=management_events,
-                polygon_geojson=polygon_geojson,
                 forecast_horizons_days=forecast_horizons_days,
+                polygon_geojson=polygon_geojson,
+                daily_weather=daily_weather,
+                crop_context=crop_context,
+                soil_context=soil_context,
+                management_events=management_events,
                 crop_fusion=crop_fusion,
                 domain_chronology=domain_chronology,
+                reconstructor=reconstructor,
             )
-            cycle_id = f"{p_id}_{issue_dt.strftime('%Y%m%dT%H%M%SZ')}"
-            for fc_entry in q_out.get("causal_forecasts") or []:
-                h_days = int(fc_entry.get("horizon_days") or 0)
-                target_iso = str(fc_entry.get("target_valid_time") or "")
-                if h_days < 1 or not target_iso:
-                    continue
-                fid = f"prosp_{p_id}_{issue_dt.strftime('%Y%m%dT%H%M%SZ')}_h{h_days}"
-                try:
-                    self.ledger.record_forecast_issuance(
-                        forecast_id=fid,
-                        plot_id=p_id,
-                        tenant_id=t_id,
-                        farm_id=f_id,
-                        geometry_hash=g_hash,
-                        issued_at=issue_iso,
-                        knowledge_cutoff_time=str(q_out.get("knowledge_cutoff_K") or issue_iso),
-                        target_valid_time=target_iso,
-                        target_window_start=fc_entry.get("target_window_start"),
-                        target_window_end=fc_entry.get("target_window_end"),
-                        issuance_cycle_id=cycle_id,
-                        horizon_days=h_days,
-                        model_version=str(q_out.get("model_version") or ""),
-                        calibration_version=str(q_out.get("calibration_version") or ""),
-                        state_schema_version="asmae_state_v1_13",
-                        input_manifest_hash=str(q_out.get("input_manifest_hash") or ""),
-                        observation_lineage_hash=str(q_out.get("observation_lineage_hash") or ""),
-                        crop_chronology_hash=str(q_out.get("crop_chronology_hash") or ""),
-                        weather_lineage_hash=str(q_out.get("weather_lineage_hash") or ""),
-                        specialist_config_hash=str(q_out.get("specialist_config_hash") or ""),
-                        complete_model_state={
-                            "state_means": q_out.get("state_means") or {},
-                            "state_stds": q_out.get("state_stds") or {},
-                            "predicted_states": fc_entry.get("predicted_states") or {},
-                            "predicted_state_stds": fc_entry.get("predicted_state_stds") or {},
-                            "spatial_forecast_surfaces": fc_entry.get("spatial_forecast_surfaces") or [],
-                        },
-                        crop_posterior=q_out.get("crop_context_as_of") or {},
-                        weather_forecast=fc_entry.get("weather_forecast") or {},
-                        channel_calibration=q_out.get("channel_calibration") or {},
-                        specialist_outputs=q_out.get("cross_layer_pre_priors") or {},
-                        bma_weights=fc_entry.get("bma_weights") or {"asmae_causal_calibrated": 1.0},
-                        predicted_channels=fc_entry.get("predicted_channels") or {},
-                    )
-                    next_cycle_ids.append(fid)
-                except ImmutableIssuanceError:
-                    continue
+            next_cycle_ids = list(issue_out.get("issued_forecast_ids") or [])
 
         return {
             **rec,
@@ -622,9 +1277,12 @@ class ProspectiveObservationScoringPipeline:
         geometry_hash: Optional[str] = None,
         plot_scopes: Optional[Sequence[Mapping[str, Any]]] = None,
         crop_identity_verified: Optional[bool] = None,
+        crop_confirmed_at: Optional[str] = None,
         as_of_time: Optional[str] = None,
+        allow_simulation_audit: bool = False,
+        min_observation_separation_days: float = 5.0,
     ) -> Dict[str, Any]:
-        """Evaluate scientific world-model qualification strictly over verified frozen-baseline prospective scores."""
+        """Evaluate scientific world-model qualification with bitemporal cutoffs & independent samples (P1-05 / P1-06)."""
         scopes_list: List[Dict[str, Any]] = []
         if plot_scopes is not None:
             for sc in plot_scopes:
@@ -640,7 +1298,19 @@ class ProspectiveObservationScoringPipeline:
         else:
             raise ProspectiveLedgerError("Either (plot_id, tenant_id) or plot_scopes must be provided")
 
-        qualifying_receipts: List[Tuple[str, Dict[str, Any], Dict[str, Any]]] = []
+        cutoff_dt: Optional[datetime] = (
+            _norm_utc_iso(as_of_time, field_name="as_of_time")
+            if as_of_time is not None and str(as_of_time).strip() != ""
+            else None
+        )
+        qualification_scope = (
+            "historical_as_of_cutoff" if cutoff_dt is not None else "current_live_qualification"
+        )
+
+        visible_verified_count = 0
+        excluded_future_as_of_count = 0
+        excluded_historical_simulation_count = 0
+        qualifying_receipts: List[Tuple[str, str, Dict[str, Any], Dict[str, Any]]] = []
         legacy_preserved_readonly_count = 0
         all_chains_valid = True
 
@@ -671,11 +1341,21 @@ class ProspectiveObservationScoringPipeline:
                 legacy_preserved_readonly_count += len(issuances)
                 continue
 
+            eligible_iss_by_id: Dict[str, Dict[str, Any]] = {}
             for iss_r in issuances:
                 if str(iss_r.get("ledger_schema_version") or "") == "asmae_prospective_issuance_v1":
                     legacy_preserved_readonly_count += 1
+                if cutoff_dt is not None:
+                    iss_dt_raw = _parse_utc_iso(str(iss_r.get("issued_at") or ""))
+                    if iss_dt_raw is not None and iss_dt_raw.astimezone(timezone.utc) > cutoff_dt:
+                        continue
+                    srv_rec_raw = iss_r.get("server_recorded_at")
+                    if srv_rec_raw:
+                        srv_dt = _parse_utc_iso(str(srv_rec_raw))
+                        if srv_dt is not None and srv_dt.astimezone(timezone.utc) > cutoff_dt:
+                            continue
+                eligible_iss_by_id[str(iss_r.get("forecast_id"))] = iss_r
 
-            iss_by_id = {str(r.get("forecast_id")): r for r in issuances}
             scope_prefix = f"{tid}:{fid or ''}:{pid}:{gh or ''}"
             for s in scores:
                 if not bool(s.get("worldline_verified")):
@@ -686,27 +1366,77 @@ class ProspectiveObservationScoringPipeline:
                 )
                 if not has_frozen_pers or s.get("persistence_squared_error") is None:
                     continue
-                iss_match = iss_by_id.get(str(s.get("forecast_id") or "")) or {}
-                qualifying_receipts.append((scope_prefix, s, iss_match))
 
-        verified_score_count = len(qualifying_receipts)
+                iss_match = eligible_iss_by_id.get(str(s.get("forecast_id") or ""))
+                if iss_match is None:
+                    if cutoff_dt is not None:
+                        excluded_future_as_of_count += 1
+                    continue
+
+                # P1-05: Strict bitemporal cutoff on score receipt timestamps
+                if cutoff_dt is not None:
+                    is_future_score = False
+                    for ts_field in ("obs_committed_at", "observed_at", "scored_at"):
+                        ts_val = s.get(ts_field)
+                        if ts_val:
+                            ts_dt = _parse_utc_iso(str(ts_val))
+                            if ts_dt is not None and ts_dt.astimezone(timezone.utc) > cutoff_dt:
+                                is_future_score = True
+                                break
+                    if is_future_score:
+                        excluded_future_as_of_count += 1
+                        continue
+
+                visible_verified_count += 1
+
+                # P1-01: Exclude historical backtest / non-server-clock simulations from live qualification
+                is_hist_sim = (
+                    iss_match.get("prospective_qualification_eligible") is False
+                    or str(iss_match.get("issuance_authority_mode") or "") == "HISTORICAL_SIMULATION_NON_PROSPECTIVE"
+                )
+                if is_hist_sim and not allow_simulation_audit:
+                    excluded_historical_simulation_count += 1
+                    continue
+
+                qualifying_receipts.append((scope_prefix, pid, s, iss_match))
+
+        live_prospective_score_count = len(qualifying_receipts)
         cycle_keys: Set[str] = set()
         horizons_with_verified_scores: Dict[str, int] = {}
-        sq_errors: List[float] = []
-        pers_sq_errors: List[float] = []
-        clim_pairs: List[Tuple[float, float]] = []
+        horizon_unique_obs: Dict[str, Set[Tuple[str, str]]] = {}
+        unique_obs_by_scope: Dict[str, Dict[str, datetime]] = {}
+        channel_rows: Dict[str, List[Tuple[str, str, Dict[str, Any]]]] = {}
+        season_tags: Set[str] = set()
+        distinct_plot_ids: Set[str] = set()
         cov1_hits = 0
         cov2_hits = 0
         spatial_rmses: List[float] = []
         inferred_crop_verified_flags: List[bool] = []
+        issuance_crop_confirmed_dts: List[datetime] = []
 
-        for scope_prefix, s, iss_match in qualifying_receipts:
+        for scope_prefix, pid, s, iss_match in qualifying_receipts:
+            distinct_plot_ids.add(pid)
             cyc = str(
                 s.get("issuance_cycle_id")
                 or iss_match.get("issuance_cycle_id")
                 or f"{s.get('plot_id')}_{str(iss_match.get('issued_at') or s.get('observed_at') or '')[:10]}"
             )
             cycle_keys.add(f"{scope_prefix}:{cyc}")
+
+            obs_key = str(
+                s.get("matched_observation_event_id")
+                or s.get("observation_content_hash")
+                or f"{s.get('observed_at')}:{s.get('matched_scene_id') or ''}"
+            )
+            obs_dt_parsed = _parse_utc_iso(str(s.get("observed_at") or ""))
+            obs_dt_utc = obs_dt_parsed.astimezone(timezone.utc) if obs_dt_parsed is not None else datetime(1970, 1, 1, tzinfo=timezone.utc)
+            scope_obs_map = unique_obs_by_scope.setdefault(scope_prefix, {})
+            if obs_key not in scope_obs_map or obs_dt_utc < scope_obs_map[obs_key]:
+                scope_obs_map[obs_key] = obs_dt_utc
+
+            if obs_dt_parsed is not None:
+                q_num = (obs_dt_utc.month - 1) // 3 + 1
+                season_tags.add(f"{obs_dt_utc.year}-Q{q_num}")
 
             h = int(iss_match.get("horizon_days") or 0)
             bucket = (
@@ -716,12 +1446,11 @@ class ProspectiveObservationScoringPipeline:
                 else "exploratory_gt35d"
             )
             horizons_with_verified_scores[bucket] = horizons_with_verified_scores.get(bucket, 0) + 1
+            horizon_unique_obs.setdefault(bucket, set()).add((scope_prefix, obs_key))
 
-            sq_e = float(s["squared_error"])
-            sq_errors.append(sq_e)
-            pers_sq_errors.append(float(s["persistence_squared_error"]))
-            if s.get("clim_squared_error") is not None:
-                clim_pairs.append((sq_e, float(s["clim_squared_error"])))
+            ch_key = str(s.get("channel") or "unknown")
+            channel_rows.setdefault(ch_key, []).append((scope_prefix, obs_key, s))
+
             if bool(s.get("within_1sigma")):
                 cov1_hits += 1
             if bool(s.get("within_2sigma")):
@@ -735,61 +1464,149 @@ class ProspectiveObservationScoringPipeline:
 
             crop_post = iss_match.get("crop_posterior") or {}
             inferred_crop_verified_flags.append(bool(crop_post.get("crop_identity_verified")))
+            cc_raw = crop_post.get("crop_confirmed_at")
+            if cc_raw:
+                cc_p = _parse_utc_iso(str(cc_raw))
+                if cc_p is not None:
+                    issuance_crop_confirmed_dts.append(cc_p.astimezone(timezone.utc))
+
+        # P1-06: Unique observation events & greedy temporally separated independent observations (>= 5.0 days per plot)
+        unique_observation_event_count = sum(len(m) for m in unique_obs_by_scope.values())
+        effective_independent_observation_count = 0
+        min_sep_s = max(0.0, float(min_observation_separation_days)) * 86400.0
+        for scope_obs_map in unique_obs_by_scope.values():
+            sorted_dts = sorted(scope_obs_map.values())
+            last_kept: Optional[datetime] = None
+            for dt_o in sorted_dts:
+                if last_kept is None or (dt_o - last_kept).total_seconds() >= min_sep_s:
+                    effective_independent_observation_count += 1
+                    last_kept = dt_o
+
+        # P1-06: Unpooled per-channel skill & error metrics
+        by_channel: Dict[str, Dict[str, Any]] = {}
+        channel_pers_skills: List[float] = []
+        channel_clim_skills: List[float] = []
+        failing_channels: List[str] = []
+        for ch_key, rows_ch in sorted(channel_rows.items()):
+            n_ch = len(rows_ch)
+            uniq_ch = len({(sp, ok) for sp, ok, _ in rows_ch})
+            sq_ch = [float(r["squared_error"]) for _, _, r in rows_ch]
+            ae_ch = [abs(float(r.get("abs_error") if r.get("abs_error") is not None else r["error"])) for _, _, r in rows_ch]
+            pers_ch = [float(r["persistence_squared_error"]) for _, _, r in rows_ch]
+            clim_pairs_ch = [
+                (float(r["squared_error"]), float(r["clim_squared_error"]))
+                for _, _, r in rows_ch
+                if r.get("clim_squared_error") is not None
+            ]
+            c1_ch = sum(1 for _, _, r in rows_ch if bool(r.get("within_1sigma")))
+            c2_ch = sum(1 for _, _, r in rows_ch if bool(r.get("within_2sigma")))
+            crps_ch = [float(r["crps"]) for _, _, r in rows_ch if _finite_float_or_none(r.get("crps")) is not None]
+
+            ch_skill_pers = round(1.0 - (sum(sq_ch) / max(1e-12, sum(pers_ch))), 6)
+            ch_skill_clim = (
+                round(1.0 - (sum(p[0] for p in clim_pairs_ch) / max(1e-12, sum(p[1] for p in clim_pairs_ch))), 6)
+                if clim_pairs_ch
+                else None
+            )
+            channel_pers_skills.append(ch_skill_pers)
+            if ch_skill_clim is not None:
+                channel_clim_skills.append(ch_skill_clim)
+            if ch_skill_pers <= 0.0:
+                failing_channels.append(f"{ch_key}={ch_skill_pers}")
+
+            by_channel[ch_key] = {
+                "n": n_ch,
+                "unique_observation_events": uniq_ch,
+                "rmse": round(math.sqrt(sum(sq_ch) / n_ch), 6),
+                "mae": round(sum(ae_ch) / n_ch, 6),
+                "mse_skill_vs_frozen_persistence": ch_skill_pers,
+                "mse_skill_vs_frozen_climatology": ch_skill_clim,
+                "coverage_1sigma": round(c1_ch / n_ch, 4),
+                "coverage_2sigma": round(c2_ch / n_ch, 4),
+                "mean_crps": round(sum(crps_ch) / len(crps_ch), 6) if crps_ch else None,
+            }
 
         eff_cycle_count = len(cycle_keys)
-        mse_skill_pers: Optional[float] = None
-        if sq_errors and pers_sq_errors:
-            mse_skill_pers = round(1.0 - (sum(sq_errors) / max(1e-12, sum(pers_sq_errors))), 6)
+        # Never pool heterogeneous physical channels into an unnormalized MSE sum; use conservative min per-channel skill
+        mse_skill_pers: Optional[float] = min(channel_pers_skills) if channel_pers_skills else None
+        mse_skill_clim: Optional[float] = min(channel_clim_skills) if channel_clim_skills else None
 
-        mse_skill_clim: Optional[float] = None
-        if clim_pairs:
-            mse_skill_clim = round(
-                1.0 - (sum(p[0] for p in clim_pairs) / max(1e-12, sum(p[1] for p in clim_pairs))),
-                6,
-            )
-
-        coverage_1sigma = round(cov1_hits / verified_score_count, 4) if verified_score_count > 0 else None
-        coverage_2sigma = round(cov2_hits / verified_score_count, 4) if verified_score_count > 0 else None
+        coverage_1sigma = round(cov1_hits / live_prospective_score_count, 4) if live_prospective_score_count > 0 else None
+        coverage_2sigma = round(cov2_hits / live_prospective_score_count, 4) if live_prospective_score_count > 0 else None
         spatial_verified_score_count = len(spatial_rmses)
         mean_spatial_rmse = round(sum(spatial_rmses) / len(spatial_rmses), 6) if spatial_rmses else None
 
+        # P1-05: Crop identity verification strictly as of `as_of_time`
         if crop_identity_verified is not None:
             crop_verified_bool = bool(crop_identity_verified)
         else:
             crop_verified_bool = bool(inferred_crop_verified_flags) and all(inferred_crop_verified_flags)
+        crop_confirmed_after_cutoff = False
+        if cutoff_dt is not None and crop_verified_bool:
+            if crop_confirmed_at is not None and str(crop_confirmed_at).strip() != "":
+                cc_param_dt = _norm_utc_iso(crop_confirmed_at, field_name="crop_confirmed_at")
+                if cc_param_dt > cutoff_dt:
+                    crop_verified_bool = False
+                    crop_confirmed_after_cutoff = True
+            if any(cc_dt > cutoff_dt for cc_dt in issuance_crop_confirmed_dts):
+                crop_verified_bool = False
+                crop_confirmed_after_cutoff = True
 
-        deep_horizon_buckets = [b for b, cnt in horizons_with_verified_scores.items() if cnt >= 5]
+        horizons_with_unique_observations = {
+            b: len(ev_set) for b, ev_set in sorted(horizon_unique_obs.items())
+        }
+        deep_horizon_buckets = [b for b, cnt in horizons_with_unique_observations.items() if cnt >= 5]
+        distinct_seasons_evaluated = len(season_tags)
+        distinct_plots_evaluated = len(distinct_plot_ids)
+
         block_reasons: List[str] = []
-
         if not all_chains_valid:
             block_reasons.append("ledger_chain_integrity_invalid")
-        if verified_score_count == 0:
+        if live_prospective_score_count == 0:
             block_reasons.append("no_worldline_verified_prospective_scores")
-        if eff_cycle_count < 12:
-            block_reasons.append(f"insufficient_independent_cycles:{eff_cycle_count}<12")
+            if excluded_historical_simulation_count > 0:
+                block_reasons.append(
+                    f"historical_simulation_issuances_excluded_from_prospective_qualification:{excluded_historical_simulation_count}"
+                )
+        if effective_independent_observation_count < 12:
+            block_reasons.append(
+                f"insufficient_independent_observations:{effective_independent_observation_count}<12"
+            )
         if len(deep_horizon_buckets) < 2:
             block_reasons.append(
-                f"insufficient_multi_horizon_depth:{len(deep_horizon_buckets)}<2_buckets_with_5_scores"
+                f"insufficient_multi_horizon_depth:{len(deep_horizon_buckets)}<2_buckets_with_5_unique_observations"
             )
-        if mse_skill_pers is None or mse_skill_pers <= 0.0:
-            block_reasons.append(f"mse_skill_vs_frozen_persistence_not_positive:{mse_skill_pers}")
+        if not by_channel or failing_channels or mse_skill_pers is None or mse_skill_pers <= 0.0:
+            if failing_channels:
+                block_reasons.append(
+                    f"per_channel_skill_below_frozen_persistence:{','.join(failing_channels)}"
+                )
+            else:
+                block_reasons.append(f"mse_skill_vs_frozen_persistence_not_positive:{mse_skill_pers}")
         if coverage_1sigma is None or not (0.50 <= coverage_1sigma <= 0.90):
             block_reasons.append(f"coverage_1sigma_outside_0.50_0.90:{coverage_1sigma}")
         if coverage_2sigma is None or coverage_2sigma < 0.80:
             block_reasons.append(f"coverage_2sigma_below_0.80:{coverage_2sigma}")
+        if distinct_seasons_evaluated < 2:
+            block_reasons.append(
+                f"insufficient_seasonal_diversity:{distinct_seasons_evaluated}<2_seasons"
+            )
         if not crop_verified_bool:
-            block_reasons.append("unverified_crop_identity")
+            if crop_confirmed_after_cutoff:
+                block_reasons.append("crop_confirmed_after_as_of_cutoff")
+            else:
+                block_reasons.append("unverified_crop_identity")
 
         qualification_passed = len(block_reasons) == 0
         if qualification_passed:
             qualification_status = "QUALIFIED_PROSPECTIVE_WORLD_MODEL"
         elif not all_chains_valid:
             qualification_status = "HOLD_LEDGER_INTEGRITY_ERROR"
-        elif verified_score_count == 0:
+        elif live_prospective_score_count == 0:
             qualification_status = "HOLD_AWAITING_PROSPECTIVE_OBSERVATIONS"
-        elif eff_cycle_count < 12 or len(deep_horizon_buckets) < 2:
+        elif effective_independent_observation_count < 12 or len(deep_horizon_buckets) < 2:
             qualification_status = "HOLD_INSUFFICIENT_INDEPENDENT_CYCLES"
-        elif mse_skill_pers is None or mse_skill_pers <= 0.0:
+        elif not by_channel or failing_channels or mse_skill_pers is None or mse_skill_pers <= 0.0:
             qualification_status = "HOLD_SKILL_BELOW_FROZEN_PERSISTENCE"
         elif (
             coverage_1sigma is None
@@ -798,6 +1615,8 @@ class ProspectiveObservationScoringPipeline:
             or coverage_2sigma < 0.80
         ):
             qualification_status = "HOLD_MISCALIBRATED_UNCERTAINTY"
+        elif distinct_seasons_evaluated < 2:
+            qualification_status = "HOLD_INSUFFICIENT_SEASONAL_DIVERSITY"
         elif not crop_verified_bool:
             qualification_status = "HOLD_UNVERIFIED_CROP_IDENTITY"
         else:
@@ -806,15 +1625,29 @@ class ProspectiveObservationScoringPipeline:
         return {
             "qualification_passed": qualification_passed,
             "qualification_status": qualification_status,
+            "qualification_scope": qualification_scope,
+            "as_of_time": cutoff_dt.isoformat() if cutoff_dt is not None else None,
             "block_reasons": block_reasons,
-            "verified_score_count": verified_score_count,
+            "verified_score_count": visible_verified_count,
+            "live_prospective_score_count": live_prospective_score_count,
+            "excluded_historical_simulation_count": excluded_historical_simulation_count,
+            "excluded_future_as_of_count": excluded_future_as_of_count,
             "effective_independent_cycle_count": eff_cycle_count,
+            "unique_observation_event_count": unique_observation_event_count,
+            "effective_independent_observation_count": effective_independent_observation_count,
             "horizons_with_verified_scores": dict(sorted(horizons_with_verified_scores.items())),
+            "horizons_with_unique_observations": horizons_with_unique_observations,
+            "by_channel": by_channel,
             "mse_skill_vs_frozen_persistence": mse_skill_pers,
             "mse_skill_vs_frozen_climatology": mse_skill_clim,
             "coverage_1sigma": coverage_1sigma,
             "coverage_2sigma": coverage_2sigma,
+            "distinct_seasons_evaluated": distinct_seasons_evaluated,
+            "seasons_evaluated": sorted(season_tags),
+            "distinct_plots_evaluated": distinct_plots_evaluated,
             "crop_identity_verified": crop_verified_bool,
+            "crop_identity_verified_as_of": crop_verified_bool,
+            "crop_confirmed_after_as_of_cutoff": crop_confirmed_after_cutoff,
             "spatial_verified_score_count": spatial_verified_score_count,
             "mean_spatial_rmse": mean_spatial_rmse,
             "legacy_preserved_readonly_count": legacy_preserved_readonly_count,
@@ -822,5 +1655,7 @@ class ProspectiveObservationScoringPipeline:
 
 
 __all__ = [
+    "CanonicalForecastIssuanceService",
     "ProspectiveObservationScoringPipeline",
+    "load_canonical_plot_domain_context",
 ]

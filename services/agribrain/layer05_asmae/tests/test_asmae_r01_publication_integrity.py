@@ -846,6 +846,138 @@ class ASMAER01PublicationIntegrityTests(unittest.TestCase):
         self.assertTrue(loaded_conflict["validation"]["nodeValid"])
         self.assertTrue(loaded_conflict["validation"]["bindingValid"])
 
+    def test_case_05c_multiprocess_identical_publish_barrier_stress(self):
+        """5 consecutive barrier-synchronized dual-process identical publishes + conflicting publish fail-closed check."""
+        cli_module = "services.agribrain.layer05_asmae.tests.helpers.snapshot_publish_cli"
+        python_exe = sys.executable
+
+        for iteration in range(5):
+            snap_id = f"ASMAE-SNAPSHOT-STRESS-ID-{iteration:02d}"
+            job_id = f"job-stress-id-{iteration:02d}"
+            manifest_hash = f"manifest-stress-id-{iteration:02d}"
+            barrier_dir = Path(self.temp_dir) / f"stress_barrier_{iteration:02d}"
+            barrier_dir.mkdir(parents=True, exist_ok=True)
+
+            cmd_common = [
+                python_exe,
+                "-m",
+                cli_module,
+                "--root", str(self.snapshot_root),
+                "--plot-id", self.plot_id,
+                "--tenant-id", self.tenant_id,
+                "--farm-id", self.farm_id,
+                "--geometry-hash", self.geometry_hash,
+                "--crop-cycle-id", self.crop_cycle_id,
+                "--snapshot-id", snap_id,
+                "--job-id", job_id,
+                "--manifest-hash", manifest_hash,
+                "--root-moisture", "0.382",
+                "--canopy-vigor", "0.615",
+                "--barrier-dir", str(barrier_dir),
+            ]
+            p1 = subprocess.Popen(cmd_common + ["--worker-id", "w1"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            p2 = subprocess.Popen(cmd_common + ["--worker-id", "w2"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                if (barrier_dir / "w1.ready").exists() and (barrier_dir / "w2.ready").exists():
+                    break
+                time.sleep(0.005)
+            (barrier_dir / "go.signal").touch()
+
+            out1, err1 = p1.communicate(timeout=20)
+            out2, err2 = p2.communicate(timeout=20)
+
+            self.assertEqual(p1.returncode, 0, f"Iter {iteration} proc1 failed: {err1} {out1}")
+            self.assertEqual(p2.returncode, 0, f"Iter {iteration} proc2 failed: {err2} {out2}")
+            self.assertTrue(out1.startswith("OK:"), f"Iter {iteration} proc1 expected OK:, got {out1}")
+            self.assertTrue(out2.startswith("OK:"), f"Iter {iteration} proc2 expected OK:, got {out2}")
+            self.assertEqual(out1.strip(), out2.strip(), f"Iter {iteration} hash mismatch between identical publishers")
+
+        # Conflicting dual-process check under tight barrier after stress loop
+        conflict_snap = "ASMAE-SNAPSHOT-STRESS-CONFLICT"
+        conflict_barrier = Path(self.temp_dir) / "stress_barrier_conflict"
+        conflict_barrier.mkdir(parents=True, exist_ok=True)
+        cmd_a = [
+            python_exe, "-m", cli_module,
+            "--root", str(self.snapshot_root),
+            "--plot-id", self.plot_id,
+            "--tenant-id", self.tenant_id,
+            "--farm-id", self.farm_id,
+            "--geometry-hash", self.geometry_hash,
+            "--crop-cycle-id", self.crop_cycle_id,
+            "--snapshot-id", conflict_snap,
+            "--job-id", "job-stress-conflict-a",
+            "--manifest-hash", "man-stress-conflict-a",
+            "--root-moisture", "0.210",
+            "--canopy-vigor", "0.410",
+            "--barrier-dir", str(conflict_barrier),
+            "--worker-id", "ca",
+        ]
+        cmd_b = [
+            python_exe, "-m", cli_module,
+            "--root", str(self.snapshot_root),
+            "--plot-id", self.plot_id,
+            "--tenant-id", self.tenant_id,
+            "--farm-id", self.farm_id,
+            "--geometry-hash", self.geometry_hash,
+            "--crop-cycle-id", self.crop_cycle_id,
+            "--snapshot-id", conflict_snap,
+            "--job-id", "job-stress-conflict-b",
+            "--manifest-hash", "man-stress-conflict-b",
+            "--root-moisture", "0.890",
+            "--canopy-vigor", "0.910",
+            "--barrier-dir", str(conflict_barrier),
+            "--worker-id", "cb",
+        ]
+        pa = subprocess.Popen(cmd_a, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        pb = subprocess.Popen(cmd_b, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            if (conflict_barrier / "ca.ready").exists() and (conflict_barrier / "cb.ready").exists():
+                break
+            time.sleep(0.005)
+        (conflict_barrier / "go.signal").touch()
+        out_a, _ = pa.communicate(timeout=20)
+        out_b, _ = pb.communicate(timeout=20)
+        self.assertEqual(sorted([pa.returncode, pb.returncode]), [0, 2], f"Expected [0, 2], got A={pa.returncode} ({out_a}), B={pb.returncode} ({out_b})")
+
+        # Conflicting frontend payload with identical snapshot_id/asmae_result/job_id must still raise publication collision
+        pub_collision_snap = "ASMAE-SNAPSHOT-STRESS-PUB-COLLISION"
+        asmae_res, fe_a = self._generate_valid_worker_payload(pub_collision_snap, "job-pub-col", "man-pub-col")
+        publish_canonical_plot_snapshot(
+            namespace=self.ns,
+            plot_id=self.plot_id,
+            tenant_id=self.tenant_id,
+            farm_id=self.farm_id,
+            geometry_hash=self.geometry_hash,
+            snapshot_id=pub_collision_snap,
+            asmae_result=asmae_res,
+            frontend_payload=fe_a,
+            job_id="job-pub-col",
+            manifest_hash="man-pub-col",
+            execution_identity={"crop_cycle_id": self.crop_cycle_id},
+            allow_overwrite=False,
+        )
+        fe_b = copy.deepcopy(fe_a)
+        fe_b["surfaces"][0]["values"] = [[0.999]]
+        with self.assertRaises(ValueError) as cm:
+            publish_canonical_plot_snapshot(
+                namespace=self.ns,
+                plot_id=self.plot_id,
+                tenant_id=self.tenant_id,
+                farm_id=self.farm_id,
+                geometry_hash=self.geometry_hash,
+                snapshot_id=pub_collision_snap,
+                asmae_result=asmae_res,
+                frontend_payload=fe_b,
+                job_id="job-pub-col",
+                manifest_hash="man-pub-col",
+                execution_identity={"crop_cycle_id": self.crop_cycle_id},
+                allow_overwrite=False,
+            )
+        self.assertIn("immutable plot frontend publication collision", str(cm.exception))
+
     # =========================================================================
     # Case 6: Security and Multi-Tenant Isolation
     # =========================================================================

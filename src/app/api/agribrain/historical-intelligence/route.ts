@@ -166,11 +166,22 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const forwardBody = JSON.stringify({
-      as_of_time: bodyObj?.asOfTime || undefined,
-      issue_next_forecasts: Boolean(bodyObj?.issueNextForecasts),
-    });
-    const targetPath = `/v2/plots/${encodeURIComponent(plotId)}/prospective-observations/reconcile`;
+    const action = String(bodyObj?.action || "reconcile_prospective").trim();
+    const isAutonomousCycle = action === "autonomous_cycle";
+    const forwardBody = JSON.stringify(
+      isAutonomousCycle
+        ? {
+            issue_next_forecasts: bodyObj?.issueNextForecasts !== false,
+            discover_from_scene_store: bodyObj?.discoverFromSceneStore !== false,
+          }
+        : {
+            as_of_time: bodyObj?.asOfTime || undefined,
+            issue_next_forecasts: Boolean(bodyObj?.issueNextForecasts),
+          },
+    );
+    const targetPath = isAutonomousCycle
+      ? `/v2/plots/${encodeURIComponent(plotId)}/autonomous-cycle`
+      : `/v2/plots/${encodeURIComponent(plotId)}/prospective-observations/reconcile`;
     const signedHeaders = buildSignedInternalHeaders(
       "POST",
       targetPath,

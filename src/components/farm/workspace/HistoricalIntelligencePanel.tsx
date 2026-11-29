@@ -225,11 +225,56 @@ export interface HistoricalIntelligencePayload {
   continuous_prospective_qualification?: {
     qualification_passed?: boolean;
     qualification_status?: string;
+    qualification_scope?: string;
     verified_score_count?: number;
     effective_independent_cycle_count?: number;
+    unique_observation_event_count?: number;
+    effective_independent_observation_count?: number;
+    distinct_seasons_evaluated?: number;
+    distinct_plots_evaluated?: number;
     mse_skill_vs_frozen_persistence?: number | null;
     spatial_verified_score_count?: number;
+    by_channel?: Record<string, any>;
     block_reasons?: string[];
+  } | null;
+  geographical_grid_lineage?: {
+    crs?: string;
+    extent?: number[];
+    resolution_m?: number;
+    cell_footprint_area_m2?: number;
+    grid_identity_hash?: string;
+    geometry_hash?: string;
+  } | null;
+  intervention_intelligence?: {
+    contract_version?: string;
+    evaluated_interventions?: Array<{
+      event_id?: string;
+      event_type?: string;
+      event_time?: string;
+      hypothesis_verdict?: string;
+      causal_evidence_tier?: string;
+      causal_proof_claimed?: boolean;
+      consistency_is_not_proof?: boolean;
+      observed_delta?: number | null;
+      counterfactual_excess_delta?: number | null;
+      confounders_detected?: string[];
+    }>;
+    detected_anomalies?: Array<{
+      event_type?: string;
+      event_time?: string;
+      delta?: number | null;
+    }>;
+    epistemic_disclaimer?: string;
+  } | null;
+  controlled_learning?: {
+    status?: string;
+    parameters_updated?: boolean;
+    production_promotion_blocked?: boolean;
+    eligible_sample_count?: number;
+    candidate_crps?: number | null;
+    baseline_crps?: number | null;
+    previous_parameter_hash?: string | null;
+    rollback_parameters?: Record<string, any>;
   } | null;
   crop_context_as_of?: {
     crop?: string | null;
@@ -845,6 +890,17 @@ export default function HistoricalIntelligencePanel({
                       : `${spatialView.localResolution.effectiveM ?? 10}m support`}
                   </span>
                 </div>
+                {wmView.geographicalGridLineage && (
+                  <div data-testid="hist-grid-lineage" style={{ gridColumn: "1 / -1", fontSize: "8.5px", color: "#94a3b8", fontFamily: "monospace" }}>
+                    Grid Lineage: {wmView.geographicalGridLineage.crs || "EPSG:4326"}
+                    {wmView.geographicalGridLineage.cellFootprintAreaM2 != null
+                      ? ` · ${wmView.geographicalGridLineage.cellFootprintAreaM2}m²/cell`
+                      : ""}
+                    {wmView.geographicalGridLineage.gridIdentityHash
+                      ? ` · id=${wmView.geographicalGridLineage.gridIdentityHash.slice(0, 12)}`
+                      : ""}
+                  </div>
+                )}
               </div>
 
               {spatialView.hasRasterGrid && spatialView.previewCells.length > 0 && (
@@ -1221,6 +1277,59 @@ export default function HistoricalIntelligencePanel({
             </div>
           )}
 
+          {/* 6b. V4-C Causal Intervention & Counterfactual Hypotheses */}
+          {wmView.interventionIntelligence &&
+            (wmView.interventionIntelligence.evaluatedCount > 0 || wmView.interventionIntelligence.anomalyCount > 0) && (
+              <div
+                data-testid="hist-intervention-intelligence"
+                style={{
+                  padding: "8px",
+                  borderRadius: "8px",
+                  background: "rgba(2, 6, 23, 0.45)",
+                  border: "1px solid rgba(251, 191, 36, 0.28)",
+                  fontSize: "9.5px",
+                  color: "#cbd5e1",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "4px",
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "4px" }}>
+                  <span style={{ fontWeight: 750, color: "#fcd34d", textTransform: "uppercase" }}>
+                    Intervention Hypotheses (V4 · Consistency ≠ Proof)
+                  </span>
+                  <span style={{ fontSize: "8.5px", color: "#94a3b8" }}>
+                    {wmView.interventionIntelligence.evaluatedCount} evaluated · {wmView.interventionIntelligence.anomalyCount} anomalies
+                  </span>
+                </div>
+                {wmView.interventionIntelligence.evaluatedInterventions.slice(0, 3).map((iv: any, idx: number) => (
+                  <div
+                    key={iv.event_id || idx}
+                    style={{
+                      padding: "4px 6px",
+                      borderRadius: "5px",
+                      background: "rgba(15, 23, 42, 0.7)",
+                      border: "1px solid rgba(148, 163, 184, 0.12)",
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: "9px" }}>
+                      <strong style={{ color: "#e2e8f0" }}>{String(iv.event_type || "intervention").replaceAll("_", " ")}</strong>
+                      <span style={{ color: "#fbbf24", fontFamily: "monospace" }}>
+                        {String(iv.hypothesis_verdict || "pending").replaceAll("_", " ")}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: "8.5px", color: "#94a3b8" }}>
+                      Tier: {iv.causal_evidence_tier || "OBSERVATIONAL_HYPOTHESIS_ONLY"}
+                      {iv.counterfactual_excess_delta != null ? ` · Excess Δ ${Number(iv.counterfactual_excess_delta).toFixed(3)}` : ""}
+                      {Array.isArray(iv.confounders_detected) && iv.confounders_detected.length > 0
+                        ? ` · Confounders: ${iv.confounders_detected.slice(0, 2).join(", ")}`
+                        : ""}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
           {/* 7. Domain Identity, Scientific Qualification & Collapsible Engineering Diagnostics */}
           {(domId || cropAsOf || wmView.latestEoGroup || wmView.primaryFailureCause || retroSum.rmse !== undefined) && (
             <div
@@ -1283,7 +1392,20 @@ export default function HistoricalIntelligencePanel({
                   <strong style={{ color: wmView.continuousQualification.passed ? "#34d399" : "#fbbf24" }}>
                     {wmView.continuousQualification.status || "HOLD"}
                   </strong>{" "}
-                  ({wmView.continuousQualification.verifiedScoreCount} verified scores · {wmView.continuousQualification.effectiveCycles} cycles)
+                  ({wmView.continuousQualification.verifiedScoreCount} verified scores ·{" "}
+                  {wmView.continuousQualification.effectiveIndependentObservations || wmView.continuousQualification.effectiveCycles}{" "}
+                  independent obs
+                  {wmView.continuousQualification.distinctSeasonsEvaluated > 0
+                    ? ` · ${wmView.continuousQualification.distinctSeasonsEvaluated} seasons`
+                    : ""}
+                  )
+                </div>
+              )}
+              {wmView.controlledLearning && (
+                <div data-testid="hist-controlled-learning" style={{ fontSize: "9px", color: "#94a3b8" }}>
+                  Controlled Learning (V4): <strong style={{ color: "#cbd5e1" }}>{wmView.controlledLearning.status}</strong>
+                  {wmView.controlledLearning.productionPromotionBlocked ? " · Production promotion blocked" : ""}
+                  {wmView.controlledLearning.rollbackAvailable ? " · Rollback ready" : ""}
                 </div>
               )}
               {wmView.primaryFailureCause && (

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import gc
 import json
 import random
 import time
@@ -22,6 +23,7 @@ from services.agribrain.layer05_asmae.assimilation.filter import (
     _forecast_elapsed_interval,
     _predict_observation_array,
     _proxy_update_single_obs,
+    benchmark_enkf_production_workloads,
     benchmark_enkf_scaling,
     blend_learning_memory,
     clamp_ensemble,
@@ -656,6 +658,8 @@ def test_large_grid_proxy_forecast_performance_and_memory_bounds():
     # Vectorized pipeline should finish well within 5s and stay under 250 MB peak Python+NumPy heap
     assert elapsed < 5.0, f"Vectorized 10k-node step took too long: {elapsed:.2f}s"
     assert peak_bytes < 250 * 1024 * 1024, f"Peak memory too high: {peak_bytes / (1024*1024):.1f} MB"
+    del arr, stats, graph, scene
+    gc.collect()
 
 
 def _make_block_stencil_op(scene: SimpleNamespace, node_ids: list[str], n_rows: int, n_cols: int) -> SimpleNamespace:
@@ -784,6 +788,8 @@ def test_chunked_vs_unchunked_large_grid_ht_and_proxy_equivalence_and_memory(mon
 
     assert np.max(np.abs(proxy_chunked - proxy_unchunked)) < 1e-12
     assert peak_16k_bytes < 250 * 1024 * 1024
+    del base_arr, large_arr, ht_chunked_id, ht_chunked_blk, px_chunked, ht_unchunked_id, ht_unchunked_blk, px_unchunked
+    gc.collect()
 
 
 def test_benchmark_enkf_scaling_multi_scale_matrix():
@@ -840,3 +846,61 @@ def test_benchmark_enkf_scaling_multi_scale_matrix():
             assert row["dict_reference_compared"] is False
             assert row["max_abs_mean_diff"] is None
             assert row["max_abs_sigma_diff"] is None
+    gc.collect()
+
+
+def test_benchmark_enkf_production_workloads_up_to_67k():
+    try:
+        report = benchmark_enkf_production_workloads(
+            n_ensemble=20,
+            include_100k=False,
+            include_500k_stress=False,
+            concurrent_plots=4,
+            concurrent_plot_shape=(25, 40),
+        )
+
+        # Must be cleanly JSON-serializable
+        encoded = json.dumps(report)
+        assert isinstance(encoded, str) and len(encoded) > 0
+
+        assert report["node_batch_size"] == ENKF_NODE_BATCH_SIZE
+        assert report["n_ensemble"] == 20
+        assert report["rss_source"] != "unavailable"
+        assert report["baseline_process_rss_mb"] > 0.0
+        assert report["peak_process_rss_mb"] >= report["baseline_process_rss_mb"]
+
+        conc = report["concurrent_plot_throughput"]
+        assert conc["n_plots"] == 4
+        assert conc["n_nodes_per_plot"] == 1000
+        assert conc["completed_node_counts"] == [1000, 1000, 1000, 1000]
+        assert conc["concurrent_plot_throughput_plots_per_sec"] > 0.0
+        assert report["concurrent_plot_throughput_plots_per_sec"] == conc["concurrent_plot_throughput_plots_per_sec"]
+
+        tiers = report["tiers"]
+        assert [t["n_nodes"] for t in tiers] == [100, 400, 10000, 67614]
+
+        for tier in tiers:
+            assert tier["forecast_step_ms"] > 0.0
+            assert tier["assimilation_update_ms"]["ht_per_pixel"] > 0.0
+            assert tier["assimilation_update_ms"]["proxy_mean_level"] > 0.0
+            assert tier["serialization_stats_ms"] > 0.0
+            assert tier["serialized_payload_bytes"] > 0
+            assert tier["process_rss_mb"] > 0.0
+            assert tier["peak_heap_delta_mb"] >= 0.0
+            assert tier["chunked"] is (tier["n_nodes"] > ENKF_NODE_BATCH_SIZE)
+
+            if tier["n_nodes"] <= 400:
+                assert tier["dict_reference_compared"] is True
+                eq = tier["dict_reference_equivalence"]
+                assert eq is not None
+                assert eq["ht_max_abs_mean_diff"] < 1e-12
+                assert eq["ht_max_abs_sigma_diff"] < 1e-12
+                assert eq["proxy_max_abs_mean_diff"] < 1e-12
+                assert eq["proxy_max_abs_sigma_diff"] < 1e-12
+                assert eq["ht_speedup_vs_dict"] > 1.0
+                assert eq["proxy_speedup_vs_dict"] > 1.0
+            else:
+                assert tier["dict_reference_compared"] is False
+                assert tier["dict_reference_equivalence"] is None
+    finally:
+        gc.collect()

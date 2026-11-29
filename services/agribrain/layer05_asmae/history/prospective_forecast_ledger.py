@@ -44,7 +44,11 @@ from services.agribrain.world_model.canonical_worldline import (
     _parse_utc_iso,
 )
 
-from .world_model_contracts import collision_safe_scope_token
+from .world_model_contracts import (
+    build_geographical_grid_identity,
+    collision_safe_scope_token,
+    verify_geographical_grid_alignment,
+)
 
 if sys.platform == "win32":  # pragma: no branch - platform lock backend
     import msvcrt
@@ -143,6 +147,71 @@ def _canonical_json(payload: Mapping[str, Any]) -> str:
 
 def _sha256_payload(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def _strip_sha256_prefix(digest: str) -> str:
+    clean = str(digest or "").strip().lower()
+    if clean.startswith("sha256:"):
+        return clean[len("sha256:"):]
+    return clean
+
+
+def _is_valid_sha256_hex(hex_str: str) -> bool:
+    return len(hex_str) == 64 and all(ch in "0123456789abcdef" for ch in hex_str)
+
+
+def compute_scene_raster_content_hash(
+    scene_store: Any,
+    plot_id: str,
+    scene_meta: Mapping[str, Any],
+    source_raw: str,
+) -> Tuple[str, Path]:
+    """Compute canonical sha256:<hex> directly over decoded on-disk .npz raster band arrays (P1-02)."""
+    import numpy as np
+
+    from .historical_state_reconstructor import _resolve_safe_dir
+
+    if scene_store is None or not hasattr(scene_store, "base_dir") or not hasattr(scene_store, "raster_store"):
+        raise ObservationQualificationError("scene_store_with_raster_store_required_for_qualified_scene")
+
+    scene_id = str(scene_meta.get("scene_id") or "").strip()
+    if not scene_id:
+        raise ObservationQualificationError("qualified_scene_missing_scene_id")
+
+    store_base = Path(str(scene_store.base_dir))
+    safe_dir = _resolve_safe_dir(store_base, plot_id, dict(scene_meta))
+    if safe_dir is None or not safe_dir.is_dir() or not (safe_dir / "metadata.json").is_file():
+        raise ObservationQualificationError(
+            f"missing_scene_raster_directory_or_metadata:{plot_id}:{scene_id}"
+        )
+
+    src_l = str(source_raw or "").strip().lower()
+    if "s2" in src_l or "sentinel2" in src_l or "sentinel-2" in src_l:
+        if not (safe_dir / "B04.npz").is_file() or not (safe_dir / "B08.npz").is_file():
+            raise ObservationQualificationError(f"missing_required_s2_npz_bands:{scene_id}")
+    elif "s1" in src_l or "sentinel1" in src_l or "sentinel-1" in src_l:
+        if not (safe_dir / "VV.npz").is_file():
+            raise ObservationQualificationError(f"missing_required_s1_vv_npz_band:{scene_id}")
+
+    npz_files = sorted(safe_dir.glob("*.npz"), key=lambda p: p.name)
+    if not npz_files:
+        raise ObservationQualificationError(f"no_npz_band_files_found_in_scene_store:{scene_id}")
+
+    hasher = hashlib.sha256()
+    for npz_path in npz_files:
+        try:
+            band_arr = np.asarray(scene_store.raster_store.load_band(str(npz_path)), dtype=np.float64)
+        except Exception as exc:
+            raise ObservationQualificationError(
+                f"corrupt_or_unreadable_npz_band:{npz_path.name}:{exc}"
+            ) from exc
+        if band_arr.size == 0 or not np.any(np.isfinite(band_arr)):
+            raise ObservationQualificationError(f"empty_or_all_nan_npz_band:{npz_path.name}")
+        canon = np.ascontiguousarray(band_arr, dtype="<f8")
+        hasher.update(f"{npz_path.name}:{canon.shape}:{canon.dtype}".encode("utf-8"))
+        hasher.update(canon.tobytes())
+
+    return f"sha256:{hasher.hexdigest()}", safe_dir
 
 
 def _norm_utc_iso(value: Any, *, field_name: str) -> datetime:
@@ -437,6 +506,9 @@ class ProspectiveForecastIssuance:
     target_window_policy: str = "caller_explicit_window"
     window_half_width_hours: Optional[float] = None
     issuance_cycle_id: Optional[str] = None
+    server_recorded_at: Optional[str] = None
+    issuance_authority_mode: str = "LIVE_PROSPECTIVE_SERVER_CLOCK"
+    prospective_qualification_eligible: bool = True
 
     def body_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -493,6 +565,7 @@ class ProspectiveScoreReceipt:
     issuance_cycle_id: Optional[str] = None
     spatial_verification: Optional[Dict[str, Any]] = None
     baseline_frozen_at_issuance: bool = False
+    raster_content_hash_reverified: bool = False
 
     def body_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -515,6 +588,7 @@ class ProspectiveForecastLedger:
         anchor_root: Optional[Path] = None,
         require_worldline_proof: bool = False,
         require_production_anchor: Optional[bool] = None,
+        enforce_server_issuance_clock: bool = False,
     ) -> None:
         self.root_dir = Path(root_dir)
         self.anchor_root = Path(anchor_root) if anchor_root is not None else (self.root_dir.parent / "prospective_ledger_anchors")
@@ -522,6 +596,7 @@ class ProspectiveForecastLedger:
         self.require_production_anchor = (
             _is_production_env() if require_production_anchor is None else bool(require_production_anchor)
         )
+        self.enforce_server_issuance_clock = bool(enforce_server_issuance_clock)
         self._last_recovery_events: List[Dict[str, Any]] = []
 
     def _canonical_rel_scope(
@@ -1556,8 +1631,12 @@ class ProspectiveForecastLedger:
         specialist_outputs: Mapping[str, Any],
         bma_weights: Mapping[str, Any],
         predicted_channels: Mapping[str, Any],
+        allow_historical_backtest: bool = False,
+        max_clock_skew_seconds: float = 300.0,
+        server_now_override: Optional[datetime] = None,
+        enforce_server_clock: Optional[bool] = None,
     ) -> ProspectiveForecastIssuance:
-        """Atomically persist an immutable V3 prospective forecast inside SQLite + JSONL + external anchor."""
+        """Atomically persist an immutable V4 prospective forecast inside SQLite + JSONL + external anchor."""
         fid = str(forecast_id or "").strip()
         if not fid:
             raise ProspectiveLedgerError("forecast_id is required")
@@ -1576,6 +1655,34 @@ class ProspectiveForecastLedger:
         issued_dt = _norm_utc_iso(issued_at, field_name="issued_at")
         k_dt = _norm_utc_iso(knowledge_cutoff_time, field_name="knowledge_cutoff_time")
         target_dt = _norm_utc_iso(target_valid_time, field_name="target_valid_time")
+
+        # P1-01: Server-authoritative issuance clock & historical simulation quarantine
+        server_now = (
+            server_now_override.astimezone(timezone.utc)
+            if server_now_override is not None
+            else datetime.now(timezone.utc)
+        )
+        server_recorded_at = server_now.isoformat()
+        eff_enforce_clock = (
+            self.enforce_server_issuance_clock
+            if enforce_server_clock is None
+            else bool(enforce_server_clock)
+        )
+        clock_skew_s = abs((server_now - issued_dt).total_seconds())
+        if allow_historical_backtest:
+            issuance_authority_mode = "HISTORICAL_SIMULATION_NON_PROSPECTIVE"
+            prospective_qualification_eligible = False
+        elif clock_skew_s <= float(max_clock_skew_seconds):
+            issuance_authority_mode = "LIVE_PROSPECTIVE_SERVER_CLOCK"
+            prospective_qualification_eligible = True
+        else:
+            if eff_enforce_clock:
+                raise CausalIssuanceViolation(
+                    f"prospective_issuance_backdating_forbidden:issued_at={issued_dt.isoformat()},"
+                    f"server_now={server_now.isoformat()},skew_seconds={round(clock_skew_s, 2)}"
+                )
+            issuance_authority_mode = "HISTORICAL_SIMULATION_NON_PROSPECTIVE"
+            prospective_qualification_eligible = False
 
         if k_dt > issued_dt:
             raise CausalIssuanceViolation("knowledge_cutoff_time cannot exceed issued_at")
@@ -1664,13 +1771,16 @@ class ProspectiveForecastLedger:
                     scr_head_sha = str(scr_head_row["score_sha256"]) if scr_head_row is not None else None
 
                     body = {
-                        "ledger_schema_version": "asmae_prospective_issuance_v3",
+                        "ledger_schema_version": "asmae_prospective_issuance_v4",
                         "forecast_id": fid,
                         "plot_id": scope.plot_id,
                         "tenant_id": scope.tenant_id,
                         "farm_id": scope.farm_id,
                         "geometry_hash": str(scope.geometry_hash or ""),
                         "issued_at": issued_dt.isoformat(),
+                        "server_recorded_at": server_recorded_at,
+                        "issuance_authority_mode": issuance_authority_mode,
+                        "prospective_qualification_eligible": prospective_qualification_eligible,
                         "knowledge_cutoff_time": k_dt.isoformat(),
                         "target_valid_time": target_dt.isoformat(),
                         "target_window_start": win_start_dt.isoformat(),
@@ -1820,6 +1930,7 @@ class ProspectiveForecastLedger:
         observation_resolution_m: Optional[float] = None,
         observation_spatial_support: Optional[str] = None,
         spatial_verification: Optional[Dict[str, Any]] = None,
+        raster_content_hash_reverified: bool = False,
     ) -> ProspectiveScoreReceipt:
         ch_key = str(channel or "").strip()
         if self.require_production_anchor:
@@ -1941,7 +2052,7 @@ class ProspectiveForecastLedger:
                 ).isoformat()
                 score_id = hashlib.sha256(f"{forecast_id}:{ch_key}:{auth_iss_sha}".encode("utf-8")).hexdigest()[:24]
                 body = {
-                    "score_schema_version": "asmae_prospective_score_v3",
+                    "score_schema_version": "asmae_prospective_score_v4",
                     "score_id": f"pscore_{score_id}",
                     "forecast_id": str(forecast_id),
                     "issuance_record_sha256": auth_iss_sha,
@@ -1951,6 +2062,7 @@ class ProspectiveForecastLedger:
                     "observed_at": obs_dt.isoformat(),
                     "obs_committed_at": committed_dt.isoformat(),
                     "observation_content_hash": str(observation_content_hash or ""),
+                    "raster_content_hash_reverified": bool(raster_content_hash_reverified),
                     "y_obs": round(y_obs_f, 6),
                     "y_pred": round(y_pred, 6),
                     "pred_sigma": round(sig_eff, 6),
@@ -2101,8 +2213,11 @@ class ProspectiveForecastLedger:
         channel: str,
         scene_store: Any = None,
         polygon_geojson: Optional[Dict[str, Any]] = None,
+        require_raster_hash_reverification: bool = False,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """Independently verify a canonical OBSERVATION_QUALIFIED event for prospective scoring."""
+        import numpy as np
+
         if str(event.get("event_type") or "") != "OBSERVATION_QUALIFIED":
             return None, "non_observation_event_type"
         if str(event.get("plot_id") or "") != str(expected_plot_id):
@@ -2148,7 +2263,48 @@ class ProspectiveForecastLedger:
         if ch_key not in _CHANNEL_PHYSICAL_UNITS:
             return None, f"unsupported_channel_unit:{ch_key}"
 
-        from .historical_state_reconstructor import _load_scene_raster_observations, build_canonical_parcel_grid
+        obs_hash = str(
+            oq.get("source_content_hash")
+            or event.get("evidence_set_hash")
+            or event.get("event_hash")
+            or ""
+        ).strip()
+        if not obs_hash or obs_hash in {"hash_mock", "mock"}:
+            return None, "missing_or_mock_observation_content_hash"
+
+        from .historical_state_reconstructor import (
+            _load_scene_raster_observations,
+            _resolve_safe_dir,
+            build_canonical_parcel_grid,
+        )
+
+        # P1-02: Re-verify on-disk .npz raster SHA-256 against committed worldline hash BEFORE scoring!
+        raster_content_hash_reverified = False
+        resolved_safe_dir: Optional[Path] = None
+        if scene_store is not None and hasattr(scene_store, "base_dir") and hasattr(scene_store, "raster_store"):
+            is_sha256_raster_digest = (
+                obs_hash.lower().startswith("sha256:")
+                and _is_valid_sha256_hex(_strip_sha256_prefix(obs_hash))
+            )
+            store_base = Path(str(scene_store.base_dir))
+            safe_dir_probe = _resolve_safe_dir(store_base, str(expected_plot_id), dict(oq))
+            has_on_disk_npz = (
+                safe_dir_probe is not None
+                and safe_dir_probe.is_dir()
+                and any(safe_dir_probe.glob("*.npz"))
+            )
+            if has_on_disk_npz:
+                try:
+                    actual_hash, resolved_safe_dir = compute_scene_raster_content_hash(
+                        scene_store, str(expected_plot_id), dict(oq), source_raw,
+                    )
+                except ObservationQualificationError as exc:
+                    return None, str(exc)
+                if _strip_sha256_prefix(actual_hash) != _strip_sha256_prefix(obs_hash):
+                    return None, f"raster_content_hash_mismatch_after_commit:expected={obs_hash},actual={actual_hash}"
+                raster_content_hash_reverified = True
+            elif require_raster_hash_reverification or is_sha256_raster_digest:
+                return None, "missing_on_disk_raster_for_hash_reverification"
 
         can_grid = build_canonical_parcel_grid(polygon_geojson) if polygon_geojson else None
         extracted, grids = _load_scene_raster_observations(
@@ -2167,15 +2323,6 @@ class ProspectiveForecastLedger:
         if y_val < lo_b - 1e-6 or y_val > hi_b + 1e-6:
             return None, f"channel_out_of_physical_range:{ch_key}={y_val}"
 
-        obs_hash = str(
-            oq.get("source_content_hash")
-            or event.get("evidence_set_hash")
-            or event.get("event_hash")
-            or ""
-        ).strip()
-        if not obs_hash or obs_hash in {"hash_mock", "mock"}:
-            return None, "missing_or_mock_observation_content_hash"
-
         raw_res = _finite_float_or_none(oq.get("raw_resolution_m"))
         if "s2" in source_raw or "sentinel2" in source_raw:
             base_res = raw_res if raw_res is not None else 10.0
@@ -2185,6 +2332,49 @@ class ProspectiveForecastLedger:
             obs_res = max(base_res, 20.0)
         else:
             obs_res = raw_res if raw_res is not None else 20.0
+
+        obs_grid_arr = grids.get(ch_key) if isinstance(grids, dict) else None
+        obs_grid_identity: Optional[Dict[str, Any]] = None
+        eff_geom_hash = str(expected_geometry_hash or ev_geom or "").strip()
+        if can_grid is not None and can_grid.get("transform"):
+            valid_mask = (
+                np.isfinite(np.asarray(obs_grid_arr, dtype=np.float64))
+                if obs_grid_arr is not None
+                else can_grid.get("inside_mask")
+            )
+            obs_grid_identity = build_geographical_grid_identity(
+                crs=can_grid.get("crs", "EPSG:4326"),
+                transform=can_grid["transform"],
+                width=int(can_grid["width"]),
+                height=int(can_grid["height"]),
+                resolution_m=float(obs_res),
+                geometry_hash=eff_geom_hash,
+                bounds=can_grid.get("bounds"),
+                valid_mask=valid_mask,
+            )
+        elif resolved_safe_dir is not None and (resolved_safe_dir / "metadata.json").is_file():
+            with contextlib.suppress(Exception):
+                meta_disk = json.loads((resolved_safe_dir / "metadata.json").read_text(encoding="utf-8"))
+                if (
+                    isinstance(meta_disk, dict)
+                    and meta_disk.get("transform")
+                    and meta_disk.get("width")
+                    and meta_disk.get("height")
+                ):
+                    obs_grid_identity = build_geographical_grid_identity(
+                        crs=meta_disk.get("crs", oq.get("crs", "EPSG:4326")),
+                        transform=meta_disk["transform"],
+                        width=int(meta_disk["width"]),
+                        height=int(meta_disk["height"]),
+                        resolution_m=float(obs_res),
+                        geometry_hash=eff_geom_hash,
+                        valid_mask=(
+                            np.isfinite(np.asarray(obs_grid_arr, dtype=np.float64))
+                            if obs_grid_arr is not None
+                            else None
+                        ),
+                    )
+
         return {
             "event_id": str(event.get("event_id") or ""),
             "event_hash": str(event.get("event_hash") or ""),
@@ -2193,12 +2383,14 @@ class ProspectiveForecastLedger:
             "observed_at": obs_iso,
             "obs_committed_at": committed_iso,
             "observation_content_hash": obs_hash,
+            "raster_content_hash_reverified": raster_content_hash_reverified,
             "y_obs": float(y_val),
             "valid_pixel_fraction": float(_finite_float_or_none(oq.get("valid_pixel_fraction")) or 1.0),
             "observation_resolution_m": float(obs_res),
             "observation_spatial_support": str(oq.get("effective_resolution") or oq.get("crs") or f"{obs_res}m"),
-            "obs_grid": grids.get(ch_key) if isinstance(grids, dict) else None,
+            "obs_grid": obs_grid_arr,
             "canonical_grid": can_grid,
+            "grid_identity": obs_grid_identity,
         }, None
 
     @staticmethod
@@ -2206,8 +2398,10 @@ class ProspectiveForecastLedger:
         iss: Mapping[str, Any],
         obs_info: Mapping[str, Any],
         channel: str,
+        *,
+        require_grid_identity: bool = False,
     ) -> Dict[str, Any]:
-        """Compute spatial agreement strictly on matching grid support without silent resampling mismatches."""
+        """Compute spatial agreement strictly on matching geographical grid support without silent misalignment."""
         import numpy as np
 
         pred_entry = (iss.get("predicted_channels") or {}).get(channel) or {}
@@ -2217,6 +2411,32 @@ class ProspectiveForecastLedger:
         obs_grid = obs_info.get("obs_grid")
         if pred_grid is None or obs_grid is None:
             return {"status": "withheld_no_matched_spatial_raster", "evaluated": False}
+
+        pred_grid_id = pred_entry.get("grid_identity")
+        obs_grid_id = obs_info.get("grid_identity")
+        grid_identity_verified = False
+        grid_identity_hash: Optional[str] = None
+        if require_grid_identity or pred_grid_id is not None or obs_grid_id is not None:
+            aligned_ok, mismatch_reason = verify_geographical_grid_alignment(pred_grid_id, obs_grid_id)
+            if not aligned_ok:
+                return {
+                    "status": str(mismatch_reason or "withheld_grid_identity_mismatch"),
+                    "evaluated": False,
+                    "grid_identity_verified": False,
+                    "pred_grid_identity_hash": (
+                        pred_grid_id.get("grid_identity_hash") if isinstance(pred_grid_id, Mapping) else None
+                    ),
+                    "obs_grid_identity_hash": (
+                        obs_grid_id.get("grid_identity_hash") if isinstance(obs_grid_id, Mapping) else None
+                    ),
+                }
+            grid_identity_verified = True
+            grid_identity_hash = (
+                str(pred_grid_id.get("grid_identity_hash"))
+                if isinstance(pred_grid_id, Mapping) and pred_grid_id.get("grid_identity_hash")
+                else None
+            )
+
         p_arr = np.asarray(pred_grid, dtype=np.float64)
         o_arr = np.asarray(obs_grid, dtype=np.float64)
         if p_arr.shape != o_arr.shape:
@@ -2244,6 +2464,8 @@ class ProspectiveForecastLedger:
         return {
             "status": "evaluated_aligned_support",
             "evaluated": True,
+            "grid_identity_verified": grid_identity_verified,
+            "grid_identity_hash": grid_identity_hash,
             "resolution_m": obs_res,
             "mutually_valid_pixel_count": n_pix,
             "spatial_mae": round(float(np.mean(np.abs(diff))), 6),
@@ -2370,6 +2592,7 @@ class ProspectiveForecastLedger:
                 observation_resolution_m=best_obs["observation_resolution_m"],
                 observation_spatial_support=best_obs["observation_spatial_support"],
                 spatial_verification=spatial_ver,
+                raster_content_hash_reverified=bool(best_obs.get("raster_content_hash_reverified")),
             )
 
     @staticmethod
@@ -2594,6 +2817,7 @@ class ProspectiveForecastLedger:
                         observation_resolution_m=best_obs["observation_resolution_m"],
                         observation_spatial_support=best_obs["observation_spatial_support"],
                         spatial_verification=spatial_ver,
+                        raster_content_hash_reverified=bool(best_obs.get("raster_content_hash_reverified")),
                     )
                     chain_state = self._verify_chain_unlocked(scope)
                     existing_pairs.add((fid, ch_key))
@@ -2973,6 +3197,7 @@ __all__ = [
     "ProspectiveScoreReceipt",
     "RetroactiveOutcomeViolation",
     "WINDOW_STATUS_VALUES",
+    "compute_scene_raster_content_hash",
     "predeclare_verification_window",
     "summarize_cohort_prospective_ledger",
 ]
