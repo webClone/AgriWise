@@ -1,6 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { summarizeWorldModelV1View } from "../../src/lib/agribrain/historical-world-model-view.mjs";
+import { readFileSync } from "node:fs";
+import {
+  buildPhysicalDiagnosticExplanations,
+  detectIncrementalWorldlineUpdate,
+  summarizeSpatialCoverageAndUncertainty,
+  summarizeWorldModelV1View,
+} from "../../src/lib/agribrain/historical-world-model-view.mjs";
 
 test("World Model V1 UI summary preserves unverified crop identity, synthetic rejection, and exploratory tag", () => {
   const unverifiedView = summarizeWorldModelV1View({
@@ -140,4 +146,193 @@ test("World Model V1 UI summary preserves unverified crop identity, synthetic re
   assert.equal(v21CachedTenant.causalIntegrityGates, true);
   assert.equal(v21CachedTenant.causalIntegrityGateDetails?.domain_cache_scope_verified, true);
   assert.equal(v21CachedTenant.causalInterventionStatus, "withheld_untested");
+});
+
+test("World Model V3.1 operational spatial intelligence: variable resolution, forecast maps with uncertainty, physical diagnostics, and incremental updates", () => {
+  const payload = {
+    available: true,
+    plot_id: "6a09d9e91dd0c7ed6fce7d50",
+    as_of_date: "2026-09-01",
+    valid_time_T: "2026-09-01T23:59:59+00:00",
+    knowledge_cutoff_K: "2026-09-01T23:59:59+00:00",
+    archive_state_version: "wl=203:ev_203|wm=v3.1",
+    assimilated_observation_count: 203,
+    days_since_last_observation: 3,
+    state_means: {
+      vigor: 0.64,
+      lai: 2.35,
+      canopy_water: 0.48,
+      root_zone_water: 0.245,
+    },
+    state_stds: {
+      vigor: 0.041,
+      lai: 0.18,
+      canopy_water: 0.038,
+      root_zone_water: 0.032,
+    },
+    domain_identity: {
+      resolved_crop_code: "unknown",
+      crop_identity_verified: false,
+      soil_texture: "LOAM",
+    },
+    effective_resolution_by_state: {
+      ASMAE_VIGOR: 10,
+      ASMAE_ROOT_ZONE_WATER: 40,
+    },
+    resolution_summary_by_state: {
+      ASMAE_VIGOR: {
+        base_m: 10,
+        min_m: 10,
+        median_m: 10,
+        max_m: 20,
+        is_spatially_varying: true,
+        edge_degraded_pixels: 6,
+        low_support_pixels: 1,
+        high_dispersion_pixels: 0,
+      },
+    },
+    suppressed_spatial_states: {
+      thermal_stress: { spatial_support: "unavailable", reason: "No calibrated TIR observation" },
+    },
+    spatial_surfaces: [
+      {
+        surface_type: "ASMAE_VIGOR",
+        state_key: "vigor",
+        effective_resolution_m: 10,
+        values: [
+          [0.61, 0.66, 0.68],
+          [0.59, null, 0.65],
+        ],
+        uncertainty: [
+          [0.035, 0.04, 0.042],
+          [0.048, null, 0.039],
+        ],
+        local_resolution_map_m: [
+          [20, 10, 20],
+          [20, 20, 10],
+        ],
+      },
+    ],
+    causal_forecasts: [
+      {
+        horizon_days: 7,
+        target_valid_time: "2026-09-08T23:59:59+00:00",
+        predicted_states: { vigor: 0.62, root_zone_water: 0.228 },
+        predicted_state_stds: { vigor: 0.058, root_zone_water: 0.044 },
+        predicted_channels: {
+          ndvi: { mean: 0.54, sigma: 0.052, y_pers: 0.56 },
+          ndmi: { mean: 0.31, sigma: 0.048, y_pers: 0.33 },
+        },
+        spatial_forecast_surfaces: [
+          {
+            surface_type: "ASMAE_VIGOR",
+            state_key: "vigor",
+            horizon_days: 7,
+            effective_resolution_m: 10,
+            values: [
+              [0.59, 0.64, 0.66],
+              [0.57, null, 0.63],
+            ],
+            uncertainty: [
+              [0.052, 0.056, 0.059],
+              [0.064, null, 0.055],
+            ],
+            local_resolution_map_m: [
+              [20, 10, 20],
+              [20, 20, 10],
+            ],
+          },
+        ],
+      },
+    ],
+    cross_layer_intelligence: {
+      cross_layer_agreement: "consistent",
+      layers_refined: {
+        layer3_water: { et0: 4.8, refined_water_stress_prob: 0.62 },
+      },
+      ranked_stress_mechanisms: [
+        { mechanism: "water_deficit", weight: 0.68, verification_status: "model_hypothesis" },
+        { mechanism: "salinity_accumulation", weight: 0.21, verification_status: "measured_soil_ec" },
+      ],
+      next_best_observation: {
+        observation_type: "root_zone_soil_moisture_probe",
+        voi_score: 0.84,
+        rationale: "Disambiguates root-zone depletion from surface drying.",
+      },
+    },
+    continuous_prospective_qualification: {
+      qualification_passed: false,
+      qualification_status: "HOLD_INSUFFICIENT_INDEPENDENT_CYCLES",
+      verified_score_count: 2,
+      effective_independent_cycle_count: 1,
+      mse_skill_vs_frozen_persistence: 0.11,
+      spatial_verified_score_count: 2,
+      block_reasons: ["insufficient_independent_cycles:1<12"],
+    },
+  };
+
+  // 1. State spatial map coverage & variable local resolution
+  const stateMap = summarizeSpatialCoverageAndUncertainty(payload, "vigor", null, false);
+  assert.equal(stateMap.mode, "current_state_map");
+  assert.equal(stateMap.hasRasterGrid, true);
+  assert.equal(stateMap.validCellCount, 5);
+  assert.equal(stateMap.totalCellCount, 6);
+  assert.equal(stateMap.coveragePct, 83);
+  assert.equal(stateMap.localResolution.isSpatiallyVarying, true);
+  assert.equal(stateMap.localResolution.minM, 10);
+  assert.equal(stateMap.localResolution.maxM, 20);
+  assert.equal(stateMap.previewCells.length, 2);
+
+  // 2. Forecast spatial map (+7d) with inflated uncertainty
+  const fcMap = summarizeSpatialCoverageAndUncertainty(payload, "vigor", 7, false);
+  assert.equal(fcMap.mode, "forecast_map");
+  assert.equal(fcMap.horizonDays, 7);
+  assert.equal(fcMap.hasRasterGrid, true);
+  assert.ok(fcMap.sigmaMean > stateMap.sigmaMean, "forecast sigma must exceed current state sigma");
+
+  // 3. Physical agronomic explanations
+  const diag = buildPhysicalDiagnosticExplanations(payload, "vigor");
+  assert.ok(diag);
+  assert.match(diag.headline, /water-limitation probability \(62%\)/i);
+  assert.equal(diag.explanations.length, 4);
+  assert.match(diag.explanations[0].summary, /LOAM soil/);
+  assert.match(diag.explanations[1].summary, /10–20m/);
+  assert.match(diag.explanations[2].summary, /measured/);
+  assert.match(diag.explanations[3].summary, /root zone soil moisture probe/i);
+
+  // 4. Summary view continuous qualification & forecast map horizons
+  const wm = summarizeWorldModelV1View(payload);
+  assert.equal(wm.availableForecastMapHorizons.length, 1);
+  assert.equal(wm.availableForecastMapHorizons[0].hasSpatialSurfaces, true);
+  assert.equal(wm.continuousQualification?.status, "HOLD_INSUFFICIENT_INDEPENDENT_CYCLES");
+  assert.equal(wm.continuousQualification?.spatialVerifiedCount, 2);
+
+  // 5. Incremental worldline update detection
+  const noDiff = detectIncrementalWorldlineUpdate(
+    { archive_state_version: "wl=203:ev_203|wm=v3.1", assimilated_observation_count: 203, prospective_scored_count: 0 },
+    { archive_state_version: "wl=203:ev_203|wm=v3.1", assimilated_observation_count: 203, prospective_scored_count: 0 },
+  );
+  assert.equal(noDiff.changed, false);
+
+  const incDiff = detectIncrementalWorldlineUpdate(
+    { archive_state_version: "wl=203:ev_203|wm=v3.1", assimilated_observation_count: 203, prospective_scored_count: 0 },
+    { archive_state_version: "wl=204:ev_204|wm=v3.1", assimilated_observation_count: 204, prospective_scored_count: 2 },
+  );
+  assert.equal(incDiff.changed, true);
+  assert.equal(incDiff.newObservationsDelta, 1);
+  assert.equal(incDiff.newScoredForecastsDelta, 2);
+  assert.match(incDiff.summaryMessage || "", /\+1 new qualified observation assimilated/);
+  assert.match(incDiff.summaryMessage || "", /\+2 prospective forecasts scored/);
+
+  // 6. UI component wiring contracts
+  const panelSrc = readFileSync("src/components/farm/workspace/HistoricalIntelligencePanel.tsx", "utf8");
+  const shellSrc = readFileSync("src/components/farm/workspace/PlotWorkspaceShell.tsx", "utf8");
+  assert.match(panelSrc, /data-testid="hist-playback-bar"/);
+  assert.match(panelSrc, /data-testid="hist-knowledge-cutoff-input"/);
+  assert.match(panelSrc, /data-testid="hist-physical-diagnostics"/);
+  assert.match(panelSrc, /data-testid="hist-spatial-coverage-card"/);
+  assert.match(panelSrc, /data-testid="hist-forecast-map-controls"/);
+  assert.match(panelSrc, /data-testid="hist-engineering-diagnostics"/);
+  assert.match(shellSrc, /detectIncrementalWorldlineUpdate/);
+  assert.match(shellSrc, /spatial_forecast_surfaces/);
 });

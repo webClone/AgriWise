@@ -32,6 +32,7 @@ import math
 import os
 import sqlite3
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
@@ -272,7 +273,7 @@ def _ensure_sqlite_schema(conn: sqlite3.Connection) -> None:
             target_window_start TEXT NOT NULL,
             target_window_end TEXT NOT NULL,
             horizon_days INTEGER NOT NULL,
-            prev_record_sha256 TEXT NOT NULL,
+            prev_record_sha256 TEXT NOT NULL UNIQUE,
             record_sha256 TEXT NOT NULL UNIQUE,
             payload_json TEXT NOT NULL
         );
@@ -283,12 +284,18 @@ def _ensure_sqlite_schema(conn: sqlite3.Connection) -> None:
             forecast_id TEXT NOT NULL,
             channel TEXT NOT NULL,
             issuance_record_sha256 TEXT NOT NULL,
-            prev_score_sha256 TEXT NOT NULL,
+            prev_score_sha256 TEXT NOT NULL UNIQUE,
             score_sha256 TEXT NOT NULL UNIQUE,
             payload_json TEXT NOT NULL,
             UNIQUE(forecast_id, channel),
             FOREIGN KEY(forecast_id) REFERENCES issuances(forecast_id) ON DELETE RESTRICT
         );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_issuances_prev_record_sha256
+            ON issuances(prev_record_sha256);
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_scores_prev_score_sha256
+            ON scores(prev_score_sha256);
 
         CREATE TABLE IF NOT EXISTS reconciliation_state (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -300,58 +307,87 @@ def _ensure_sqlite_schema(conn: sqlite3.Connection) -> None:
 
 
 class _LedgerProcessLock:
-    """Cross-process exclusive advisory file lock with bounded timeout."""
+    """In-process RLock + cross-process exclusive advisory file lock with bounded timeout."""
+
+    _THREAD_LOCKS_GUARD = threading.Lock()
+    _THREAD_LOCKS: Dict[str, threading.RLock] = {}
 
     def __init__(self, lock_path: Path, timeout_s: float = 15.0) -> None:
         self.lock_path = lock_path
         self.timeout_s = max(0.5, float(timeout_s))
         self._fh = None
+        self._rlock: Optional[threading.RLock] = None
+        self._thread_locked = False
+
+    @classmethod
+    def _get_thread_lock(cls, lock_path: Path) -> threading.RLock:
+        key = str(lock_path.resolve())
+        with cls._THREAD_LOCKS_GUARD:
+            lock = cls._THREAD_LOCKS.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                cls._THREAD_LOCKS[key] = lock
+            return lock
 
     def __enter__(self) -> "_LedgerProcessLock":
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        self._fh = self.lock_path.open("a+b")
         deadline = time.monotonic() + self.timeout_s
-        if sys.platform == "win32":
-            self._fh.seek(0, os.SEEK_END)
-            if self._fh.tell() == 0:
-                self._fh.write(b"\x00")
-                self._fh.flush()
-            while True:
-                try:
-                    self._fh.seek(0)
-                    msvcrt.locking(self._fh.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        self._fh.close()
-                        self._fh = None
-                        raise TimeoutError(f"Timed out waiting for prospective ledger lock: {self.lock_path}")
-                    time.sleep(0.015)
-        else:  # pragma: no cover
-            while True:
-                try:
-                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        self._fh.close()
-                        self._fh = None
-                        raise TimeoutError(f"Timed out waiting for prospective ledger lock: {self.lock_path}")
-                    time.sleep(0.015)
-        return self
+        self._rlock = self._get_thread_lock(self.lock_path)
+        if not self._rlock.acquire(timeout=self.timeout_s):
+            raise TimeoutError(f"Timed out waiting for in-process prospective ledger lock: {self.lock_path}")
+        self._thread_locked = True
+        try:
+            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+            self._fh = self.lock_path.open("a+b")
+            if sys.platform == "win32":
+                self._fh.seek(0, os.SEEK_END)
+                if self._fh.tell() == 0:
+                    self._fh.write(b"\x00")
+                    self._fh.flush()
+                while True:
+                    try:
+                        self._fh.seek(0)
+                        msvcrt.locking(self._fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"Timed out waiting for prospective ledger lock: {self.lock_path}")
+                        time.sleep(0.015)
+            else:  # pragma: no cover
+                while True:
+                    try:
+                        fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"Timed out waiting for prospective ledger lock: {self.lock_path}")
+                        time.sleep(0.015)
+            return self
+        except BaseException:
+            if self._fh is not None:
+                with contextlib.suppress(Exception):
+                    self._fh.close()
+                self._fh = None
+            if self._thread_locked and self._rlock is not None:
+                self._thread_locked = False
+                self._rlock.release()
+            raise
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        if self._fh is None:
-            return
         try:
-            if sys.platform == "win32":
-                self._fh.seek(0)
-                msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
-            else:  # pragma: no cover
-                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            if self._fh is not None:
+                try:
+                    if sys.platform == "win32":
+                        self._fh.seek(0)
+                        msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:  # pragma: no cover
+                        fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+                finally:
+                    self._fh.close()
+                    self._fh = None
         finally:
-            self._fh.close()
-            self._fh = None
+            if self._thread_locked and self._rlock is not None:
+                self._thread_locked = False
+                self._rlock.release()
 
 
 @dataclass(frozen=True)
@@ -456,6 +492,7 @@ class ProspectiveScoreReceipt:
     clim_squared_error: Optional[float] = None
     issuance_cycle_id: Optional[str] = None
     spatial_verification: Optional[Dict[str, Any]] = None
+    baseline_frozen_at_issuance: bool = False
 
     def body_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -938,6 +975,197 @@ class ProspectiveForecastLedger:
                 raise IntegrityTamperError(f"SQLite vs JSONL score payload tamper at index {idx}")
         return True
 
+    def _recover_interrupted_sqlite_tail_if_needed(
+        self,
+        *,
+        scope: _ResolvedScope,
+        iss_file: Path,
+        scr_file: Path,
+        wal_path: Path,
+        wal_meta: Mapping[str, Any],
+        iss_rows: List[Dict[str, Any]],
+        scr_rows: List[Dict[str, Any]],
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Deterministically replay committed SQLite tail rows when crash occurred before JSONL/anchor flush."""
+        db_path = self._sqlite_path(scope)
+        if not db_path.is_file():
+            if not iss_rows and not scr_rows:
+                wal_path.unlink(missing_ok=True)
+                return iss_rows, scr_rows
+            raise IntegrityTamperError(
+                f"Missing SQLite ledger backing store for non-empty V3 partition: {db_path}"
+            )
+
+        with contextlib.closing(_open_sqlite(db_path)) as conn:
+            scope_row = conn.execute(
+                "SELECT tenant_id, farm_id, plot_id, geometry_hash FROM ledger_scope WHERE id = 1"
+            ).fetchone()
+            if scope_row is not None:
+                if (
+                    str(scope_row["tenant_id"]) != scope.tenant_id
+                    or str(scope_row["plot_id"]) != scope.plot_id
+                    or (scope.farm_id and str(scope_row["farm_id"]) != scope.farm_id)
+                    or (scope.geometry_hash and str(scope_row["geometry_hash"]) != scope.geometry_hash)
+                ):
+                    raise IntegrityTamperError("SQLite ledger_scope identity mismatch against partition path")
+
+            db_iss = conn.execute(
+                "SELECT seq, forecast_id, prev_record_sha256, record_sha256, payload_json FROM issuances ORDER BY seq ASC"
+            ).fetchall()
+            db_scr = conn.execute(
+                "SELECT seq, score_id, forecast_id, issuance_record_sha256, prev_score_sha256, score_sha256, payload_json FROM scores ORDER BY seq ASC"
+            ).fetchall()
+
+        if len(iss_rows) > len(db_iss) or len(scr_rows) > len(db_scr):
+            raise IntegrityTamperError(
+                f"SQLite vs JSONL count mismatch during recovery: sqlite=({len(db_iss)},{len(db_scr)}) vs jsonl=({len(iss_rows)},{len(scr_rows)})"
+            )
+
+        parsed_db_iss: List[Dict[str, Any]] = []
+        db_iss_by_id: Dict[str, Dict[str, Any]] = {}
+        prev_iss = self.GENESIS_HASH
+        for idx, db_r in enumerate(db_iss):
+            try:
+                p_row = json.loads(str(db_r["payload_json"]))
+            except Exception as exc:
+                raise IntegrityTamperError(f"Malformed SQLite issuance payload_json at index {idx}") from exc
+            if not isinstance(p_row, dict) or _canonical_json(p_row) != str(db_r["payload_json"]):
+                raise IntegrityTamperError(f"Non-canonical SQLite issuance payload_json at index {idx}")
+            if str(db_r["prev_record_sha256"]) != prev_iss or str(p_row.get("prev_record_sha256") or "") != prev_iss:
+                raise IntegrityTamperError(f"SQLite issuance chain link mismatch at index {idx}")
+            body = {k: v for k, v in p_row.items() if k != "record_sha256"}
+            expected_sha = _sha256_payload(body)
+            if str(db_r["record_sha256"]) != expected_sha or str(p_row.get("record_sha256") or "") != expected_sha:
+                raise IntegrityTamperError(f"SQLite issuance content hash tampered at index {idx}")
+            prev_iss = expected_sha
+            parsed_db_iss.append(p_row)
+            db_iss_by_id[str(p_row.get("forecast_id"))] = p_row
+
+        parsed_db_scr: List[Dict[str, Any]] = []
+        prev_scr = self.GENESIS_HASH
+        for idx, db_s in enumerate(db_scr):
+            try:
+                p_scr = json.loads(str(db_s["payload_json"]))
+            except Exception as exc:
+                raise IntegrityTamperError(f"Malformed SQLite score payload_json at index {idx}") from exc
+            if not isinstance(p_scr, dict) or _canonical_json(p_scr) != str(db_s["payload_json"]):
+                raise IntegrityTamperError(f"Non-canonical SQLite score payload_json at index {idx}")
+            if str(db_s["prev_score_sha256"]) != prev_scr or str(p_scr.get("prev_score_sha256") or "") != prev_scr:
+                raise IntegrityTamperError(f"SQLite score chain link mismatch at index {idx}")
+            fid = str(p_scr.get("forecast_id") or "")
+            iss_ref = db_iss_by_id.get(fid)
+            if iss_ref is None or str(db_s["issuance_record_sha256"]) != str(iss_ref.get("record_sha256") or "") or str(
+                p_scr.get("issuance_record_sha256") or ""
+            ) != str(iss_ref.get("record_sha256") or ""):
+                raise IntegrityTamperError(f"SQLite score references missing or mismatched issuance {fid}")
+            body = {k: v for k, v in p_scr.items() if k != "score_sha256"}
+            expected_sha = _sha256_payload(body)
+            if str(db_s["score_sha256"]) != expected_sha or str(p_scr.get("score_sha256") or "") != expected_sha:
+                raise IntegrityTamperError(f"SQLite score content hash tampered at index {idx}")
+            prev_scr = expected_sha
+            parsed_db_scr.append(p_scr)
+
+        for idx, json_r in enumerate(iss_rows):
+            if _canonical_json(json_r) != str(db_iss[idx]["payload_json"]):
+                raise IntegrityTamperError(f"Prefix issuance mismatch during WAL recovery at index {idx}")
+        for idx, json_s in enumerate(scr_rows):
+            if _canonical_json(json_s) != str(db_scr[idx]["payload_json"]):
+                raise IntegrityTamperError(f"Prefix score mismatch during WAL recovery at index {idx}")
+
+        replayed_iss_n = len(db_iss) - len(iss_rows)
+        replayed_scr_n = len(db_scr) - len(scr_rows)
+        cur_iss_head = prev_iss if db_iss else None
+        cur_scr_head = prev_scr if db_scr else None
+
+        if replayed_iss_n > 0 or replayed_scr_n > 0:
+            if replayed_iss_n > 0:
+                iss_file.parent.mkdir(parents=True, exist_ok=True)
+                with iss_file.open("a", encoding="utf-8") as fh:
+                    for db_r in db_iss[len(iss_rows):]:
+                        fh.write(str(db_r["payload_json"]) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                iss_rows = list(parsed_db_iss)
+            if replayed_scr_n > 0:
+                scr_file.parent.mkdir(parents=True, exist_ok=True)
+                with scr_file.open("a", encoding="utf-8") as fh:
+                    for db_s in db_scr[len(scr_rows):]:
+                        fh.write(str(db_s["payload_json"]) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                scr_rows = list(parsed_db_scr)
+
+            self._write_external_anchor(
+                scope=scope,
+                issuance_count=len(iss_rows),
+                issuance_head_sha256=cur_iss_head,
+                score_count=len(scr_rows),
+                score_head_sha256=cur_scr_head,
+            )
+            self._last_recovery_events.append({
+                "scope_dir": str(scope.scope_dir),
+                "recovered_at": datetime.now(timezone.utc).isoformat(),
+                "action": "replayed_committed_sqlite_tail_to_jsonl",
+                "replayed_issuance_count": replayed_iss_n,
+                "replayed_score_count": replayed_scr_n,
+            })
+            wal_path.unlink(missing_ok=True)
+            return iss_rows, scr_rows
+
+        target_rec_hash = str(wal_meta.get("record_hash") or "")
+        if (db_iss or db_scr) and target_rec_hash and target_rec_hash in {cur_iss_head, cur_scr_head}:
+            need_anchor_refresh = False
+            if not scope.anchor_path.is_file():
+                if len(db_iss) + len(db_scr) == 1:
+                    need_anchor_refresh = True
+            else:
+                try:
+                    self._verify_external_anchor(
+                        scope=scope,
+                        issuance_count=len(iss_rows),
+                        issuance_head_sha256=cur_iss_head,
+                        score_count=len(scr_rows),
+                        score_head_sha256=cur_scr_head,
+                    )
+                except IntegrityTamperError:
+                    prev_iss_head = str(db_iss[-2]["record_sha256"]) if len(db_iss) >= 2 else None
+                    prev_scr_head = str(db_scr[-2]["score_sha256"]) if len(db_scr) >= 2 else None
+                    if target_rec_hash == cur_iss_head:
+                        self._verify_external_anchor(
+                            scope=scope,
+                            issuance_count=len(iss_rows) - 1,
+                            issuance_head_sha256=prev_iss_head,
+                            score_count=len(scr_rows),
+                            score_head_sha256=cur_scr_head,
+                        )
+                        need_anchor_refresh = True
+                    elif target_rec_hash == cur_scr_head:
+                        self._verify_external_anchor(
+                            scope=scope,
+                            issuance_count=len(iss_rows),
+                            issuance_head_sha256=cur_iss_head,
+                            score_count=len(scr_rows) - 1,
+                            score_head_sha256=prev_scr_head,
+                        )
+                        need_anchor_refresh = True
+            if need_anchor_refresh:
+                self._write_external_anchor(
+                    scope=scope,
+                    issuance_count=len(iss_rows),
+                    issuance_head_sha256=cur_iss_head,
+                    score_count=len(scr_rows),
+                    score_head_sha256=cur_scr_head,
+                )
+                self._last_recovery_events.append({
+                    "scope_dir": str(scope.scope_dir),
+                    "recovered_at": datetime.now(timezone.utc).isoformat(),
+                    "action": "refreshed_interrupted_external_anchor",
+                    "record_hash": target_rec_hash,
+                })
+
+        wal_path.unlink(missing_ok=True)
+        return iss_rows, scr_rows
+
     def _verify_chain_unlocked(self, scope: _ResolvedScope) -> Dict[str, Any]:
         iss_file = self._issuance_path(scope)
         scr_file = self._scores_path(scope)
@@ -996,10 +1224,26 @@ class ProspectiveForecastLedger:
                 **anchor_info,
             }
 
-        iss_rows = self._read_jsonl(iss_file, wal_path=wal_path)
-        scr_rows = self._read_jsonl(scr_file, wal_path=wal_path)
-        if wal_path.is_file():
-            wal_path.unlink(missing_ok=True)
+        wal_present = wal_path.is_file()
+        wal_meta: Dict[str, Any] = {}
+        if wal_present:
+            with contextlib.suppress(Exception):
+                parsed_w = json.loads(wal_path.read_text(encoding="utf-8"))
+                if isinstance(parsed_w, dict):
+                    wal_meta = parsed_w
+
+        iss_rows = self._read_jsonl(iss_file, wal_path=wal_path if wal_present else None)
+        scr_rows = self._read_jsonl(scr_file, wal_path=wal_path if wal_present else None)
+        if wal_present:
+            iss_rows, scr_rows = self._recover_interrupted_sqlite_tail_if_needed(
+                scope=scope,
+                iss_file=iss_file,
+                scr_file=scr_file,
+                wal_path=wal_path,
+                wal_meta=wal_meta,
+                iss_rows=iss_rows,
+                scr_rows=scr_rows,
+            )
 
         iss_by_id = {}
         prev_iss = self.GENESIS_HASH
@@ -1070,12 +1314,38 @@ class ProspectiveForecastLedger:
             geometry_hash=geometry_hash,
             allow_legacy_readonly=True,
         )
-        if scope.is_legacy:
+        if scope.is_legacy or not scope.scope_dir.exists():
             info = self._verify_chain_unlocked(scope)
         else:
             with _LedgerProcessLock(self._lock_path(scope)):
                 info = self._verify_chain_unlocked(scope)
         return {k: v for k, v in info.items() if k not in ("issuances", "scores")}
+
+    @staticmethod
+    def _validate_persistence_baseline_causality(
+        predicted_channels: Mapping[str, Any],
+        *,
+        issued_dt: datetime,
+        k_dt: Optional[datetime] = None,
+    ) -> None:
+        cutoff_dt = min(issued_dt, k_dt) if k_dt is not None else issued_dt
+        for ch_name, ch_entry in (predicted_channels or {}).items():
+            if not isinstance(ch_entry, Mapping):
+                continue
+            raw_pers_ts = ch_entry.get("y_pers_observed_at")
+            if raw_pers_ts is None or str(raw_pers_ts).strip() == "":
+                continue
+            try:
+                pers_dt = _norm_utc_iso(raw_pers_ts, field_name=f"predicted_channels.{ch_name}.y_pers_observed_at")
+            except ProspectiveLedgerError as exc:
+                raise CausalIssuanceViolation(
+                    f"Invalid y_pers_observed_at for channel {ch_name!r}: {raw_pers_ts!r}"
+                ) from exc
+            if pers_dt > issued_dt or pers_dt > cutoff_dt:
+                raise CausalIssuanceViolation(
+                    f"Frozen persistence baseline y_pers_observed_at {pers_dt.isoformat()} for channel {ch_name!r} "
+                    f"exceeds causal issuance cutoff {cutoff_dt.isoformat()}"
+                )
 
     def _commit_sqlite_issuance(
         self,
@@ -1107,6 +1377,13 @@ class ProspectiveForecastLedger:
                 ):
                     raise IntegrityTamperError("Existing ledger_scope metadata conflicts with issuance scope")
 
+                dup = conn.execute(
+                    "SELECT 1 FROM issuances WHERE forecast_id = ? LIMIT 1",
+                    (issuance.forecast_id,),
+                ).fetchone()
+                if dup is not None:
+                    raise ImmutableIssuanceError(f"duplicate_forecast_id_immutable:{issuance.forecast_id}")
+
                 try:
                     conn.execute(
                         """
@@ -1133,7 +1410,9 @@ class ProspectiveForecastLedger:
                         ),
                     )
                 except sqlite3.IntegrityError as exc:
-                    raise ImmutableIssuanceError(f"duplicate_forecast_id_immutable:{issuance.forecast_id}") from exc
+                    if "forecast_id" in str(exc):
+                        raise ImmutableIssuanceError(f"duplicate_forecast_id_immutable:{issuance.forecast_id}") from exc
+                    raise IntegrityTamperError(f"issuance_chain_fork_or_integrity_violation:{issuance.forecast_id}:{exc}") from exc
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -1150,6 +1429,14 @@ class ProspectiveForecastLedger:
             _ensure_sqlite_schema(conn)
             conn.execute("BEGIN IMMEDIATE;")
             try:
+                dup = conn.execute(
+                    "SELECT 1 FROM scores WHERE forecast_id = ? AND channel = ? LIMIT 1",
+                    (receipt.forecast_id, receipt.channel),
+                ).fetchone()
+                if dup is not None:
+                    raise ImmutableScoreError(
+                        f"forecast_already_scored_immutable:{receipt.forecast_id}:{receipt.channel}"
+                    )
                 try:
                     conn.execute(
                         """
@@ -1169,13 +1456,44 @@ class ProspectiveForecastLedger:
                         ),
                     )
                 except sqlite3.IntegrityError as exc:
-                    raise ImmutableScoreError(
-                        f"forecast_already_scored_immutable:{receipt.forecast_id}:{receipt.channel}"
+                    if "forecast_id" in str(exc) or "score_id" in str(exc):
+                        raise ImmutableScoreError(
+                            f"forecast_already_scored_immutable:{receipt.forecast_id}:{receipt.channel}"
+                        ) from exc
+                    raise IntegrityTamperError(
+                        f"score_chain_fork_or_integrity_violation:{receipt.forecast_id}:{receipt.channel}:{exc}"
                     ) from exc
                 conn.commit()
             except Exception:
                 conn.rollback()
                 raise
+
+    def _sync_committed_jsonl_and_anchor(
+        self,
+        *,
+        scope: _ResolvedScope,
+        target_path: Path,
+        canon_row_json: str,
+        issuance_count: int,
+        issuance_head_sha256: Optional[str],
+        score_count: int,
+        score_head_sha256: Optional[str],
+    ) -> None:
+        wal_path = self._wal_path(scope)
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        with target_path.open("a", encoding="utf-8") as fh:
+            fh.write(canon_row_json + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        self._write_external_anchor(
+            scope=scope,
+            issuance_count=issuance_count,
+            issuance_head_sha256=issuance_head_sha256,
+            score_count=score_count,
+            score_head_sha256=score_head_sha256,
+        )
+        if wal_path.is_file():
+            wal_path.unlink(missing_ok=True)
 
     def _append_jsonl_durable(
         self,
@@ -1197,20 +1515,15 @@ class ProspectiveForecastLedger:
                 "started_at": datetime.now(timezone.utc).isoformat(),
             }),
         )
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        with target_path.open("a", encoding="utf-8") as fh:
-            fh.write(_canonical_json(row) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        self._write_external_anchor(
+        self._sync_committed_jsonl_and_anchor(
             scope=scope,
+            target_path=target_path,
+            canon_row_json=_canonical_json(row),
             issuance_count=issuance_count,
             issuance_head_sha256=issuance_head_sha256,
             score_count=score_count,
             score_head_sha256=score_head_sha256,
         )
-        if wal_path.is_file():
-            wal_path.unlink(missing_ok=True)
 
     def record_forecast_issuance(
         self,
@@ -1293,61 +1606,156 @@ class ProspectiveForecastLedger:
                 f"target_valid_time {target_dt.isoformat()} falls outside verification window [{win_start_dt.isoformat()}, {win_end_dt.isoformat()}]"
             )
 
+        self._validate_persistence_baseline_causality(predicted_channels, issued_dt=issued_dt, k_dt=k_dt)
+
+        # Pre-check production anchor secret availability BEFORE committing SQLite row
+        if self.require_production_anchor:
+            sig_key, _ = _resolve_anchor_signing_key(require_production_anchor=True)
+            if sig_key is None:
+                raise IntegrityTamperError("production_ledger_anchor_secret_missing")
+
         cycle_id = str(issuance_cycle_id or f"{plot_id}_{issued_dt.date().isoformat()}")
+        assert scope.farm_id and scope.geometry_hash
 
         with _LedgerProcessLock(self._lock_path(scope)):
-            chain_state = self._verify_chain_unlocked(scope)
-            existing = chain_state["issuances"]
-            if any(str(r.get("forecast_id")) == fid for r in existing):
-                raise ImmutableIssuanceError(f"duplicate_forecast_id_immutable:{fid}")
+            self._verify_chain_unlocked(scope)
+            wal_path = self._wal_path(scope)
+            target_path = self._issuance_path(scope)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            wal_written = False
 
-            prev_sha = chain_state["issuance_head_sha256"] or self.GENESIS_HASH
-            body = {
-                "ledger_schema_version": "asmae_prospective_issuance_v3",
-                "forecast_id": fid,
-                "plot_id": scope.plot_id,
-                "tenant_id": scope.tenant_id,
-                "farm_id": scope.farm_id,
-                "geometry_hash": str(scope.geometry_hash or ""),
-                "issued_at": issued_dt.isoformat(),
-                "knowledge_cutoff_time": k_dt.isoformat(),
-                "target_valid_time": target_dt.isoformat(),
-                "target_window_start": win_start_dt.isoformat(),
-                "target_window_end": win_end_dt.isoformat(),
-                "target_window_policy": win_policy,
-                "window_half_width_hours": half_w_hours,
-                "issuance_cycle_id": cycle_id,
-                "horizon_days": int(horizon_days),
-                "model_version": str(model_version),
-                "calibration_version": str(calibration_version),
-                "state_schema_version": str(state_schema_version),
-                "input_manifest_hash": str(input_manifest_hash),
-                "observation_lineage_hash": str(observation_lineage_hash),
-                "crop_chronology_hash": str(crop_chronology_hash),
-                "weather_lineage_hash": str(weather_lineage_hash),
-                "specialist_config_hash": str(specialist_config_hash),
-                "complete_model_state": dict(complete_model_state),
-                "crop_posterior": dict(crop_posterior),
-                "weather_forecast": dict(weather_forecast),
-                "channel_calibration": dict(channel_calibration),
-                "specialist_outputs": dict(specialist_outputs),
-                "bma_weights": {str(k): float(v) for k, v in bma_weights.items() if _finite_float_or_none(v) is not None},
-                "predicted_channels": dict(predicted_channels),
-                "prev_record_sha256": prev_sha,
-            }
-            rec_sha = _sha256_payload(body)
-            issuance = ProspectiveForecastIssuance(**body, record_sha256=rec_sha)
+            with contextlib.closing(_open_sqlite(self._sqlite_path(scope))) as conn:
+                _ensure_sqlite_schema(conn)
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    existing_scope = conn.execute(
+                        "SELECT tenant_id, farm_id, plot_id, geometry_hash FROM ledger_scope WHERE id = 1"
+                    ).fetchone()
+                    if existing_scope is None:
+                        conn.execute(
+                            "INSERT INTO ledger_scope (id, tenant_id, farm_id, plot_id, geometry_hash, created_at) VALUES (1, ?, ?, ?, ?, ?)",
+                            (scope.tenant_id, scope.farm_id, scope.plot_id, scope.geometry_hash, now_iso),
+                        )
+                    elif (
+                        str(existing_scope["tenant_id"]) != scope.tenant_id
+                        or str(existing_scope["farm_id"]) != scope.farm_id
+                        or str(existing_scope["plot_id"]) != scope.plot_id
+                        or str(existing_scope["geometry_hash"]) != scope.geometry_hash
+                    ):
+                        raise IntegrityTamperError("Existing ledger_scope metadata conflicts with issuance scope")
 
-            # ACID SQLite commit first (rolls back cleanly before touching JSONL/anchor on error)
-            self._commit_sqlite_issuance(scope=scope, issuance=issuance)
-            self._append_jsonl_durable(
+                    dup = conn.execute(
+                        "SELECT 1 FROM issuances WHERE forecast_id = ? LIMIT 1",
+                        (fid,),
+                    ).fetchone()
+                    if dup is not None:
+                        raise ImmutableIssuanceError(f"duplicate_forecast_id_immutable:{fid}")
+
+                    head_row = conn.execute(
+                        "SELECT seq, record_sha256 FROM issuances ORDER BY seq DESC LIMIT 1"
+                    ).fetchone()
+                    iss_count_before = int(conn.execute("SELECT COUNT(*) FROM issuances").fetchone()[0])
+                    scr_head_row = conn.execute(
+                        "SELECT seq, score_sha256 FROM scores ORDER BY seq DESC LIMIT 1"
+                    ).fetchone()
+                    scr_count_now = int(conn.execute("SELECT COUNT(*) FROM scores").fetchone()[0])
+
+                    prev_sha = str(head_row["record_sha256"]) if head_row is not None else self.GENESIS_HASH
+                    scr_head_sha = str(scr_head_row["score_sha256"]) if scr_head_row is not None else None
+
+                    body = {
+                        "ledger_schema_version": "asmae_prospective_issuance_v3",
+                        "forecast_id": fid,
+                        "plot_id": scope.plot_id,
+                        "tenant_id": scope.tenant_id,
+                        "farm_id": scope.farm_id,
+                        "geometry_hash": str(scope.geometry_hash or ""),
+                        "issued_at": issued_dt.isoformat(),
+                        "knowledge_cutoff_time": k_dt.isoformat(),
+                        "target_valid_time": target_dt.isoformat(),
+                        "target_window_start": win_start_dt.isoformat(),
+                        "target_window_end": win_end_dt.isoformat(),
+                        "target_window_policy": win_policy,
+                        "window_half_width_hours": half_w_hours,
+                        "issuance_cycle_id": cycle_id,
+                        "horizon_days": int(horizon_days),
+                        "model_version": str(model_version),
+                        "calibration_version": str(calibration_version),
+                        "state_schema_version": str(state_schema_version),
+                        "input_manifest_hash": str(input_manifest_hash),
+                        "observation_lineage_hash": str(observation_lineage_hash),
+                        "crop_chronology_hash": str(crop_chronology_hash),
+                        "weather_lineage_hash": str(weather_lineage_hash),
+                        "specialist_config_hash": str(specialist_config_hash),
+                        "complete_model_state": dict(complete_model_state),
+                        "crop_posterior": dict(crop_posterior),
+                        "weather_forecast": dict(weather_forecast),
+                        "channel_calibration": dict(channel_calibration),
+                        "specialist_outputs": dict(specialist_outputs),
+                        "bma_weights": {
+                            str(k): float(v) for k, v in bma_weights.items() if _finite_float_or_none(v) is not None
+                        },
+                        "predicted_channels": dict(predicted_channels),
+                        "prev_record_sha256": prev_sha,
+                    }
+                    rec_sha = _sha256_payload(body)
+                    issuance = ProspectiveForecastIssuance(**body, record_sha256=rec_sha)
+                    canon = _canonical_json(issuance.to_dict())
+
+                    try:
+                        conn.execute(
+                            """
+                            INSERT INTO issuances (
+                                forecast_id, plot_id, tenant_id, farm_id, geometry_hash,
+                                issued_at, target_valid_time, target_window_start, target_window_end,
+                                horizon_days, prev_record_sha256, record_sha256, payload_json
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                issuance.forecast_id,
+                                issuance.plot_id,
+                                issuance.tenant_id,
+                                scope.farm_id,
+                                scope.geometry_hash,
+                                issuance.issued_at,
+                                issuance.target_valid_time,
+                                issuance.target_window_start,
+                                issuance.target_window_end,
+                                int(issuance.horizon_days),
+                                issuance.prev_record_sha256,
+                                issuance.record_sha256,
+                                canon,
+                            ),
+                        )
+                    except sqlite3.IntegrityError as exc:
+                        if "forecast_id" in str(exc):
+                            raise ImmutableIssuanceError(f"duplicate_forecast_id_immutable:{fid}") from exc
+                        raise IntegrityTamperError(f"issuance_chain_fork_or_integrity_violation:{fid}:{exc}") from exc
+
+                    _atomic_write_text(
+                        wal_path,
+                        _canonical_json({
+                            "target": target_path.name,
+                            "record_hash": rec_sha,
+                            "started_at": now_iso,
+                        }),
+                    )
+                    wal_written = True
+                    conn.commit()
+                except BaseException:
+                    conn.rollback()
+                    if wal_written:
+                        wal_path.unlink(missing_ok=True)
+                    raise
+
+            self._sync_committed_jsonl_and_anchor(
                 scope=scope,
-                target_path=self._issuance_path(scope),
-                row=issuance.to_dict(),
-                issuance_count=len(existing) + 1,
+                target_path=target_path,
+                canon_row_json=canon,
+                issuance_count=iss_count_before + 1,
                 issuance_head_sha256=rec_sha,
-                score_count=int(chain_state["score_count"]),
-                score_head_sha256=chain_state["score_head_sha256"],
+                score_count=scr_count_now,
+                score_head_sha256=scr_head_sha,
             )
             return issuance
 
@@ -1393,8 +1801,8 @@ class ProspectiveForecastLedger:
         self,
         *,
         scope: _ResolvedScope,
-        chain_state: Mapping[str, Any],
-        iss: Mapping[str, Any],
+        chain_state: Optional[Mapping[str, Any]] = None,
+        iss: Optional[Mapping[str, Any]] = None,
         forecast_id: str,
         channel: str,
         observed_at: str,
@@ -1414,116 +1822,221 @@ class ProspectiveForecastLedger:
         spatial_verification: Optional[Dict[str, Any]] = None,
     ) -> ProspectiveScoreReceipt:
         ch_key = str(channel or "").strip()
-        existing_scores = chain_state["scores"]
-        if any(str(s.get("forecast_id")) == str(forecast_id) and str(s.get("channel")) == ch_key for s in existing_scores):
-            raise ImmutableScoreError(f"forecast_already_scored_immutable:{forecast_id}:{ch_key}")
+        if self.require_production_anchor:
+            sig_key, _ = _resolve_anchor_signing_key(require_production_anchor=True)
+            if sig_key is None:
+                raise IntegrityTamperError("production_ledger_anchor_secret_missing")
 
-        issued_dt = _norm_utc_iso(iss["issued_at"], field_name="issued_at")
-        target_dt = _norm_utc_iso(iss["target_valid_time"], field_name="target_valid_time")
-        win_start_dt = _norm_utc_iso(iss["target_window_start"], field_name="target_window_start")
-        win_end_dt = _norm_utc_iso(iss["target_window_end"], field_name="target_window_end")
-        obs_dt = _norm_utc_iso(observed_at, field_name="observed_at")
-        committed_dt = _norm_utc_iso(obs_committed_at, field_name="obs_committed_at")
+        db_path = self._sqlite_path(scope)
+        if not db_path.is_file():
+            raise ProspectiveLedgerError(f"Unknown prospective forecast_id: {forecast_id}")
 
-        if committed_dt <= issued_dt:
-            raise RetroactiveOutcomeViolation(
-                f"Observation committed at {committed_dt.isoformat()} is not strictly after issuance {issued_dt.isoformat()}"
-            )
-        if obs_dt <= issued_dt:
-            raise CausalIssuanceViolation(
-                f"Observation acquisition {obs_dt.isoformat()} is not strictly after issuance {issued_dt.isoformat()}"
-            )
-        if obs_dt < win_start_dt or obs_dt > win_end_dt:
-            raise CausalIssuanceViolation(
-                f"Observation {obs_dt.isoformat()} falls outside target window [{win_start_dt.isoformat()}, {win_end_dt.isoformat()}]"
-            )
+        wal_path = self._wal_path(scope)
+        target_path = self._scores_path(scope)
+        wal_written = False
 
-        pred_entry = (iss.get("predicted_channels") or {}).get(ch_key)
-        if not isinstance(pred_entry, Mapping):
-            raise ProspectiveLedgerError(f"Issuance {forecast_id} has no forecast for channel {ch_key!r}")
+        with contextlib.closing(_open_sqlite(db_path)) as conn:
+            _ensure_sqlite_schema(conn)
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                scope_row = conn.execute(
+                    "SELECT tenant_id, farm_id, plot_id, geometry_hash FROM ledger_scope WHERE id = 1"
+                ).fetchone()
+                if scope_row is not None:
+                    if (
+                        str(scope_row["tenant_id"]) != scope.tenant_id
+                        or str(scope_row["plot_id"]) != scope.plot_id
+                        or (scope.farm_id and str(scope_row["farm_id"]) != scope.farm_id)
+                        or (scope.geometry_hash and str(scope_row["geometry_hash"]) != scope.geometry_hash)
+                    ):
+                        raise IntegrityTamperError("SQLite ledger_scope identity mismatch against partition path")
 
-        y_pred, sigma, sigma_source = self._resolve_prediction_distribution(
-            pred_entry, forecast_id=str(forecast_id), channel=ch_key, prediction_source=str(prediction_source),
-        )
-        y_obs_f = float(y_obs)
-        if not math.isfinite(y_obs_f):
-            raise ProspectiveLedgerError("y_obs must be finite")
+                iss_row = conn.execute(
+                    "SELECT record_sha256, payload_json FROM issuances WHERE forecast_id = ? LIMIT 1",
+                    (str(forecast_id),),
+                ).fetchone()
+                if iss_row is None:
+                    raise ProspectiveLedgerError(f"Unknown prospective forecast_id: {forecast_id}")
+                iss_auth = json.loads(str(iss_row["payload_json"]))
+                auth_iss_sha = str(iss_row["record_sha256"])
 
-        ch_spec = _CHANNEL_PHYSICAL_UNITS.get(ch_key)
-        if ch_spec is not None:
-            _, lo_b, hi_b = ch_spec
-            if y_obs_f < lo_b - 1e-6 or y_obs_f > hi_b + 1e-6:
-                raise ObservationQualificationError(
-                    f"Observed value {y_obs_f} for channel {ch_key!r} violates physical range [{lo_b}, {hi_b}]"
+                dup_scr = conn.execute(
+                    "SELECT 1 FROM scores WHERE forecast_id = ? AND channel = ? LIMIT 1",
+                    (str(forecast_id), ch_key),
+                ).fetchone()
+                if dup_scr is not None:
+                    raise ImmutableScoreError(f"forecast_already_scored_immutable:{forecast_id}:{ch_key}")
+
+                issued_dt = _norm_utc_iso(iss_auth["issued_at"], field_name="issued_at")
+                k_iss_raw = iss_auth.get("knowledge_cutoff_time")
+                k_iss_dt = _norm_utc_iso(k_iss_raw, field_name="knowledge_cutoff_time") if k_iss_raw else issued_dt
+                target_dt = _norm_utc_iso(iss_auth["target_valid_time"], field_name="target_valid_time")
+                win_start_dt = _norm_utc_iso(iss_auth["target_window_start"], field_name="target_window_start")
+                win_end_dt = _norm_utc_iso(iss_auth["target_window_end"], field_name="target_window_end")
+                obs_dt = _norm_utc_iso(observed_at, field_name="observed_at")
+                committed_dt = _norm_utc_iso(obs_committed_at, field_name="obs_committed_at")
+
+                if committed_dt <= issued_dt:
+                    raise RetroactiveOutcomeViolation(
+                        f"Observation committed at {committed_dt.isoformat()} is not strictly after issuance {issued_dt.isoformat()}"
+                    )
+                if obs_dt <= issued_dt:
+                    raise CausalIssuanceViolation(
+                        f"Observation acquisition {obs_dt.isoformat()} is not strictly after issuance {issued_dt.isoformat()}"
+                    )
+                if obs_dt < win_start_dt or obs_dt > win_end_dt:
+                    raise CausalIssuanceViolation(
+                        f"Observation {obs_dt.isoformat()} falls outside target window [{win_start_dt.isoformat()}, {win_end_dt.isoformat()}]"
+                    )
+
+                pred_entry = (iss_auth.get("predicted_channels") or {}).get(ch_key)
+                if not isinstance(pred_entry, Mapping):
+                    raise ProspectiveLedgerError(f"Issuance {forecast_id} has no forecast for channel {ch_key!r}")
+
+                self._validate_persistence_baseline_causality(
+                    {ch_key: pred_entry}, issued_dt=issued_dt, k_dt=k_iss_dt
                 )
 
-        y_pers = _finite_float_or_none(pred_entry.get("y_pers"))
-        y_clim = _finite_float_or_none(pred_entry.get("y_clim"))
-        err = y_pred - y_obs_f
-        sq_err = err * err
-        pers_sq_err = ((y_pers - y_obs_f) ** 2) if y_pers is not None else None
-        clim_sq_err = ((y_clim - y_obs_f) ** 2) if y_clim is not None else None
-        sig_eff = max(1e-4, sigma)
-        abs_z = abs(err) / sig_eff
-        crps = _gaussian_crps(y_obs_f, y_pred, sig_eff)
-        actual_lead_days = round((obs_dt - issued_dt).total_seconds() / 86400.0, 4)
-        window_offset_days = round((obs_dt - target_dt).total_seconds() / 86400.0, 4)
+                y_pred, sigma, sigma_source = self._resolve_prediction_distribution(
+                    pred_entry, forecast_id=str(forecast_id), channel=ch_key, prediction_source=str(prediction_source),
+                )
+                y_obs_f = float(y_obs)
+                if not math.isfinite(y_obs_f):
+                    raise ProspectiveLedgerError("y_obs must be finite")
 
-        prev_scr = chain_state["score_head_sha256"] or self.GENESIS_HASH
-        scored_iso = (_norm_utc_iso(scored_at, field_name="scored_at") if scored_at else datetime.now(timezone.utc)).isoformat()
-        score_id = hashlib.sha256(f"{forecast_id}:{ch_key}:{iss['record_sha256']}".encode("utf-8")).hexdigest()[:24]
-        body = {
-            "score_schema_version": "asmae_prospective_score_v3",
-            "score_id": f"pscore_{score_id}",
-            "forecast_id": str(forecast_id),
-            "issuance_record_sha256": str(iss["record_sha256"]),
-            "plot_id": scope.plot_id,
-            "tenant_id": scope.tenant_id,
-            "channel": ch_key,
-            "observed_at": obs_dt.isoformat(),
-            "obs_committed_at": committed_dt.isoformat(),
-            "observation_content_hash": str(observation_content_hash or ""),
-            "y_obs": round(y_obs_f, 6),
-            "y_pred": round(y_pred, 6),
-            "pred_sigma": round(sig_eff, 6),
-            "distribution_sigma_source": sigma_source,
-            "y_pers": round(y_pers, 6) if y_pers is not None else None,
-            "y_clim": round(y_clim, 6) if y_clim is not None else None,
-            "error": round(err, 6),
-            "abs_error": round(abs(err), 6),
-            "squared_error": round(sq_err, 8),
-            "persistence_squared_error": round(pers_sq_err, 8) if pers_sq_err is not None else None,
-            "clim_squared_error": round(clim_sq_err, 8) if clim_sq_err is not None else None,
-            "abs_z": round(abs_z, 6),
-            "within_1sigma": bool(abs_z <= 1.0),
-            "within_2sigma": bool(abs_z <= 2.0),
-            "crps": round(crps, 6),
-            "scored_at": scored_iso,
-            "worldline_verified": bool(worldline_verified),
-            "verification_mode": str(verification_mode),
-            "prediction_source": str(prediction_source),
-            "matched_observation_event_id": matched_observation_event_id,
-            "matched_observation_event_hash": matched_observation_event_hash,
-            "matched_scene_id": matched_scene_id,
-            "observation_source": observation_source,
-            "observation_resolution_m": float(observation_resolution_m) if observation_resolution_m is not None else None,
-            "observation_spatial_support": observation_spatial_support,
-            "actual_lead_days": actual_lead_days,
-            "window_offset_days": window_offset_days,
-            "issuance_cycle_id": iss.get("issuance_cycle_id") or f"{scope.plot_id}_{issued_dt.date().isoformat()}",
-            "spatial_verification": spatial_verification,
-            "prev_score_sha256": prev_scr,
-        }
-        scr_sha = _sha256_payload(body)
-        receipt = ProspectiveScoreReceipt(**body, score_sha256=scr_sha)
-        self._commit_sqlite_score(scope=scope, receipt=receipt)
-        self._append_jsonl_durable(
+                ch_spec = _CHANNEL_PHYSICAL_UNITS.get(ch_key)
+                if ch_spec is not None:
+                    _, lo_b, hi_b = ch_spec
+                    if y_obs_f < lo_b - 1e-6 or y_obs_f > hi_b + 1e-6:
+                        raise ObservationQualificationError(
+                            f"Observed value {y_obs_f} for channel {ch_key!r} violates physical range [{lo_b}, {hi_b}]"
+                        )
+
+                y_pers = _finite_float_or_none(pred_entry.get("y_pers"))
+                y_clim = _finite_float_or_none(pred_entry.get("y_clim"))
+                err = y_pred - y_obs_f
+                sq_err = err * err
+                pers_sq_err = ((y_pers - y_obs_f) ** 2) if y_pers is not None else None
+                clim_sq_err = ((y_clim - y_obs_f) ** 2) if y_clim is not None else None
+                sig_eff = max(1e-4, sigma)
+                abs_z = abs(err) / sig_eff
+                crps = _gaussian_crps(y_obs_f, y_pred, sig_eff)
+                actual_lead_days = round((obs_dt - issued_dt).total_seconds() / 86400.0, 4)
+                window_offset_days = round((obs_dt - target_dt).total_seconds() / 86400.0, 4)
+
+                scr_head_row = conn.execute(
+                    "SELECT seq, score_sha256 FROM scores ORDER BY seq DESC LIMIT 1"
+                ).fetchone()
+                scr_count_before = int(conn.execute("SELECT COUNT(*) FROM scores").fetchone()[0])
+                iss_head_row = conn.execute(
+                    "SELECT seq, record_sha256 FROM issuances ORDER BY seq DESC LIMIT 1"
+                ).fetchone()
+                iss_count_now = int(conn.execute("SELECT COUNT(*) FROM issuances").fetchone()[0])
+
+                prev_scr = str(scr_head_row["score_sha256"]) if scr_head_row is not None else self.GENESIS_HASH
+                iss_head_sha = str(iss_head_row["record_sha256"]) if iss_head_row is not None else None
+
+                scored_iso = (
+                    _norm_utc_iso(scored_at, field_name="scored_at") if scored_at else datetime.now(timezone.utc)
+                ).isoformat()
+                score_id = hashlib.sha256(f"{forecast_id}:{ch_key}:{auth_iss_sha}".encode("utf-8")).hexdigest()[:24]
+                body = {
+                    "score_schema_version": "asmae_prospective_score_v3",
+                    "score_id": f"pscore_{score_id}",
+                    "forecast_id": str(forecast_id),
+                    "issuance_record_sha256": auth_iss_sha,
+                    "plot_id": scope.plot_id,
+                    "tenant_id": scope.tenant_id,
+                    "channel": ch_key,
+                    "observed_at": obs_dt.isoformat(),
+                    "obs_committed_at": committed_dt.isoformat(),
+                    "observation_content_hash": str(observation_content_hash or ""),
+                    "y_obs": round(y_obs_f, 6),
+                    "y_pred": round(y_pred, 6),
+                    "pred_sigma": round(sig_eff, 6),
+                    "distribution_sigma_source": sigma_source,
+                    "y_pers": round(y_pers, 6) if y_pers is not None else None,
+                    "y_clim": round(y_clim, 6) if y_clim is not None else None,
+                    "baseline_frozen_at_issuance": bool(y_pers is not None),
+                    "error": round(err, 6),
+                    "abs_error": round(abs(err), 6),
+                    "squared_error": round(sq_err, 8),
+                    "persistence_squared_error": round(pers_sq_err, 8) if pers_sq_err is not None else None,
+                    "clim_squared_error": round(clim_sq_err, 8) if clim_sq_err is not None else None,
+                    "abs_z": round(abs_z, 6),
+                    "within_1sigma": bool(abs_z <= 1.0),
+                    "within_2sigma": bool(abs_z <= 2.0),
+                    "crps": round(crps, 6),
+                    "scored_at": scored_iso,
+                    "worldline_verified": bool(worldline_verified),
+                    "verification_mode": str(verification_mode),
+                    "prediction_source": str(prediction_source),
+                    "matched_observation_event_id": matched_observation_event_id,
+                    "matched_observation_event_hash": matched_observation_event_hash,
+                    "matched_scene_id": matched_scene_id,
+                    "observation_source": observation_source,
+                    "observation_resolution_m": float(observation_resolution_m) if observation_resolution_m is not None else None,
+                    "observation_spatial_support": observation_spatial_support,
+                    "actual_lead_days": actual_lead_days,
+                    "window_offset_days": window_offset_days,
+                    "issuance_cycle_id": iss_auth.get("issuance_cycle_id") or f"{scope.plot_id}_{issued_dt.date().isoformat()}",
+                    "spatial_verification": spatial_verification,
+                    "prev_score_sha256": prev_scr,
+                }
+                scr_sha = _sha256_payload(body)
+                receipt = ProspectiveScoreReceipt(**body, score_sha256=scr_sha)
+                canon = _canonical_json(receipt.to_dict())
+
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO scores (
+                            score_id, forecast_id, channel, issuance_record_sha256,
+                            prev_score_sha256, score_sha256, payload_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            receipt.score_id,
+                            receipt.forecast_id,
+                            receipt.channel,
+                            receipt.issuance_record_sha256,
+                            receipt.prev_score_sha256,
+                            receipt.score_sha256,
+                            canon,
+                        ),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    if "forecast_id" in str(exc) or "score_id" in str(exc):
+                        raise ImmutableScoreError(
+                            f"forecast_already_scored_immutable:{forecast_id}:{ch_key}"
+                        ) from exc
+                    raise IntegrityTamperError(
+                        f"score_chain_fork_or_integrity_violation:{forecast_id}:{ch_key}:{exc}"
+                    ) from exc
+
+                _atomic_write_text(
+                    wal_path,
+                    _canonical_json({
+                        "target": target_path.name,
+                        "record_hash": scr_sha,
+                        "started_at": datetime.now(timezone.utc).isoformat(),
+                    }),
+                )
+                wal_written = True
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                if wal_written:
+                    wal_path.unlink(missing_ok=True)
+                raise
+
+        self._sync_committed_jsonl_and_anchor(
             scope=scope,
-            target_path=self._scores_path(scope),
-            row=receipt.to_dict(),
-            issuance_count=int(chain_state["issuance_count"]),
-            issuance_head_sha256=chain_state["issuance_head_sha256"],
-            score_count=len(existing_scores) + 1,
+            target_path=target_path,
+            canon_row_json=canon,
+            issuance_count=iss_count_now,
+            issuance_head_sha256=iss_head_sha,
+            score_count=scr_count_before + 1,
             score_head_sha256=scr_sha,
         )
         return receipt
@@ -1663,7 +2176,15 @@ class ProspectiveForecastLedger:
         if not obs_hash or obs_hash in {"hash_mock", "mock"}:
             return None, "missing_or_mock_observation_content_hash"
 
-        obs_res = _finite_float_or_none(oq.get("raw_resolution_m")) or (10.0 if "s2" in source_raw or "sentinel2" in source_raw else 20.0)
+        raw_res = _finite_float_or_none(oq.get("raw_resolution_m"))
+        if "s2" in source_raw or "sentinel2" in source_raw:
+            base_res = raw_res if raw_res is not None else 10.0
+            obs_res = max(base_res, 20.0) if ch_key in {"ndmi", "ndre"} else base_res
+        elif "s1" in source_raw or "sentinel1" in source_raw:
+            base_res = raw_res if raw_res is not None else 20.0
+            obs_res = max(base_res, 20.0)
+        else:
+            obs_res = raw_res if raw_res is not None else 20.0
         return {
             "event_id": str(event.get("event_id") or ""),
             "event_hash": str(event.get("event_hash") or ""),
@@ -2152,7 +2673,7 @@ class ProspectiveForecastLedger:
             geometry_hash=geometry_hash,
             allow_legacy_readonly=True,
         )
-        if scope.is_legacy:
+        if scope.is_legacy or not scope.scope_dir.exists():
             chain_info = self._verify_chain_unlocked(scope)
         else:
             with _LedgerProcessLock(self._lock_path(scope)):
@@ -2373,7 +2894,7 @@ def summarize_cohort_prospective_ledger(
             geometry_hash=str(ghash) if ghash else None,
             allow_legacy_readonly=True,
         )
-        if scope.is_legacy:
+        if scope.is_legacy or not scope.scope_dir.exists():
             p_rows = ledger._verify_chain_unlocked(scope)["scores"]
         else:
             with _LedgerProcessLock(ledger._lock_path(scope)):

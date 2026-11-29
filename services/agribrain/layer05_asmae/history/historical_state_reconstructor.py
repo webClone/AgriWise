@@ -929,9 +929,10 @@ def _resolve_safe_dir(
                 return cand
 
     cache_key = str(plot_dir.resolve()) if plot_dir.exists() else str(plot_dir)
+    cur_dir_count = sum(1 for p in plot_dir.iterdir() if p.is_dir()) if plot_dir.is_dir() else 0
     idx = _SAFE_DIR_CACHE.get(cache_key)
-    if idx is None or len(idx) == 0:
-        idx = {}
+    if idx is None or len(idx) == 0 or idx.get("__dir_count__") != cur_dir_count:
+        idx = {"__dir_count__": cur_dir_count}
         if plot_dir.is_dir():
             for sd in sorted(plot_dir.iterdir()):
                 mp = sd / "metadata.json"
@@ -2067,6 +2068,227 @@ class HistoricalStateReconstructor:
                 },
             })
         return surfaces
+
+    @staticmethod
+    def _build_spatial_forecast_surfaces_and_channel_grids(
+        *,
+        surfaces_T: Sequence[Dict[str, Any]],
+        canonical_grid: Optional[Dict[str, Any]],
+        means_T: Dict[str, float],
+        stds_T: Dict[str, float],
+        fc_means: Dict[str, float],
+        fc_stds: Dict[str, float],
+        fc_preds: Dict[str, Dict[str, Any]],
+        frozen_channels: Dict[str, Dict[str, Any]],
+        horizon_days: int,
+        issued_iso: str,
+        knowledge_cutoff_iso: str,
+        target_valid_iso: str,
+    ) -> List[Dict[str, Any]]:
+        """Propagate causal spatial state anomalies + uncertainty forward to target_valid_iso and derive channel grids."""
+        if not surfaces_T or canonical_grid is None:
+            return []
+        H_g = int(canonical_grid["height"])
+        W_g = int(canonical_grid["width"])
+        inside_g = np.asarray(canonical_grid["inside_mask"], dtype=bool)
+        if inside_g.shape != (H_g, W_g) or not np.any(inside_g):
+            return []
+
+        surface_to_state = {
+            "ASMAE_VIGOR": "vigor",
+            "ASMAE_CANOPY_WATER": "canopy_water",
+            "ASMAE_ROOT_ZONE_WATER": "root_zone_water",
+            "ASMAE_LAI": "lai",
+            "ASMAE_STRUCTURE": "structure",
+            "ASMAE_SURFACE_WETNESS_EVENT": "surface_wetness_event",
+            "ASMAE_BARE_SOIL": "bare_soil_fraction",
+            "ASMAE_CHLOROPHYLL": "chlorophyll",
+            "ASMAE_PHENOLOGY_PROGRESS": "phenology_progress",
+            "ASMAE_STRESS_MEMORY": "stress_memory",
+        }
+        key_forecast_surface_types = {
+            "ASMAE_VIGOR",
+            "ASMAE_CANOPY_WATER",
+            "ASMAE_ROOT_ZONE_WATER",
+            "ASMAE_LAI",
+            "ASMAE_STRUCTURE",
+            "ASMAE_SURFACE_WETNESS_EVENT",
+        }
+        state_units = {d.canonical_name: d.units for d in STATE_DESCRIPTORS}
+        damp = math.exp(-float(horizon_days) / 45.0)
+
+        fc_state_grids: Dict[str, np.ndarray] = {}
+        fc_state_unc_grids: Dict[str, np.ndarray] = {}
+        spatial_forecast_surfaces: List[Dict[str, Any]] = []
+
+        for s_T in surfaces_T:
+            stype = str(s_T.get("surface_type") or "")
+            s_key = surface_to_state.get(stype)
+            if s_key is None or s_key not in STATE_BOUNDS:
+                continue
+            arr_T = np.asarray(s_T.get("values"), dtype=np.float64)
+            unc_T = np.asarray(s_T.get("uncertainty"), dtype=np.float64)
+            if arr_T.shape != (H_g, W_g):
+                continue
+            valid_px = inside_g & np.isfinite(arr_T)
+            if not np.any(valid_px):
+                continue
+
+            base_mean_T = float(np.mean(arr_T[valid_px]))
+            anom_T = arr_T[valid_px] - base_mean_T
+            fc_mean_s = float(fc_means.get(s_key, means_T.get(s_key, base_mean_T)))
+            lo_s, hi_s = STATE_BOUNDS[s_key]
+            fc_vals_px = np.clip(fc_mean_s + damp * anom_T, lo_s, hi_s)
+            if fc_vals_px.size > 0:
+                fc_vals_px = np.clip(fc_vals_px + (fc_mean_s - float(np.mean(fc_vals_px))), lo_s, hi_s)
+
+            std_T_s = max(1e-4, float(stds_T.get(s_key, 0.05)))
+            std_fc_s = max(1e-4, float(fc_stds.get(s_key, std_T_s)))
+            if unc_T.shape == (H_g, W_g):
+                raw_u = unc_T[valid_px]
+                unc_px_T = np.where(np.isfinite(raw_u), np.maximum(1e-4, raw_u), std_T_s)
+            else:
+                unc_px_T = np.full(fc_vals_px.shape, std_T_s, dtype=np.float64)
+
+            span_s = max(0.25, hi_s - lo_s)
+            lead_process_var = ((0.025 * span_s) ** 2) * (float(horizon_days) / 14.0)
+            ens_delta_var = max(0.0, std_fc_s * std_fc_s - std_T_s * std_T_s)
+            ratio_scale = max(1.0, min(2.5, std_fc_s / std_T_s))
+            med_unc = max(1e-4, float(np.median(unc_px_T)))
+            local_weight = np.clip(unc_px_T / med_unc, 0.75, 1.75)
+            fc_var_px = (unc_px_T * ratio_scale) ** 2 + (0.35 * ens_delta_var + lead_process_var) * (local_weight ** 2)
+            fc_unc_px = np.minimum(0.48 * span_s, np.sqrt(np.maximum(1e-8, fc_var_px)))
+
+            fc_arr = np.full((H_g, W_g), np.nan, dtype=np.float64)
+            fc_unc_arr = np.full((H_g, W_g), np.nan, dtype=np.float64)
+            fc_arr[valid_px] = fc_vals_px
+            fc_unc_arr[valid_px] = fc_unc_px
+            fc_state_grids[s_key] = fc_arr
+            fc_state_unc_grids[s_key] = fc_unc_arr
+
+            if stype in key_forecast_surface_types:
+                values_list = [
+                    [round(float(fc_arr[r, c]), 4) if bool(valid_px[r, c]) else None for c in range(W_g)]
+                    for r in range(H_g)
+                ]
+                unc_list = [
+                    [round(float(fc_unc_arr[r, c]), 4) if bool(valid_px[r, c]) else None for c in range(W_g)]
+                    for r in range(H_g)
+                ]
+                spatial_forecast_surfaces.append({
+                    "surface_id": f"fc_h{int(horizon_days)}_{stype.lower()}",
+                    "type": stype,
+                    "surface_type": stype,
+                    "state_key": s_key,
+                    "horizon_days": int(horizon_days),
+                    "issued_at": issued_iso,
+                    "knowledge_cutoff_K": knowledge_cutoff_iso,
+                    "target_valid_time": target_valid_iso,
+                    "values": values_list,
+                    "uncertainty": unc_list,
+                    "local_resolution_map_m": s_T.get("local_resolution_map_m"),
+                    "effective_resolution_m": s_T.get("effective_resolution_m"),
+                    "resolution_m": s_T.get("resolution_m"),
+                    "bounds": s_T.get("bounds"),
+                    "min": round(float(np.min(fc_vals_px)), 4),
+                    "max": round(float(np.max(fc_vals_px)), 4),
+                    "mean": round(float(np.mean(fc_vals_px)), 4),
+                    "sigma_mean": round(float(np.mean(fc_unc_px)), 4),
+                    "unit": state_units.get(s_key, "dimensionless"),
+                    "can_render_pixels": True,
+                    "diagnostic_only": True,
+                    "epistemic_tag": "causal_forward_forecast_diagnostic",
+                })
+
+        def _state_px(name: str) -> np.ndarray:
+            if name in fc_state_grids:
+                arr_s = fc_state_grids[name][inside_g]
+                fallback = float(fc_means.get(name, means_T.get(name, 0.25)))
+                return np.where(np.isfinite(arr_s), arr_s, fallback)
+            return np.full(int(np.sum(inside_g)), float(fc_means.get(name, means_T.get(name, 0.25))), dtype=np.float64)
+
+        def _unc_px(name: str) -> np.ndarray:
+            if name in fc_state_unc_grids:
+                arr_u = fc_state_unc_grids[name][inside_g]
+                fallback_u = max(1e-4, float(fc_stds.get(name, stds_T.get(name, 0.05))))
+                return np.where(np.isfinite(arr_u), arr_u, fallback_u)
+            return np.full(
+                int(np.sum(inside_g)),
+                max(1e-4, float(fc_stds.get(name, stds_T.get(name, 0.05)))),
+                dtype=np.float64,
+            )
+
+        ch_support = {
+            "ndvi": ("vigor" in fc_state_grids) or ("lai" in fc_state_grids),
+            "ndmi": ("canopy_water" in fc_state_grids) or ("root_zone_water" in fc_state_grids),
+            "sar_vv": any(k in fc_state_grids for k in ("structure", "surface_wetness_event", "root_zone_water")),
+            "sar_vh": any(k in fc_state_grids for k in ("structure", "surface_wetness_event")),
+        }
+
+        for ch, supported in ch_support.items():
+            if not supported or ch not in frozen_channels:
+                continue
+            if ch == "ndvi":
+                vig = _state_px("vigor")
+                lai = _state_px("lai")
+                bare = _state_px("bare_soil_fraction")
+                raw_px = np.clip(0.7 * vig + 0.2 * np.minimum(lai / 5.0, 1.0) - 0.3 * bare + 0.1, -1.0, 1.0)
+                var_px = (
+                    (0.7 * _unc_px("vigor")) ** 2
+                    + (0.04 * _unc_px("lai")) ** 2
+                    + (0.3 * _unc_px("bare_soil_fraction")) ** 2
+                )
+            elif ch == "ndmi":
+                cw = _state_px("canopy_water")
+                lai = _state_px("lai")
+                raw_px = np.clip(0.6 * cw + 0.2 * np.minimum(lai / 5.0, 1.0) + 0.05, -1.0, 1.0)
+                var_px = (0.6 * _unc_px("canopy_water")) ** 2 + (0.04 * _unc_px("lai")) ** 2
+            elif ch == "sar_vv":
+                st_v = _state_px("structure")
+                sw_v = _state_px("surface_wetness_event")
+                rz_v = _state_px("root_zone_water")
+                ba_v = _state_px("bare_soil_fraction")
+                raw_px = np.clip(0.35 * st_v + 0.25 * sw_v + 0.20 * rz_v + 0.10 * ba_v + 0.05, 0.0, 1.0)
+                var_px = (
+                    (0.35 * _unc_px("structure")) ** 2
+                    + (0.25 * _unc_px("surface_wetness_event")) ** 2
+                    + (0.20 * _unc_px("root_zone_water")) ** 2
+                    + (0.10 * _unc_px("bare_soil_fraction")) ** 2
+                )
+            else:  # sar_vh
+                st_v = _state_px("structure")
+                sw_v = _state_px("surface_wetness_event")
+                raw_px = np.clip(0.60 * st_v + 0.20 * sw_v + 0.10, 0.0, 1.0)
+                var_px = (0.60 * _unc_px("structure")) ** 2 + (0.20 * _unc_px("surface_wetness_event")) ** 2
+
+            lo_b, hi_b = _CHANNEL_BOUNDS.get(ch, (-1.0, 1.0))
+            y_cal = float(frozen_channels[ch]["mean"])
+            sigma_cal = max(1e-4, float(frozen_channels[ch]["sigma"]))
+            slope_c = max(0.20, float((fc_preds.get(ch) or {}).get("slope_applied", 1.0) or 1.0))
+
+            anom_ch = slope_c * (raw_px - float(np.mean(raw_px)))
+            cal_px = np.clip(y_cal + anom_ch, lo_b, hi_b)
+            if cal_px.size > 0:
+                cal_px = np.clip(cal_px + (y_cal - float(np.mean(cal_px))), lo_b, hi_b)
+
+            mean_var_px = max(1e-8, float(np.mean(var_px)))
+            sig_px = np.maximum(1e-4, sigma_cal * np.sqrt(0.5 + 0.5 * (var_px / mean_var_px)))
+
+            ch_grid = np.full((H_g, W_g), np.nan, dtype=np.float64)
+            ch_sig_grid = np.full((H_g, W_g), np.nan, dtype=np.float64)
+            ch_grid[inside_g] = cal_px
+            ch_sig_grid[inside_g] = sig_px
+
+            frozen_channels[ch]["spatial_grid"] = [
+                [round(float(ch_grid[r, c]), 4) if bool(inside_g[r, c]) and math.isfinite(float(ch_grid[r, c])) else None for c in range(W_g)]
+                for r in range(H_g)
+            ]
+            frozen_channels[ch]["spatial_sigma_grid"] = [
+                [round(float(ch_sig_grid[r, c]), 4) if bool(inside_g[r, c]) and math.isfinite(float(ch_sig_grid[r, c])) else None for c in range(W_g)]
+                for r in range(H_g)
+            ]
+
+        return spatial_forecast_surfaces
 
     def reconstruct(
         self,
@@ -3634,7 +3856,7 @@ class HistoricalStateReconstructor:
         surf_res_by_ch = {}
         if has_spatial_obs and canonical_grid is not None:
             can_res = float(canonical_grid.get("resolution_m", 10.0) or 10.0)
-            surf_res_by_ch = {"ndvi": can_res, "ndmi": 20.0, "ndre": 20.0, "sar_vv": 30.0, "sar_vh": 30.0}
+            surf_res_by_ch = {"ndvi": can_res, "ndmi": 20.0, "ndre": 20.0, "sar_vv": 20.0, "sar_vh": 20.0}
 
         # Causal multi-horizon forward forecast issued at T using strict D-1 issuance weather + dynamic crop horizon context (known <= min(T, K))
         sorted_horizons = sorted({int(h) for h in forecast_horizons_days if int(h) > 0})
@@ -3735,6 +3957,20 @@ class HistoricalStateReconstructor:
                     },
                     "effective_resolution_m": surf_res_by_ch.get(ch),
                 }
+            spatial_fc_surfaces = self._build_spatial_forecast_surfaces_and_channel_grids(
+                surfaces_T=surfaces_T,
+                canonical_grid=canonical_grid,
+                means_T=means_T,
+                stds_T=stds_T,
+                fc_means=fc_means,
+                fc_stds=fc_stds,
+                fc_preds=fc_preds,
+                frozen_channels=frozen_channels,
+                horizon_days=int(h_days),
+                issued_iso=t_dt.isoformat(),
+                knowledge_cutoff_iso=k_dt.isoformat(),
+                target_valid_iso=target_fc_dt.isoformat(),
+            )
             issue_day_iso = t_dt.date().isoformat()
             target_day_iso = target_fc_dt.date().isoformat()
             forcing_series = {
@@ -3779,6 +4015,7 @@ class HistoricalStateReconstructor:
                 "predicted_states": {k: fc_means[k] for k in ("vigor", "lai", "canopy_water", "root_zone_water", "stress_memory")},
                 "predicted_state_stds": {k: fc_stds[k] for k in ("vigor", "lai", "canopy_water", "root_zone_water", "stress_memory")},
                 "predicted_channels": frozen_channels,
+                "spatial_forecast_surfaces": spatial_fc_surfaces,
             })
 
         q_hashes_T = _compute_causal_input_lineage_hashes(

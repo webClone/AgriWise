@@ -75,3 +75,9 @@ export function formatDisplayIdentityToken(
   plotId: string,
   activeSurfaceKey: string,
 ): string;
+
+export function stepHistoricalPlaybackDate(
+  availableDates: string[],
+  currentDate: string | null | undefined,
+  direction: "first" | "prev" | "next" | "last",
+): string | null;

@@ -15,21 +15,32 @@ import numpy as np
 import pytest
 from scipy import sparse
 
+import services.agribrain.layer05_asmae.assimilation.filter as filter_mod
 from services.agribrain.layer05_asmae.assimilation.filter import (
+    ENKF_NODE_BATCH_SIZE,
+    _batch_scalar_etkf_target_update,
     _forecast_elapsed_interval,
     _predict_observation_array,
     _proxy_update_single_obs,
+    benchmark_enkf_scaling,
     blend_learning_memory,
     clamp_ensemble,
     compute_ensemble_statistics,
     forecast_step,
     initialize_ensemble,
     run_enkf,
+    select_ensemble_size,
     update_step_ht,
     update_step_proxy,
 )
 from services.agribrain.layer05_asmae.bma.posterior import run_bma
 from services.agribrain.layer05_asmae.config import (
+    ENSEMBLE_SIZE_CERTIFICATION,
+    ENSEMBLE_SIZE_LARGE_PLOT,
+    ENSEMBLE_SIZE_OFFLINE,
+    ENSEMBLE_SIZE_SHADOW,
+    ENSEMBLE_SIZE_STANDARD,
+    LARGE_PLOT_MICROZONE_THRESHOLD,
     N_STATES,
     STATE_BOUNDS,
     STATE_NAMES,
@@ -645,3 +656,187 @@ def test_large_grid_proxy_forecast_performance_and_memory_bounds():
     # Vectorized pipeline should finish well within 5s and stay under 250 MB peak Python+NumPy heap
     assert elapsed < 5.0, f"Vectorized 10k-node step took too long: {elapsed:.2f}s"
     assert peak_bytes < 250 * 1024 * 1024, f"Peak memory too high: {peak_bytes / (1024*1024):.1f} MB"
+
+
+def _make_block_stencil_op(scene: SimpleNamespace, node_ids: list[str], n_rows: int, n_cols: int) -> SimpleNamespace:
+    """Build a row-normalized 2D local block/stencil H_t operator over (n_rows, n_cols)."""
+    n = n_rows * n_cols
+    diag_main = np.full(n, 0.70, dtype=float)
+    diag_right = np.full(n - 1, 0.15, dtype=float)
+    # Zero wrap-around across row boundaries
+    diag_right[np.arange(1, n) % n_cols == 0] = 0.0
+    diag_down = np.full(n - n_cols, 0.15, dtype=float)
+    h_raw = sparse.diags(
+        [diag_main, diag_right, diag_down],
+        offsets=[0, 1, n_cols],
+        shape=(n, n),
+        format="csr",
+        dtype=float,
+    )
+    row_sums = np.asarray(h_raw.sum(axis=1)).reshape(-1)
+    inv_rows = sparse.diags(1.0 / np.maximum(row_sums, 1e-12), format="csr")
+    h_norm = (inv_rows @ h_raw).tocsr()
+    return SimpleNamespace(
+        scene_id=scene.scene_id,
+        source_crs=scene.crs,
+        valid_support_hash=scene.valid_support_hash,
+        target_resolution_m=10,
+        H_matrix=h_norm,
+        node_ids=node_ids,
+        registration_uncertainty_m=0.0,
+    )
+
+
+def test_chunked_vs_unchunked_large_grid_ht_and_proxy_equivalence_and_memory(monkeypatch):
+    assert ENKF_NODE_BATCH_SIZE == 8192
+
+    # 1. 100 x 100 = 10,000 nodes (> 8192): full update_step_ht (identity + block H_t) & update_step_proxy
+    n_rows, n_cols = 100, 100
+    n_nodes = n_rows * n_cols
+    n_ens = 24
+    node_ids = [f"mz_{r:03d}_{c:03d}" for r in range(n_rows) for c in range(n_cols)]
+    t0 = datetime(2026, 7, 1, 10, 0, tzinfo=timezone.utc)
+    scene = _make_s2_scene("s2_chunk_10k", t0, n_rows, n_cols, ndvi_base=0.64, include_extra_bands=True)
+    op_identity = _make_identity_op(scene, node_ids)
+    op_block = _make_block_stencil_op(scene, node_ids, n_rows, n_cols)
+
+    base_arr, _ = initialize_ensemble(node_ids, n_ens, {}, {}, random.Random(404), return_array=True)
+
+    # Measure peak memory on chunked H_t block update + proxy update over 10,000 nodes
+    tracemalloc.start()
+    ht_chunked_id, rep_id_chunked = update_step_ht(
+        base_arr.copy(), scene, op_identity, random.Random(501), node_ids=node_ids,
+    )
+    ht_chunked_blk, rep_blk_chunked = update_step_ht(
+        base_arr.copy(), scene, op_block, random.Random(502), node_ids=node_ids,
+    )
+    px_chunked, rep_px_chunked = update_step_proxy(
+        base_arr.copy(), scene, None, random.Random(503), node_ids=node_ids,
+    )
+    _, peak_10k_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert peak_10k_bytes < 250 * 1024 * 1024, (
+        f"10k-node chunked H_t + proxy peak memory exceeded 250 MB: {peak_10k_bytes / (1024 * 1024):.1f} MB"
+    )
+    assert any(r.get("update_applied") is True for r in rep_id_chunked)
+    assert any(r.get("update_applied") is True for r in rep_blk_chunked)
+    assert any(r.get("update_applied") is True for r in rep_px_chunked)
+
+    # Compare against unchunked execution (batch_size = 100_000) and fine-chunked (batch_size = 2048)
+    monkeypatch.setattr(filter_mod, "ENKF_NODE_BATCH_SIZE", 100_000)
+    ht_unchunked_id, _ = update_step_ht(
+        base_arr.copy(), scene, op_identity, random.Random(501), node_ids=node_ids,
+    )
+    ht_unchunked_blk, _ = update_step_ht(
+        base_arr.copy(), scene, op_block, random.Random(502), node_ids=node_ids,
+    )
+    px_unchunked, _ = update_step_proxy(
+        base_arr.copy(), scene, None, random.Random(503), node_ids=node_ids,
+    )
+
+    monkeypatch.setattr(filter_mod, "ENKF_NODE_BATCH_SIZE", 2048)
+    ht_fine_blk, _ = update_step_ht(
+        base_arr.copy(), scene, op_block, random.Random(502), node_ids=node_ids,
+    )
+    px_fine, _ = update_step_proxy(
+        base_arr.copy(), scene, None, random.Random(503), node_ids=node_ids,
+    )
+
+    assert np.max(np.abs(ht_chunked_id - ht_unchunked_id)) < 1e-12
+    assert np.max(np.abs(ht_chunked_blk - ht_unchunked_blk)) < 1e-12
+    assert np.max(np.abs(ht_fine_blk - ht_unchunked_blk)) < 1e-12
+    assert np.max(np.abs(px_chunked - px_unchunked)) < 1e-12
+    assert np.max(np.abs(px_fine - px_unchunked)) < 1e-12
+
+    # 2. Direct kernel verification on n_nodes = 16,384 (multi-chunk >= 16,384 regime)
+    monkeypatch.setattr(filter_mod, "ENKF_NODE_BATCH_SIZE", 8192)
+    n_large = 16384
+    large_ids = [f"mz_{i:05d}" for i in range(n_large)]
+    large_arr, _ = initialize_ensemble(large_ids, 20, {}, {}, random.Random(808), return_array=True)
+
+    tracemalloc.start()
+    preds_chunked = _predict_observation_array("ndvi", large_arr, "S2", batch_size=8192)
+    preds_unchunked = _predict_observation_array("ndvi", large_arr, "S2", batch_size=32768)
+    assert np.max(np.abs(preds_chunked - preds_unchunked)) < 1e-12
+
+    obs_vec = np.linspace(0.45, 0.75, n_large, dtype=float)
+    positions = np.arange(n_large, dtype=int)
+    etkf_chunked = _batch_scalar_etkf_target_update(
+        large_arr.copy(), large_ids, [0, 1, 7], preds_chunked, obs_vec, 0.0016, positions, batch_size=4096,
+    )
+    etkf_unchunked = _batch_scalar_etkf_target_update(
+        large_arr.copy(), large_ids, [0, 1, 7], preds_chunked, obs_vec, 0.0016, positions, batch_size=32768,
+    )
+    assert np.max(np.abs(etkf_chunked - etkf_unchunked)) < 1e-12
+
+    mapping = SimpleNamespace(sensor="S2", target_state_indices=(0, 1, 7))
+    proxy_chunked = large_arr.copy()
+    proxy_unchunked = large_arr.copy()
+    _proxy_update_single_obs(
+        proxy_chunked, large_ids, "ndvi", 0.68, mapping, 0.04, 0.0016, random.Random(0), batch_size=4096,
+    )
+    _proxy_update_single_obs(
+        proxy_unchunked, large_ids, "ndvi", 0.68, mapping, 0.04, 0.0016, random.Random(0), batch_size=32768,
+    )
+    _, peak_16k_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert np.max(np.abs(proxy_chunked - proxy_unchunked)) < 1e-12
+    assert peak_16k_bytes < 250 * 1024 * 1024
+
+
+def test_benchmark_enkf_scaling_multi_scale_matrix():
+    bench = benchmark_enkf_scaling(
+        plot_shapes=((10, 10), (32, 32), (100, 100)),
+        ensemble_sizes=(15, 30),
+        include_dict_reference_max_nodes=400,
+    )
+
+    # Result must be cleanly JSON-serializable
+    encoded = json.dumps(bench)
+    assert isinstance(encoded, str) and len(encoded) > 0
+
+    assert bench["node_batch_size"] == ENKF_NODE_BATCH_SIZE
+    assert bench["large_plot_microzone_threshold"] == LARGE_PLOT_MICROZONE_THRESHOLD
+    assert bench["include_dict_reference_max_nodes"] == 400
+
+    # Verify adaptive ensemble policy matrix across modes and plot regimes
+    adaptive = bench["adaptive_ensemble_selection"]
+    by_mode = adaptive["by_mode"]
+    assert by_mode["shadow"]["small_plot"] == ENSEMBLE_SIZE_SHADOW
+    assert by_mode["shadow"]["large_plot"] == ENSEMBLE_SIZE_LARGE_PLOT
+    assert by_mode["standard"]["small_plot"] == ENSEMBLE_SIZE_STANDARD
+    assert by_mode["standard"]["large_plot"] == ENSEMBLE_SIZE_LARGE_PLOT
+    assert by_mode["certification"]["small_plot"] == ENSEMBLE_SIZE_CERTIFICATION
+    assert by_mode["certification"]["large_plot"] == ENSEMBLE_SIZE_CERTIFICATION
+    assert by_mode["training_export"]["small_plot"] == ENSEMBLE_SIZE_OFFLINE
+    assert by_mode["training_export"]["large_plot"] == ENSEMBLE_SIZE_OFFLINE
+
+    assert adaptive["by_plot_shape"]["10x10"]["exceeds_large_plot_threshold"] is False
+    assert adaptive["by_plot_shape"]["32x32"]["exceeds_large_plot_threshold"] is False
+    assert adaptive["by_plot_shape"]["100x100"]["exceeds_large_plot_threshold"] is True
+    assert adaptive["by_plot_shape"]["100x100"]["shadow"] == select_ensemble_size("shadow", 10000)
+
+    rows = bench["benchmarks"]
+    assert len(rows) == 3 * 2 * 2  # 3 shapes x 2 ensemble sizes x 2 assimilation modes
+
+    compared_rows = [r for r in rows if r["dict_reference_compared"]]
+    assert len(compared_rows) == 4  # 10x10 x (15, 30) x (ht_per_pixel, proxy_mean_level)
+
+    for row in rows:
+        assert row["wall_time_ms"] > 0.0
+        assert 0.0 <= row["peak_heap_delta_mb"] < 250.0
+        assert row["chunked"] is (row["n_nodes"] > ENKF_NODE_BATCH_SIZE)
+        if row["n_nodes"] <= 400:
+            assert row["dict_reference_compared"] is True
+            assert row["dict_reference_wall_time_ms"] > 0.0
+            assert row["speedup_vs_dict_reference"] > 1.0, (
+                f"Expected positive speedup over dict reference, got {row}"
+            )
+            assert row["max_abs_mean_diff"] < 1e-12
+            assert row["max_abs_sigma_diff"] < 1e-12
+        else:
+            assert row["dict_reference_compared"] is False
+            assert row["max_abs_mean_diff"] is None
+            assert row["max_abs_sigma_diff"] is None

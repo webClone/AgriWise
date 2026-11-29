@@ -762,3 +762,829 @@ def test_v3b_a01_issuance_retry_and_observable_receipts():
     assert rc_fail["error_type"] == "OperationalError"
 
 
+def test_v31_single_transaction_begin_immediate_and_sqlite_unique_fork_rejection(tmp_path: Path):
+    """V3.1-B Task 1.1-1.3: Multi-thread RLock + BEGIN IMMEDIATE + UNIQUE(prev_*_sha256) prevent chain forks."""
+    import sqlite3
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import (
+        ImmutableScoreError,
+        _open_sqlite,
+    )
+
+    ledger = ProspectiveForecastLedger(tmp_path / "v31_conc_ledger", require_worldline_proof=False)
+    plot_id = "p_v31_race"
+    tenant_id = "t_v31_race"
+    farm_id = "f_v31_race"
+    geom = "geom_v31_race"
+
+    # 1. Multi-thread contention inside same process (12 threads racing on 6 forecast_ids -> 6 linear rows, 6 dupes)
+    barrier = threading.Barrier(12)
+
+    def _issue_worker(idx: int) -> str:
+        fid = f"fc_thread_{idx % 6}"
+        kw = _make_base_issuance_kwargs(
+            forecast_id=fid,
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            geometry_hash=geom,
+        )
+        kw["farm_id"] = farm_id
+        barrier.wait(timeout=10.0)
+        try:
+            ledger.record_forecast_issuance(**kw)
+            return "committed"
+        except ImmutableIssuanceError:
+            return "duplicate"
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        outcomes = list(pool.map(_issue_worker, range(12)))
+    assert outcomes.count("committed") == 6
+    assert outcomes.count("duplicate") == 6
+
+    # Multi-thread contention on score appending (12 threads racing on 6 forecast_ids -> 6 linear scores, 6 dupes)
+    score_barrier = threading.Barrier(12)
+
+    def _score_worker(idx: int) -> str:
+        fid = f"fc_thread_{idx % 6}"
+        score_barrier.wait(timeout=10.0)
+        try:
+            ledger.attach_realized_observation(
+                forecast_id=fid,
+                plot_id=plot_id,
+                tenant_id=tenant_id,
+                farm_id=farm_id,
+                geometry_hash=geom,
+                channel="ndvi",
+                observed_at="2026-11-08T12:00:00+00:00",
+                obs_committed_at="2026-11-08T18:00:00+00:00",
+                observation_content_hash=f"{idx:064x}",
+                y_obs=0.60,
+            )
+            return "scored"
+        except ImmutableScoreError:
+            return "duplicate_score"
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        score_outcomes = list(pool.map(_score_worker, range(12)))
+    assert score_outcomes.count("scored") == 6
+    assert score_outcomes.count("duplicate_score") == 6
+
+    verified = ledger.verify_chain_integrity(
+        plot_id=plot_id, tenant_id=tenant_id, farm_id=farm_id, geometry_hash=geom
+    )
+    assert verified["chain_valid"] is True
+    assert verified["sqlite_verified"] is True
+    assert verified["anchor_verified"] is True
+    assert verified["issuance_count"] == 6
+    assert verified["score_count"] == 6
+
+    # 2. Direct SQLite connection race bypassing process lock: UNIQUE(prev_record_sha256) & UNIQUE(prev_score_sha256)
+    scope = ledger._resolve_scope(plot_id=plot_id, tenant_id=tenant_id, farm_id=farm_id, geometry_hash=geom)
+    db_path = ledger._sqlite_path(scope)
+    with _open_sqlite(db_path) as conn1, _open_sqlite(db_path) as conn2:
+        indexes = {
+            row[1]
+            for tbl in ("issuances", "scores")
+            for row in conn1.execute(f"PRAGMA index_list({tbl})").fetchall()
+        }
+        assert "idx_issuances_prev_record_sha256" in indexes
+        assert "idx_scores_prev_score_sha256" in indexes
+
+        iss_head = str(
+            conn1.execute("SELECT record_sha256 FROM issuances ORDER BY seq DESC LIMIT 1").fetchone()[0]
+        )
+        scr_head = str(
+            conn1.execute("SELECT score_sha256 FROM scores ORDER BY seq DESC LIMIT 1").fetchone()[0]
+        )
+
+        # Simulate two raw writers attempting to fork from the exact same prev_record_sha256 inside separate transactions
+        conn1.execute("BEGIN IMMEDIATE;")
+        conn1.execute(
+            """
+            INSERT INTO issuances (
+                forecast_id, plot_id, tenant_id, farm_id, geometry_hash,
+                issued_at, target_valid_time, target_window_start, target_window_end,
+                horizon_days, prev_record_sha256, record_sha256, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "fork_writer_1", plot_id, tenant_id, farm_id, geom,
+                "2026-11-01T12:00:00+00:00", "2026-11-08T12:00:00+00:00",
+                "2026-11-05T12:00:00+00:00", "2026-11-11T12:00:00+00:00",
+                7, iss_head, "1" * 64, "{}",
+            ),
+        )
+        conn1.commit()
+
+        with pytest.raises(sqlite3.IntegrityError):
+            conn2.execute("BEGIN IMMEDIATE;")
+            try:
+                conn2.execute(
+                    """
+                    INSERT INTO issuances (
+                        forecast_id, plot_id, tenant_id, farm_id, geometry_hash,
+                        issued_at, target_valid_time, target_window_start, target_window_end,
+                        horizon_days, prev_record_sha256, record_sha256, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "fork_writer_2", plot_id, tenant_id, farm_id, geom,
+                        "2026-11-01T12:00:00+00:00", "2026-11-08T12:00:00+00:00",
+                        "2026-11-05T12:00:00+00:00", "2026-11-11T12:00:00+00:00",
+                        7, iss_head, "2" * 64, "{}",
+                    ),
+                )
+                conn2.commit()
+            except Exception:
+                conn2.rollback()
+                raise
+
+        # Same direct fork rejection on scores(prev_score_sha256)
+        conn1.execute("BEGIN IMMEDIATE;")
+        conn1.execute(
+            """
+            INSERT INTO scores (
+                score_id, forecast_id, channel, issuance_record_sha256,
+                prev_score_sha256, score_sha256, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("fork_scr_1", "fork_writer_1", "ndvi", "1" * 64, scr_head, "3" * 64, "{}"),
+        )
+        conn1.commit()
+
+        with pytest.raises(sqlite3.IntegrityError):
+            conn2.execute("BEGIN IMMEDIATE;")
+            try:
+                conn2.execute(
+                    """
+                    INSERT INTO scores (
+                        score_id, forecast_id, channel, issuance_record_sha256,
+                        prev_score_sha256, score_sha256, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    ("fork_scr_2", "fork_writer_1", "ndmi", "1" * 64, scr_head, "4" * 64, "{}"),
+                )
+                conn2.commit()
+            except Exception:
+                conn2.rollback()
+                raise
+
+
+def test_v31_crash_recovery_post_sqlite_commit_vs_tamper_truncation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """V3.1-B Task 1.4: Replay committed SQLite tail when .pending_append.json exists; fail closed without it."""
+    ledger = ProspectiveForecastLedger(tmp_path / "v31_crash_ledger", require_worldline_proof=False)
+    plot_id = "p_crash"
+    tenant_id = "t_crash"
+    farm_id = "f_crash"
+    geom = "geom_crash"
+
+    kw1 = _make_base_issuance_kwargs(forecast_id="fc_c1", plot_id=plot_id, tenant_id=tenant_id, geometry_hash=geom)
+    kw1["farm_id"] = farm_id
+    ledger.record_forecast_issuance(**kw1)
+
+    # Simulate process crash right AFTER SQLite COMMIT + .pending_append.json write, BEFORE JSONL & anchor flush
+    orig_sync = ledger._sync_committed_jsonl_and_anchor
+
+    def _crash_after_sqlite_commit(**kwargs):
+        raise RuntimeError("simulated_crash_after_sqlite_commit")
+
+    monkeypatch.setattr(ledger, "_sync_committed_jsonl_and_anchor", _crash_after_sqlite_commit)
+    kw2 = _make_base_issuance_kwargs(forecast_id="fc_c2", plot_id=plot_id, tenant_id=tenant_id, geometry_hash=geom)
+    kw2["farm_id"] = farm_id
+    with pytest.raises(RuntimeError, match="simulated_crash_after_sqlite_commit"):
+        ledger.record_forecast_issuance(**kw2)
+
+    scope = ledger._resolve_scope(plot_id=plot_id, tenant_id=tenant_id, farm_id=farm_id, geometry_hash=geom)
+    wal_path = ledger._wal_path(scope)
+    iss_path = ledger._issuance_path(scope)
+    assert wal_path.is_file()
+    assert len(iss_path.read_text(encoding="utf-8").splitlines()) == 1  # JSONL still has 1 row while SQLite has 2!
+
+    monkeypatch.setattr(ledger, "_sync_committed_jsonl_and_anchor", orig_sync)
+    rec_info = ledger.verify_chain_integrity(
+        plot_id=plot_id, tenant_id=tenant_id, farm_id=farm_id, geometry_hash=geom
+    )
+    assert rec_info["chain_valid"] is True
+    assert rec_info["sqlite_verified"] is True
+    assert rec_info["anchor_verified"] is True
+    assert rec_info["issuance_count"] == 2
+    assert not wal_path.exists()
+    assert len(iss_path.read_text(encoding="utf-8").splitlines()) == 2
+    assert any(ev.get("action") == "replayed_committed_sqlite_tail_to_jsonl" for ev in ledger._last_recovery_events)
+
+    # Also test crash recovery on score receipt after SQLite COMMIT before scores.jsonl/anchor flush
+    ledger.attach_realized_observation(
+        forecast_id="fc_c1",
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        geometry_hash=geom,
+        channel="ndvi",
+        observed_at="2026-11-08T12:00:00+00:00",
+        obs_committed_at="2026-11-08T18:00:00+00:00",
+        observation_content_hash="a" * 64,
+        y_obs=0.60,
+    )
+    monkeypatch.setattr(ledger, "_sync_committed_jsonl_and_anchor", _crash_after_sqlite_commit)
+    with pytest.raises(RuntimeError, match="simulated_crash_after_sqlite_commit"):
+        ledger.attach_realized_observation(
+            forecast_id="fc_c2",
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            geometry_hash=geom,
+            channel="ndvi",
+            observed_at="2026-11-08T12:00:00+00:00",
+            obs_committed_at="2026-11-08T18:00:00+00:00",
+            observation_content_hash="b" * 64,
+            y_obs=0.59,
+        )
+    scr_path = ledger._scores_path(scope)
+    assert wal_path.is_file()
+    assert len(scr_path.read_text(encoding="utf-8").splitlines()) == 1
+
+    monkeypatch.setattr(ledger, "_sync_committed_jsonl_and_anchor", orig_sync)
+    rec_scr_info = ledger.verify_chain_integrity(
+        plot_id=plot_id, tenant_id=tenant_id, farm_id=farm_id, geometry_hash=geom
+    )
+    assert rec_scr_info["chain_valid"] is True
+    assert rec_scr_info["score_count"] == 2
+    assert not wal_path.exists()
+    assert len(scr_path.read_text(encoding="utf-8").splitlines()) == 2
+
+    # Deliberate truncation of scores.jsonl WITHOUT .pending_append.json MUST raise IntegrityTamperError!
+    scr_lines = scr_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    scr_path.write_text("".join(scr_lines[:1]), encoding="utf-8")
+    assert not wal_path.exists()
+    with pytest.raises(IntegrityTamperError):
+        ledger.verify_chain_integrity(
+            plot_id=plot_id, tenant_id=tenant_id, farm_id=farm_id, geometry_hash=geom
+        )
+
+
+def test_v31_query_as_of_freezes_baselines_spatial_surfaces_and_channel_grids_and_pipeline_e2e(tmp_path: Path):
+    """V3.1-B Tasks 2 & 3: Frozen baselines/spatial grids at issuance + live NPZ ingestion, scoring & qualification."""
+    import numpy as np
+
+    from services.agribrain.geometry_contract import compute_geometry_hash
+    from services.agribrain.layer0.archive.raster_store import RasterStore
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        ProspectiveObservationScoringPipeline,
+    )
+
+    poly = {
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[
+                [2.655, 36.507],
+                [2.660, 36.507],
+                [2.660, 36.512],
+                [2.655, 36.512],
+                [2.655, 36.507],
+            ]],
+        },
+    }
+    geom_hash = compute_geometry_hash(poly)
+    plot_id = "plot_v31_spatial"
+    tenant_id = "tenant_v31"
+    farm_id = "farm_v31"
+
+    class _LocalSceneStore:
+        def __init__(self, base_dir: Path) -> None:
+            self.base_dir = str(base_dir)
+            base_dir.mkdir(parents=True, exist_ok=True)
+            self.raster_store = RasterStore()
+
+    scene_store = _LocalSceneStore(tmp_path / "scenes" / plot_id)
+    rs = scene_store.raster_store
+    H_r, W_r = 24, 24
+    dx = (2.660 - 2.655) / W_r
+    dy = (36.512 - 36.507) / H_r
+    transform = [2.655, dx, 0.0, 36.512, 0.0, -dy]
+
+    yy, xx = np.meshgrid(np.linspace(-1.0, 1.0, H_r), np.linspace(-1.0, 1.0, W_r), indexing="ij")
+    spatial_grad = 0.06 * xx - 0.04 * yy  # deterministic spatial gradient across parcel
+
+    def _write_s2_scene(scene_id: str, acq_iso: str, base_ndvi: float) -> Path:
+        sdir = Path(scene_store.base_dir) / scene_id
+        sdir.mkdir(parents=True, exist_ok=True)
+        target_ndvi = np.clip(base_ndvi + spatial_grad, 0.15, 0.88)
+        b04 = np.full((H_r, W_r), 0.08, dtype=np.float32)
+        b08 = (b04 * (1.0 + target_ndvi) / np.maximum(0.05, 1.0 - target_ndvi)).astype(np.float32)
+        b11 = (b08 * 0.62).astype(np.float32)
+        scl = np.full((H_r, W_r), 4, dtype=np.int16)
+        rs.save_band(str(sdir / "B04.npz"), b04)
+        rs.save_band(str(sdir / "B08.npz"), b08)
+        rs.save_band(str(sdir / "B11.npz"), b11)
+        rs.save_band(str(sdir / "SCL.npz"), scl)
+        (sdir / "metadata.json").write_text(
+            json.dumps({
+                "scene_id": scene_id,
+                "sensor": "sentinel2",
+                "acquisition_datetime": acq_iso,
+                "crs": "EPSG:4326",
+                "transform": transform,
+                "width": W_r,
+                "height": H_r,
+            }),
+            encoding="utf-8",
+        )
+        return sdir
+
+    def _write_s1_scene(scene_id: str, acq_iso: str, base_vv_db: float = -11.0) -> Path:
+        sdir = Path(scene_store.base_dir) / scene_id
+        sdir.mkdir(parents=True, exist_ok=True)
+        vv = (base_vv_db + 1.5 * xx - 1.0 * yy).astype(np.float32)
+        vh = (vv - 6.0).astype(np.float32)
+        rs.save_band(str(sdir / "VV.npz"), vv)
+        rs.save_band(str(sdir / "VH.npz"), vh)
+        (sdir / "metadata.json").write_text(
+            json.dumps({
+                "scene_id": scene_id,
+                "sensor": "sentinel1",
+                "acquisition_datetime": acq_iso,
+                "crs": "EPSG:4326",
+                "transform": transform,
+                "width": W_r,
+                "height": H_r,
+            }),
+            encoding="utf-8",
+        )
+        return sdir
+
+    wl = CanonicalWorldlineService(root=tmp_path / "wl", require_durable_anchor=False)
+    weather = {}
+    d_cur = datetime(2025, 10, 1, tzinfo=timezone.utc).date()
+    d_end = datetime(2026, 12, 25, tzinfo=timezone.utc).date()
+    while d_cur <= d_end:
+        weather[d_cur.isoformat()] = {
+            "temp_max": 24.0,
+            "temp_min": 12.0,
+            "precipitation": 2.0 if d_cur.day in (5, 18) else 0.0,
+            "et0": 3.1,
+            "available_at": (d_cur + timedelta(days=1)).isoformat() + "T00:00:00+00:00",
+        }
+        d_cur += timedelta(days=1)
+
+    # Prior-year November observations (populates causal DOY climatology y_clim!) + current-year S2 & S1 stack
+    hist_schedule = [
+        ("S2_20251105", "sentinel2", "2025-11-05T10:30:00+00:00", 0.52),
+        ("S2_20251112", "sentinel2", "2025-11-12T10:30:00+00:00", 0.54),
+        ("S1_20261010", "sentinel1", "2026-10-10T17:30:00+00:00", -11.5),
+        ("S2_20261012", "sentinel2", "2026-10-12T10:30:00+00:00", 0.55),
+        ("S1_20261020", "sentinel1", "2026-10-20T17:30:00+00:00", -11.2),
+        ("S2_20261022", "sentinel2", "2026-10-22T10:30:00+00:00", 0.58),
+        ("S1_20261029", "sentinel1", "2026-10-29T17:30:00+00:00", -10.9),
+        ("S2_20261031", "sentinel2", "2026-10-31T10:30:00+00:00", 0.61),
+    ]
+    for sid, src, acq_iso, val in hist_schedule:
+        if src == "sentinel2":
+            _write_s2_scene(sid, acq_iso, val)
+            metrics = {"ndvi_mean": val}
+        else:
+            _write_s1_scene(sid, acq_iso, val)
+            metrics = {"vv_mean_db": val, "vh_mean_db": val - 6.0}
+        acq_dt = datetime.fromisoformat(acq_iso)
+        _commit_obs_event(
+            wl,
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            geometry_hash=geom_hash,
+            scene_id=sid,
+            source=src,
+            acquired_at=acq_iso,
+            committed_at=(acq_dt + timedelta(hours=3)).isoformat(),
+            metrics=metrics,
+        )
+
+    recon = HistoricalStateReconstructor(
+        worldline=wl,
+        checkpoint_root=tmp_path / "cp",
+        scene_store=scene_store,
+        n_ensemble=10,
+    )
+    recon.reconstruct(
+        plot_id=plot_id,
+        geometry_hash=geom_hash,
+        tenant_id=tenant_id,
+        daily_weather=weather,
+        polygon_geojson=poly,
+        emit_worldline_posterior=False,
+    )
+
+    t_issue = "2026-11-01T12:00:00+00:00"
+    q_as_of = recon.query_as_of(
+        plot_id=plot_id,
+        geometry_hash=geom_hash,
+        valid_time_T=t_issue,
+        knowledge_cutoff_K=t_issue,
+        tenant_id=tenant_id,
+        daily_weather=weather,
+        polygon_geojson=poly,
+        forecast_horizons_days=(7, 14, 30),
+    )
+
+    can_grid = q_as_of["canonical_grid"]
+    assert can_grid is not None
+    H_c, W_c = int(can_grid["height"]), int(can_grid["width"])
+    fcs = {fc["horizon_days"]: fc for fc in q_as_of["causal_forecasts"]}
+    assert set(fcs.keys()) == {7, 14, 30}
+
+    fc7 = fcs[7]
+    fc14 = fcs[14]
+    fc30 = fcs[30]
+
+    # Check frozen spatial_forecast_surfaces and lead-time uncertainty growth
+    surf_types_7 = {s["surface_type"]: s for s in fc7["spatial_forecast_surfaces"]}
+    for expected_st in (
+        "ASMAE_VIGOR",
+        "ASMAE_CANOPY_WATER",
+        "ASMAE_ROOT_ZONE_WATER",
+        "ASMAE_LAI",
+        "ASMAE_STRUCTURE",
+        "ASMAE_SURFACE_WETNESS_EVENT",
+    ):
+        assert expected_st in surf_types_7
+        s_obj = surf_types_7[expected_st]
+        assert s_obj["can_render_pixels"] is True
+        assert s_obj["epistemic_tag"] == "causal_forward_forecast_diagnostic"
+        assert s_obj["horizon_days"] == 7
+        assert len(s_obj["values"]) == H_c and len(s_obj["values"][0]) == W_c
+        assert len(s_obj["uncertainty"]) == H_c and len(s_obj["uncertainty"][0]) == W_c
+
+    vig_sig_7 = next(s["sigma_mean"] for s in fc7["spatial_forecast_surfaces"] if s["surface_type"] == "ASMAE_VIGOR")
+    vig_sig_14 = next(s["sigma_mean"] for s in fc14["spatial_forecast_surfaces"] if s["surface_type"] == "ASMAE_VIGOR")
+    vig_sig_30 = next(s["sigma_mean"] for s in fc30["spatial_forecast_surfaces"] if s["surface_type"] == "ASMAE_VIGOR")
+    assert vig_sig_7 < vig_sig_14 < vig_sig_30
+
+    # Check frozen baselines & channel spatial grids
+    for ch_k in ("ndvi", "ndmi", "sar_vv", "sar_vh"):
+        ch_fc = fc7["predicted_channels"][ch_k]
+        assert ch_fc["y_pers"] is not None
+        assert ch_fc["y_pers_observed_at"] is not None
+        assert datetime.fromisoformat(ch_fc["y_pers_observed_at"]) <= datetime.fromisoformat(t_issue)
+        assert "spatial_grid" in ch_fc and "spatial_sigma_grid" in ch_fc
+        assert len(ch_fc["spatial_grid"]) == H_c and len(ch_fc["spatial_grid"][0]) == W_c
+    assert fc7["predicted_channels"]["ndvi"]["y_clim"] is not None
+
+    # Verify CausalIssuanceViolation when y_pers_observed_at > issued_at
+    ledger = ProspectiveForecastLedger(tmp_path / "v31_pipe_ledger", require_worldline_proof=True)
+    bad_pers_kw = _make_base_issuance_kwargs(
+        forecast_id="fc_future_pers",
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        geometry_hash=geom_hash,
+        issued_at=t_issue,
+        target_valid_time=fc7["target_valid_time"],
+    )
+    bad_pers_kw["farm_id"] = farm_id
+    bad_pers_kw["predicted_channels"]["ndvi"]["y_pers_observed_at"] = "2026-11-02T00:00:00+00:00"
+    with pytest.raises(CausalIssuanceViolation, match="y_pers_observed_at"):
+        ledger.record_forecast_issuance(**bad_pers_kw)
+
+    # Record genuine h=7, 14, 30 prospective issuances
+    for h_d, fc_item in fcs.items():
+        ledger.record_forecast_issuance(
+            forecast_id=f"prosp_init_h{h_d}",
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            geometry_hash=geom_hash,
+            issued_at=t_issue,
+            knowledge_cutoff_time=t_issue,
+            target_valid_time=fc_item["target_valid_time"],
+            target_window_start=fc_item["target_window_start"],
+            target_window_end=fc_item["target_window_end"],
+            issuance_cycle_id="cycle_20261101",
+            horizon_days=h_d,
+            model_version=q_as_of["model_version"],
+            calibration_version=q_as_of["calibration_version"],
+            state_schema_version="asmae_state_v1_13",
+            input_manifest_hash=q_as_of["input_manifest_hash"],
+            observation_lineage_hash=q_as_of["observation_lineage_hash"],
+            crop_chronology_hash=q_as_of["crop_chronology_hash"],
+            weather_lineage_hash=q_as_of["weather_lineage_hash"],
+            specialist_config_hash=q_as_of["specialist_config_hash"],
+            complete_model_state={
+                "state_means": q_as_of["state_means"],
+                "spatial_forecast_surfaces": fc_item["spatial_forecast_surfaces"],
+            },
+            crop_posterior={"crop": "citrus", "crop_identity_verified": False},
+            weather_forecast=fc_item["weather_forecast"],
+            channel_calibration=q_as_of["channel_calibration"],
+            specialist_outputs={},
+            bma_weights=fc_item["bma_weights"],
+            predicted_channels=fc_item["predicted_channels"],
+        )
+
+    pipeline = ProspectiveObservationScoringPipeline(
+        worldline=wl,
+        ledger=ledger,
+        scene_store=scene_store,
+        reconstructor=recon,
+    )
+
+    # Initial qualification: awaiting prospective observations
+    q_init = pipeline.evaluate_continuous_qualification(
+        plot_id=plot_id, tenant_id=tenant_id, farm_id=farm_id, geometry_hash=geom_hash
+    )
+    assert q_init["qualification_passed"] is False
+    assert q_init["qualification_status"] == "HOLD_AWAITING_PROSPECTIVE_OBSERVATIONS"
+
+    # Real +7d Sentinel-2 scene lands on disk in scene_store on 2026-11-08
+    fut_acq = "2026-11-08T10:30:00+00:00"
+    _write_s2_scene("S2_LIVE_20261108", fut_acq, 0.62)
+
+    # Reject caller-forged y_obs kwarg or inside qualified_scene
+    with pytest.raises(ObservationQualificationError, match="caller_forged"):
+        pipeline.ingest_and_score_observation(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            geometry_hash=geom_hash,
+            polygon_geojson=poly,
+            qualified_scene={
+                "scene_id": "S2_LIVE_20261108",
+                "source": "sentinel2",
+                "acquisition_time": fut_acq,
+                "y_obs": 0.99,
+            },
+        )
+    with pytest.raises(ObservationQualificationError, match="caller_forged"):
+        pipeline.ingest_and_score_observation(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            geometry_hash=geom_hash,
+            polygon_geojson=poly,
+            qualified_scene={
+                "scene_id": "S2_LIVE_20261108",
+                "source": "sentinel2",
+                "acquisition_time": fut_acq,
+            },
+            y_obs=0.99,
+        )
+    # Reject mock or mismatched source_content_hash
+    with pytest.raises(ObservationQualificationError, match="mock"):
+        pipeline.ingest_and_score_observation(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            geometry_hash=geom_hash,
+            polygon_geojson=poly,
+            qualified_scene={
+                "scene_id": "S2_LIVE_20261108",
+                "source": "sentinel2",
+                "acquisition_time": fut_acq,
+                "source_content_hash": "hash_mock",
+            },
+        )
+    with pytest.raises(ObservationQualificationError, match="mismatch"):
+        pipeline.ingest_and_score_observation(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            geometry_hash=geom_hash,
+            polygon_geojson=poly,
+            qualified_scene={
+                "scene_id": "S2_LIVE_20261108",
+                "source": "sentinel2",
+                "acquisition_time": fut_acq,
+                "source_content_hash": "sha256:" + ("f" * 64),
+            },
+        )
+
+    # Genuine ingestion + scoring + next-cycle issuance
+    live_res = pipeline.ingest_and_score_observation(
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        geometry_hash=geom_hash,
+        polygon_geojson=poly,
+        qualified_scene={
+            "scene_id": "S2_LIVE_20261108",
+            "source": "sentinel2",
+            "acquisition_time": fut_acq,
+            "cloud_score": 0.02,
+            "quality_score": 0.98,
+            "valid_pixel_fraction": 0.99,
+            "resolution_m": 10.0,
+            # Deliberately pass spoofed metrics scalar to prove pipeline strips it & uses real NPZ pixels!
+            "metrics": {"ndvi_mean": -0.95},
+        },
+        issue_next_forecasts=True,
+        daily_weather=weather,
+    )
+    assert live_res["observation_already_committed"] is False
+    assert live_res["source_content_hash"].startswith("sha256:")
+    assert live_res["extracted_channels"]["ndvi"] > 0.50  # loaded from real NPZ, NOT spoofed -0.95!
+    assert live_res["scored_now_count"] == 2  # ndvi + ndmi on prosp_init_h7!
+    assert len(live_res["next_cycle_issuances"]) == 3  # +7d, +14d, +30d next cycle
+
+    ndvi_rec = next(r for r in live_res["scored_receipts"] if r["channel"] == "ndvi")
+    assert ndvi_rec["worldline_verified"] is True
+    assert ndvi_rec["baseline_frozen_at_issuance"] is True
+    assert ndvi_rec["persistence_squared_error"] is not None
+    sp_v = ndvi_rec["spatial_verification"]
+    assert sp_v is not None and sp_v["evaluated"] is True
+    assert sp_v["spatial_rmse"] is not None and sp_v["spatial_mae"] is not None
+    assert sp_v["spatial_pearson_r"] is not None and sp_v["spatial_pearson_r"] > 0.75
+    assert live_res["qualification"]["qualification_status"] == "HOLD_INSUFFICIENT_INDEPENDENT_CYCLES"
+    assert live_res["qualification"]["spatial_verified_score_count"] >= 1
+
+    # Duplicate re-delivery of the exact same scene -> 100% idempotent, zero duplicate worldline events or scores
+    wl_count_before = len(wl.load_all_events(plot_id=plot_id, tenant_id=tenant_id))
+    dup_res = pipeline.ingest_and_score_observation(
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        geometry_hash=geom_hash,
+        polygon_geojson=poly,
+        qualified_scene={
+            "scene_id": "S2_LIVE_20261108",
+            "source": "sentinel2",
+            "acquisition_time": fut_acq,
+            "cloud_score": 0.02,
+            "quality_score": 0.98,
+            "valid_pixel_fraction": 0.99,
+            "resolution_m": 10.0,
+        },
+    )
+    assert dup_res["observation_already_committed"] is True
+    assert dup_res["observation_event_id"] == live_res["observation_event_id"]
+    assert dup_res["scored_now_count"] == 0
+    assert dup_res["already_scored_skipped"] >= 2
+    assert len(wl.load_all_events(plot_id=plot_id, tenant_id=tenant_id)) == wl_count_before
+
+
+def test_v31_continuous_qualification_gates_progression(tmp_path: Path):
+    """V3.1-B Task 3.3: Verify continuous qualification gates across 12+ cycles, 2+ horizon buckets, skill & crop gate."""
+    from unittest.mock import patch
+
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        ProspectiveObservationScoringPipeline,
+    )
+
+    wl = CanonicalWorldlineService(root=tmp_path / "wl_q", require_durable_anchor=False)
+    ledger = ProspectiveForecastLedger(tmp_path / "ledger_q", require_worldline_proof=True)
+    pipeline = ProspectiveObservationScoringPipeline(worldline=wl, ledger=ledger)
+
+    plot_id = "plot_qual_12"
+    tenant_id = "tenant_qual"
+    farm_id = "farm_qual"
+    geom = "geom_qual_01"
+    base_dt = datetime(2025, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+    # Issue and worldline-score 12 independent cycles across 2 horizon buckets (7d and 14d) where model beats persistence
+    for cyc in range(12):
+        iss_dt = base_dt + timedelta(days=cyc * 15)
+        for h_days in (7, 14):
+            target_dt = iss_dt + timedelta(days=h_days)
+            kw = _make_base_issuance_kwargs(
+                forecast_id=f"fc_q_{cyc}_h{h_days}",
+                plot_id=plot_id,
+                tenant_id=tenant_id,
+                geometry_hash=geom,
+                issued_at=iss_dt.isoformat(),
+                target_valid_time=target_dt.isoformat(),
+                horizon_days=h_days,
+            )
+            kw["farm_id"] = farm_id
+            kw["issuance_cycle_id"] = f"cycle_{cyc:02d}"
+            kw["crop_posterior"] = {"crop": "citrus", "crop_identity_verified": False}
+            # True obs will be 0.62 -> model mean 0.61 (err=0.01, |z|=0.2) beats frozen y_pers=0.52 (err=0.10)!
+            kw["predicted_channels"]["ndvi"] = {
+                "mean": 0.61 if cyc < 10 else 0.68,  # 10/12 within 1sigma (~0.833), 12/12 within 2sigma (1.0)
+                "raw_mean": 0.60,
+                "bma_mean": 0.61,
+                "sigma": 0.05,
+                "raw_sigma": 0.06,
+                "bma_sigma": 0.05,
+                "y_pers": 0.52,
+                "y_pers_observed_at": (iss_dt - timedelta(days=2)).isoformat(),
+                "y_clim": 0.54,
+            }
+            ledger.record_forecast_issuance(**kw)
+
+            ev = _commit_obs_event(
+                wl,
+                plot_id=plot_id,
+                tenant_id=tenant_id,
+                geometry_hash=geom,
+                scene_id=f"S2_Q_{cyc}_H{h_days}",
+                source="sentinel2",
+                acquired_at=target_dt.isoformat(),
+                committed_at=(target_dt + timedelta(hours=4)).isoformat(),
+                metrics={"ndvi_mean": 0.62},
+            )
+            with patch(
+                "services.agribrain.layer05_asmae.history.prospective_scoring_pipeline.datetime"
+            ) as mock_dt:
+                mock_dt.now.return_value = target_dt + timedelta(hours=5)
+                mock_dt.side_effect = lambda *a, **k: datetime(*a, **k)
+                pipeline.ingest_and_score_observation(
+                    plot_id=plot_id,
+                    tenant_id=tenant_id,
+                    farm_id=farm_id,
+                    geometry_hash=geom,
+                    observation_event_id=ev["event_id"],
+                    as_of_time=(target_dt + timedelta(hours=5)).isoformat(),
+                )
+
+    # All statistical gates met, but crop_identity_verified is False on issuances -> MUST hold on crop identity!
+    q_unverified_crop = pipeline.evaluate_continuous_qualification(
+        plot_id=plot_id, tenant_id=tenant_id, farm_id=farm_id, geometry_hash=geom
+    )
+    assert q_unverified_crop["qualification_passed"] is False
+    assert q_unverified_crop["qualification_status"] == "HOLD_UNVERIFIED_CROP_IDENTITY"
+    assert q_unverified_crop["effective_independent_cycle_count"] == 12
+    assert q_unverified_crop["verified_score_count"] == 24
+    assert q_unverified_crop["mse_skill_vs_frozen_persistence"] > 0.5
+    assert "unverified_crop_identity" in q_unverified_crop["block_reasons"]
+
+    # Once crop_identity_verified=True, all gates pass -> QUALIFIED_PROSPECTIVE_WORLD_MODEL!
+    q_passed = pipeline.evaluate_continuous_qualification(
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        geometry_hash=geom,
+        crop_identity_verified=True,
+    )
+    assert q_passed["qualification_passed"] is True
+    assert q_passed["qualification_status"] == "QUALIFIED_PROSPECTIVE_WORLD_MODEL"
+    assert q_passed["block_reasons"] == []
+
+
+def test_v31_workspace_legacy_18_issuances_strict_byte_for_byte_preservation(tmp_path: Path):
+    """V3.1-B Task 5: Real workspace pre-V3 18 cohort issuances stay read-only with unchanged SHA-256 digests."""
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        ProspectiveObservationScoringPipeline,
+    )
+
+    repo_root = Path(__file__).resolve().parents[4]
+    ws_ledger_root = repo_root / "services" / "agribrain" / "artifacts" / "prospective_forecast_ledger"
+    legacy_tenant_dir = ws_ledger_root / "697ddd3bd4195b809226a67b"
+    if not legacy_tenant_dir.is_dir():
+        pytest.skip("Workspace pre-V3 prospective_forecast_ledger cohort directory not present")
+
+    def _snapshot_digests(base: Path) -> dict[str, str]:
+        snap: dict[str, str] = {}
+        for f in sorted(base.rglob("*")):
+            if f.is_file():
+                snap[str(f.relative_to(base))] = hashlib.sha256(f.read_bytes()).hexdigest()
+        return snap
+
+    before_digests = _snapshot_digests(legacy_tenant_dir)
+    plot_scopes = []
+    for p_dir in sorted(legacy_tenant_dir.iterdir()):
+        iss_f = p_dir / "issuances.jsonl"
+        if p_dir.is_dir() and iss_f.is_file():
+            first_row = json.loads(iss_f.read_text(encoding="utf-8").splitlines()[0])
+            plot_scopes.append({
+                "plot_id": first_row["plot_id"],
+                "tenant_id": first_row["tenant_id"],
+                "farm_id": first_row.get("farm_id"),
+                "geometry_hash": first_row.get("geometry_hash"),
+            })
+
+    assert len(plot_scopes) == 6
+
+    cohort_summary = summarize_cohort_prospective_ledger(
+        ws_ledger_root,
+        plot_scopes,
+        as_of_time="2026-11-29T16:00:00+00:00",
+    )
+    assert cohort_summary["total_issuances"] == 18
+    assert cohort_summary["legacy_incomplete_baseline_count"] == 18
+    assert cohort_summary["chain_integrity_valid"] is True
+    for p_entry in cohort_summary["per_plot"]:
+        assert p_entry["scope_partition_mode"] == "legacy_pre_v3_read_only"
+
+    empty_wl = CanonicalWorldlineService(root=tmp_path / "empty_wl", require_durable_anchor=False)
+    ws_ledger = ProspectiveForecastLedger(ws_ledger_root, require_worldline_proof=True)
+    for sc in plot_scopes:
+        rec = ws_ledger.reconcile_with_worldline(
+            plot_id=sc["plot_id"],
+            tenant_id=sc["tenant_id"],
+            farm_id=sc["farm_id"],
+            geometry_hash=sc["geometry_hash"],
+            worldline=empty_wl,
+            as_of_time="2026-11-29T16:00:00+00:00",
+        )
+        assert rec["legacy_partition_mode"] == "legacy_pre_v3_read_only"
+        assert rec["scored_now_count"] == 0
+
+    pipeline = ProspectiveObservationScoringPipeline(worldline=empty_wl, ledger=ws_ledger)
+    qual = pipeline.evaluate_continuous_qualification(plot_scopes=plot_scopes)
+    assert qual["qualification_passed"] is False
+    assert qual["legacy_preserved_readonly_count"] == 18
+
+    after_digests = _snapshot_digests(legacy_tenant_dir)
+    assert after_digests == before_digests
+
+
+

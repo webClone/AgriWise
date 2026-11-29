@@ -150,6 +150,7 @@ class SharedQuotaStore:
     active reservations, unsettled delivery, and cumulative settled deliveries per plot scope.
     """
     _thread_lock = threading.RLock()
+    _reentrant_locks = threading.local()
 
     @classmethod
     def _store_dir(cls) -> Path:
@@ -170,15 +171,29 @@ class SharedQuotaStore:
     def _lock(cls):
         with cls._thread_lock:
             lock_path = cls._store_dir() / "quota.lock"
+            lock_key = str(lock_path)
+            depths = getattr(cls._reentrant_locks, "depths", None)
+            if depths is None:
+                depths = {}
+                cls._reentrant_locks.depths = depths
+            current_depth = depths.get(lock_key, 0)
+            if current_depth > 0:
+                depths[lock_key] = current_depth + 1
+                try:
+                    yield
+                finally:
+                    depths[lock_key] = current_depth
+                return
+
             descriptor = None
             owner_token = f"{os.getpid()}:{threading.get_ident()}:{uuid.uuid4().hex}"
             for _ in range(500):
                 try:
                     descriptor = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
                     break
-                except FileExistsError:
+                except (FileExistsError, PermissionError):
                     try:
-                        if time.time() - lock_path.stat().st_mtime > 30.0:
+                        if lock_path.exists() and time.time() - lock_path.stat().st_mtime > 30.0:
                             # V02: Only displace lock if owner PID is confirmed dead!
                             lock_txt = ""
                             try:
@@ -202,19 +217,35 @@ class SharedQuotaStore:
                     time.sleep(0.005)
             if descriptor is None:
                 raise TimeoutError("Timeout acquiring cross-process quota lock")
+            depths[lock_key] = 1
+            token_written = False
             try:
                 with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                    descriptor = None
                     handle.write(owner_token)
+                    handle.flush()
+                    token_written = True
                 yield
             finally:
-                # V02: Only release lock if it still belongs to our token
-                try:
-                    if lock_path.exists():
+                depths.pop(lock_key, None)
+                if descriptor is not None:
+                    try:
+                        os.close(descriptor)
+                    except OSError:
+                        pass
+                # V02 + RC04: Only release lock if it still belongs to our token,
+                # retrying transient Windows sharing violations ([WinError 32] / PermissionError).
+                for attempt in range(25):
+                    try:
+                        if not lock_path.exists():
+                            break
                         cur_token = lock_path.read_text(encoding="utf-8").strip()
-                        if cur_token == owner_token:
+                        if cur_token == owner_token or (not token_written and cur_token == ""):
                             lock_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                        break
+                    except OSError:
+                        if attempt < 24:
+                            time.sleep(0.005)
 
     @classmethod
     def _established_marker_file(cls) -> Path:

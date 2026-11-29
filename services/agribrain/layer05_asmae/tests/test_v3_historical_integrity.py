@@ -819,3 +819,295 @@ def test_a06_a08_fastapi_historical_intelligence_report_domain_scoping_and_dynam
     d_sp = r_spatial_dom.json()
     assert d_sp["causal_integrity_gates"]["p1_1_time_matched_spatial"] is True
     assert d_sp["independent_field_validation"]["sensor_vwc_validation"]["time_matched_spatial_pixel_count"] >= 1
+    assert "continuous_prospective_qualification" in d_sp
+    assert any(
+        len(fc.get("spatial_forecast_surfaces") or []) >= 1
+        for fc in (d_sp.get("causal_forecasts") or [])
+    )
+
+
+def _signed_custom_headers(
+    method: str,
+    path: str,
+    plot_id: str,
+    tenant_id: str,
+    farm_id: str,
+    *,
+    query_pairs: List[tuple[str, str]] | None = None,
+    body_bytes: bytes = b"",
+) -> Dict[str, str]:
+    ts = str(int(time.time()))
+    nonce = uuid.uuid4().hex
+    sig = compute_request_signature(
+        method.upper(),
+        path,
+        query_pairs or [],
+        tenant_id,
+        farm_id,
+        plot_id,
+        body_bytes,
+        ts,
+        nonce,
+        "v1",
+    )
+    return {
+        "X-AgriBrain-Signature": sig,
+        "X-AgriBrain-Timestamp": ts,
+        "X-AgriBrain-Nonce": nonce,
+        "X-AgriBrain-Key-Version": "v1",
+        "X-Tenant-Id": tenant_id,
+        "X-Farm-Id": farm_id,
+        "X-Plot-Id": plot_id,
+    }
+
+
+def test_v31_fastapi_worldline_head_live_observation_ingest_and_spatial_forecasts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify V3.1 FastAPI /worldline-head, /prospective-observations/ingest, and /prospective-qualification."""
+    import numpy as np
+    from services.agribrain.layer0.archive.raster_store import RasterStore
+    from services.agribrain.layer0.asmae_scene_products import scene_product_store as sps_mod
+    from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import ProspectiveForecastLedger
+
+    artifacts_dir = tmp_path / "artifacts_v31"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("AGRIBRAIN_ARTIFACTS_DIR", str(artifacts_dir))
+    main_mod._HIST_INTEL_RESPONSE_CACHE.clear()
+
+    class _IsolatedSceneProductStore:
+        def __init__(self, pid: str, run_id: str | None = None, provider_product_id: str | None = None):
+            self.plot_id = pid
+            self.run_id = run_id
+            self.provider_product_id = provider_product_id
+            self.base_dir = str(artifacts_dir / "real_scenes" / pid)
+            Path(self.base_dir).mkdir(parents=True, exist_ok=True)
+            self.raster_store = RasterStore()
+
+    monkeypatch.setattr(sps_mod, "SceneProductStore", _IsolatedSceneProductStore)
+
+    plot_id = "p_live_v31"
+    tenant_id = "t_live_v31"
+    farm_id = "f_live_v31"
+    poly = _sample_polygon()
+    gh = compute_geometry_hash(poly)
+
+    # Seed scoped report + initial observation + 1 pending +7d issuance
+    rpt_path = (
+        artifacts_dir
+        / "archive_pilot_reports"
+        / tenant_id
+        / farm_id
+        / plot_id
+        / "historical_state_intelligence_summary.json"
+    )
+    rpt_path.parent.mkdir(parents=True, exist_ok=True)
+    rpt_path.write_text(
+        json.dumps(
+            {
+                "plot_id": plot_id,
+                "tenant_id": tenant_id,
+                "farm_id": farm_id,
+                "geometry_hash": gh,
+                "polygon_geojson": poly,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    wl = CanonicalWorldlineService(
+        root=artifacts_dir / "historical_intelligence_worldlines",
+        require_durable_anchor=False,
+    )
+    with patch("services.agribrain.world_model.canonical_worldline._now", return_value="2025-10-01T12:00:00+00:00"):
+        wl.commit_proposal(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            namespace="default",
+            effective_at="2025-10-01T10:30:00+00:00",
+            proposal=WorldlineEventProposal(
+                event_type="OBSERVATION_QUALIFIED",
+                geometry_version=gh[:16],
+                evidence_set_hash="sha256:" + "1" * 64,
+                payload={
+                    "observation_qualified": {
+                        "schema_version": "observation_qualified_v1",
+                        "observation_role": "qualified_satellite_observation",
+                        "geometry_hash": gh,
+                        "scene_id": "S2_INIT_20251001",
+                        "source": "sentinel2",
+                        "acquisition_time": "2025-10-01T10:30:00+00:00",
+                        "cloud_score": 0.02,
+                        "quality_score": 0.95,
+                        "valid_pixel_fraction": 1.0,
+                        "raw_resolution_m": 10.0,
+                        "source_content_hash": "sha256:" + "1" * 64,
+                        "metrics": {"ndvi_mean": 0.52, "ndmi_mean": 0.28},
+                    }
+                },
+                model_version="asmae_archive_observation_v1",
+                calibration_version="unassimilated_observation_v1",
+                authority_contract_version="auth_copernicus_v1",
+                authority_ref="stac_sentinel2",
+                state_schema_version="observation_qualified_v1",
+                observation_or_valid_time="2025-10-01T10:30:00+00:00",
+            ),
+        )
+
+    # Issue a +7d forecast at 2025-10-02 targeting 2025-10-09
+    ledger = ProspectiveForecastLedger(
+        artifacts_dir / "prospective_forecast_ledger",
+        require_worldline_proof=True,
+    )
+    ledger.record_forecast_issuance(
+        forecast_id="prosp_api_v31_h7",
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        geometry_hash=gh,
+        issued_at="2025-10-02T00:00:00+00:00",
+        knowledge_cutoff_time="2025-10-02T00:00:00+00:00",
+        target_valid_time="2025-10-09T10:30:00+00:00",
+        horizon_days=7,
+        model_version="asmae_hist_cross_layer_v5",
+        calibration_version="asmae_causal_spatial_cal_v10",
+        state_schema_version="asmae_state_v1_13",
+        input_manifest_hash="sha256:" + "a" * 64,
+        observation_lineage_hash="sha256:" + "b" * 64,
+        crop_chronology_hash="sha256:" + "c" * 64,
+        weather_lineage_hash="sha256:" + "d" * 64,
+        specialist_config_hash="sha256:" + "e" * 64,
+        complete_model_state={"state_means": {"vigor": 0.55}},
+        crop_posterior={"crop": "unknown", "crop_identity_verified": False},
+        weather_forecast={"horizon_days": 7},
+        channel_calibration={},
+        specialist_outputs={},
+        bma_weights={"asmae_causal_calibrated": 1.0},
+        predicted_channels={
+            "ndvi": {
+                "mean": 0.58,
+                "raw_mean": 0.57,
+                "bma_mean": 0.58,
+                "sigma": 0.05,
+                "raw_sigma": 0.06,
+                "bma_sigma": 0.05,
+                "y_pers": 0.52,
+                "y_pers_observed_at": "2025-10-01T10:30:00+00:00",
+            }
+        },
+    )
+
+    client = TestClient(main_mod.app)
+
+    # 1. Check initial worldline-head
+    head_path = f"/v2/plots/{plot_id}/worldline-head"
+    r_head0 = client.get(
+        head_path,
+        headers=_signed_custom_headers("GET", head_path, plot_id, tenant_id, farm_id),
+    )
+    assert r_head0.status_code == 200
+    head0 = r_head0.json()
+    assert head0["observation_count"] == 1
+    assert head0["prospective_issuance_count"] == 1
+    assert head0["prospective_scored_count"] == 0
+
+    # 2. Reject caller-forged y_obs on /prospective-observations/ingest (422)
+    ingest_path = f"/v2/plots/{plot_id}/prospective-observations/ingest"
+    bad_body = json.dumps({"y_obs": 0.99, "qualified_scene": {"scene_id": "S2_20251009"}}).encode("utf-8")
+    r_forged = client.post(
+        ingest_path,
+        content=bad_body,
+        headers={
+            "Content-Type": "application/json",
+            **_signed_custom_headers("POST", ingest_path, plot_id, tenant_id, farm_id, body_bytes=bad_body),
+        },
+    )
+    assert r_forged.status_code == 422
+    assert "caller_forged" in r_forged.text
+
+    # 3. Write real .npz raster for 2025-10-09 and ingest via API -> scores pending +7d forecast
+    sdir = artifacts_dir / "real_scenes" / plot_id / "S2_20251009"
+    sdir.mkdir(parents=True, exist_ok=True)
+    h, w = 14, 14
+    dx = (2.660 - 2.655) / w
+    dy = (36.511 - 36.507) / h
+    rs = RasterStore()
+    rs.save_band(str(sdir / "B04.npz"), np.full((h, w), 0.08, dtype=np.float32))
+    rs.save_band(str(sdir / "B08.npz"), np.full((h, w), 0.30, dtype=np.float32))
+    rs.save_band(str(sdir / "B11.npz"), np.full((h, w), 0.22, dtype=np.float32))
+    rs.save_band(str(sdir / "SCL.npz"), np.full((h, w), 4, dtype=np.int16))
+    (sdir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "scene_id": "S2_20251009",
+                "sensor": "sentinel2",
+                "acquisition_datetime": "2025-10-09T10:30:00+00:00",
+                "crs": "EPSG:4326",
+                "transform": [2.655, dx, 0.0, 36.511, 0.0, -dy],
+                "width": w,
+                "height": h,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    good_body = json.dumps(
+        {
+            "qualified_scene": {
+                "scene_id": "S2_20251009",
+                "source": "sentinel2",
+                "acquisition_time": "2025-10-09T10:30:00+00:00",
+                "cloud_score": 0.02,
+                "quality_score": 0.95,
+                "valid_pixel_fraction": 1.0,
+                "resolution_m": 10.0,
+            }
+        }
+    ).encode("utf-8")
+    r_ingest = client.post(
+        ingest_path,
+        content=good_body,
+        headers={
+            "Content-Type": "application/json",
+            **_signed_custom_headers("POST", ingest_path, plot_id, tenant_id, farm_id, body_bytes=good_body),
+        },
+    )
+    assert r_ingest.status_code == 200, r_ingest.text
+    ing_json = r_ingest.json()
+    assert ing_json["scored_now_count"] == 1
+    assert ing_json["qualification"]["verified_score_count"] == 1
+    assert ing_json["qualification"]["qualification_passed"] is False
+
+    # 4. Duplicate delivery is idempotent (0 newly scored, 1 skipped)
+    r_ingest_dup = client.post(
+        ingest_path,
+        content=good_body,
+        headers={
+            "Content-Type": "application/json",
+            **_signed_custom_headers("POST", ingest_path, plot_id, tenant_id, farm_id, body_bytes=good_body),
+        },
+    )
+    assert r_ingest_dup.status_code == 200
+    assert r_ingest_dup.json()["scored_now_count"] == 0
+    assert r_ingest_dup.json()["already_scored_skipped"] == 1
+
+    # 5. Worldline head advances incrementally
+    r_head1 = client.get(
+        head_path,
+        headers=_signed_custom_headers("GET", head_path, plot_id, tenant_id, farm_id),
+    )
+    assert r_head1.status_code == 200
+    head1 = r_head1.json()
+    assert head1["archive_state_version"] != head0["archive_state_version"]
+    assert head1["observation_count"] == 2
+    assert head1["prospective_scored_count"] == 1
+
+    # 6. /prospective-qualification endpoint returns verified score & hold gates
+    qual_path = f"/v2/plots/{plot_id}/prospective-qualification"
+    r_qual = client.get(
+        qual_path,
+        headers=_signed_custom_headers("GET", qual_path, plot_id, tenant_id, farm_id),
+    )
+    assert r_qual.status_code == 200
+    assert r_qual.json()["qualification"]["verified_score_count"] == 1
+    assert r_qual.json()["ledger_summary"]["sqlite_verified"] is True

@@ -8,6 +8,7 @@ import {
   resetHistoricalToLive,
   resolveHistoricalFailure,
   resolveHistoricalSuccess,
+  stepHistoricalPlaybackDate,
 } from "../../src/lib/agribrain/historical-display-identity.mjs";
 
 function makeResp(plotId, asOfDate, version, geomHash = "sha256:g1") {
@@ -96,4 +97,14 @@ test("Atomic Historical Display Identity: 2026 -> delayed 2018 -> 2021 -> stale 
   assert.equal(st.requestedAsOfDate, null);
   assert.equal(st.committed, null);
   assert.match(formatDisplayIdentityToken(st, plotId, "vigor"), /^live\|/);
+
+  // 8. Explicit Knowledge Cutoff K binding and chronological scene playback stepping
+  st = beginHistoricalSelection(st, "2021-04-15", "2021-04-15");
+  assert.equal(st.requestedKnowledgeCutoffK, "2021-04-15");
+  const dates = ["2018-07-15", "2021-04-15", "2026-08-30", "2026-09-01"];
+  assert.equal(stepHistoricalPlaybackDate(dates, null, "first"), "2018-07-15");
+  assert.equal(stepHistoricalPlaybackDate(dates, "2021-04-15", "next"), "2026-08-30");
+  assert.equal(stepHistoricalPlaybackDate(dates, "2021-04-15", "prev"), "2018-07-15");
+  assert.equal(stepHistoricalPlaybackDate(dates, "2020-01-01", "next"), "2021-04-15");
+  assert.equal(stepHistoricalPlaybackDate(dates, "2026-09-01", "last"), "2026-09-01");
 });

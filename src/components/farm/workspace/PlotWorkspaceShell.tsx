@@ -47,6 +47,7 @@ import {
   resolveHistoricalSuccess,
   type HistoricalDisplayState,
 } from "@/lib/agribrain/historical-display-identity.mjs";
+import { detectIncrementalWorldlineUpdate } from "@/lib/agribrain/historical-world-model-view.mjs";
 
 function WorkspaceStateBridge() {
   useWorkspaceStateBridging();
@@ -217,8 +218,15 @@ function PlotWorkspaceShellContent(props: PlotWorkspaceProps) {
   const [historicalDisplay, setHistoricalDisplay] = useState<HistoricalDisplayState<HistoricalIntelligencePayload>>(
     () => createInitialHistoricalDisplayState(),
   );
+  const [liveWorldModelData, setLiveWorldModelData] = useState<HistoricalIntelligencePayload | null>(null);
+  const [liveWorldModelLoading, setLiveWorldModelLoading] = useState(false);
+  const [activeForecastHorizonDays, setActiveForecastHorizonDays] = useState<number | null>(null);
+  const [incrementalUpdateMessage, setIncrementalUpdateMessage] = useState<string | null>(null);
+  const [liveRefreshNonce, setLiveRefreshNonce] = useState(0);
+  const lastLiveHeadRef = useRef<any>(null);
 
   const historicalAsOfDate = historicalDisplay.requestedAsOfDate;
+  const historicalKnowledgeCutoffK = historicalDisplay.requestedKnowledgeCutoffK;
   const historicalLoading = historicalDisplay.loading;
   const historicalError = historicalDisplay.error;
   const currentGeomHash = state.plotScope.geometryHash || null;
@@ -233,16 +241,109 @@ function PlotWorkspaceShellContent(props: PlotWorkspaceProps) {
   const historicalData = isHistoricalCommitted ? historicalDisplay.committed!.data : null;
   const isHistoricalActive = isHistoricalCommitted;
   const isHistoricalTransitionOrFailed = Boolean(historicalAsOfDate && !isHistoricalCommitted);
+  const activeWorldModelData = isHistoricalActive
+    ? historicalData
+    : (!historicalAsOfDate ? liveWorldModelData : null);
   const displayIdentityToken = formatDisplayIdentityToken(historicalDisplay, plotId, activeAsmaeKey);
 
   useEffect(() => {
     setHistoricalDisplay(createInitialHistoricalDisplayState());
+    setLiveWorldModelData(null);
+    setActiveForecastHorizonDays(null);
+    setIncrementalUpdateMessage(null);
+    lastLiveHeadRef.current = null;
     setSirePixelHover(null);
   }, [plotId, currentGeomHash, state.generationId]);
 
   useEffect(() => {
     setSirePixelHover(null);
-  }, [historicalDisplay.requestGeneration, historicalDisplay.committed?.identity.responseGeneration, activeAsmaeKey]);
+  }, [
+    historicalDisplay.requestGeneration,
+    historicalDisplay.committed?.identity.responseGeneration,
+    activeAsmaeKey,
+    activeForecastHorizonDays,
+  ]);
+
+  // Load current World Model intelligence automatically in Live mode & on incremental worldline updates
+  useEffect(() => {
+    if (!plotId || historicalDisplay.requestedAsOfDate) return;
+    const ctrl = new AbortController();
+    let cancelled = false;
+    setLiveWorldModelLoading(true);
+    const params = new URLSearchParams({ plotId });
+    if (farmId) params.set("farmId", farmId);
+    fetch(`/api/agribrain/historical-intelligence?${params.toString()}`, {
+      signal: ctrl.signal,
+      cache: "no-store",
+    })
+      .then(async (res) => {
+        const json = await res.json().catch(() => null);
+        if (!res.ok || !json?.success || !json?.data) return;
+        const payload = json.data as HistoricalIntelligencePayload;
+        if (cancelled || (payload.plot_id && payload.plot_id !== plotId)) return;
+        if (currentGeomHash && payload.geometry_hash && payload.geometry_hash !== currentGeomHash) return;
+        setLiveWorldModelData(payload);
+        lastLiveHeadRef.current = {
+          archive_state_version: payload.archive_state_version,
+          assimilated_observation_count: payload.assimilated_observation_count,
+          prospective_scored_count: payload.prospective_forecast_ledger?.scored_forecast_count ?? 0,
+        };
+      })
+      .catch(() => {
+        // Non-fatal in live mode when archive backend is offline
+      })
+      .finally(() => {
+        if (!cancelled) setLiveWorldModelLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      ctrl.abort();
+    };
+  }, [plotId, farmId, currentGeomHash, historicalDisplay.requestedAsOfDate, liveRefreshNonce]);
+
+  // Incremental worldline head watcher: detects newly assimilated observations & prospective scores
+  useEffect(() => {
+    if (!plotId || typeof window === "undefined") return;
+    let cancelled = false;
+    const checkHead = async () => {
+      if (cancelled || (typeof document !== "undefined" && document.visibilityState === "hidden")) return;
+      try {
+        const params = new URLSearchParams({ plotId, mode: "head" });
+        if (farmId) params.set("farmId", farmId);
+        const res = await fetch(`/api/agribrain/historical-intelligence?${params.toString()}`, {
+          cache: "no-store",
+        });
+        const json = await res.json().catch(() => null);
+        if (!res.ok || !json?.success || !json?.data || cancelled) return;
+        const head = json.data;
+        if (lastLiveHeadRef.current) {
+          const diff = detectIncrementalWorldlineUpdate(lastLiveHeadRef.current, head);
+          if (diff.changed) {
+            lastLiveHeadRef.current = head;
+            setIncrementalUpdateMessage(diff.summaryMessage);
+            setLiveRefreshNonce((n) => n + 1);
+            if (!historicalAsOfDate && scientific.l10.fetchLayer10) {
+              void scientific.l10.fetchLayer10(plotId, farmId, undefined, undefined, props.cropName);
+            }
+          }
+        } else {
+          lastLiveHeadRef.current = head;
+        }
+      } catch {
+        // Ignore transient background poll errors
+      }
+    };
+    const onRefreshEvent = () => {
+      void checkHead();
+    };
+    const intervalId = window.setInterval(checkHead, 25000);
+    window.addEventListener("akaloris:worldline:refresh", onRefreshEvent);
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      window.removeEventListener("akaloris:worldline:refresh", onRefreshEvent);
+    };
+  }, [plotId, farmId, historicalAsOfDate, props.cropName, scientific.l10]);
 
   useEffect(() => {
     if (!historicalDisplay.requestedAsOfDate || !plotId) return;
@@ -294,14 +395,15 @@ function PlotWorkspaceShellContent(props: PlotWorkspaceProps) {
   }, [plotId, farmId, currentGeomHash, historicalDisplay.requestGeneration, historicalDisplay.requestedAsOfDate, historicalDisplay.requestedKnowledgeCutoffK]);
 
   const handleSelectHistoricalDate = useCallback(
-    (dateIso: string) => {
-      setHistoricalDisplay((prev) => beginHistoricalSelection(prev, dateIso));
+    (dateIso: string, knowledgeCutoffK: string | null = null) => {
+      setHistoricalDisplay((prev) => beginHistoricalSelection(prev, dateIso, knowledgeCutoffK));
       setAsmaeSeenLensSeq(scientific.l10.userLensSelectionSeq);
     },
     [scientific.l10.userLensSelectionSeq],
   );
 
   const handleReturnHistoricalToLive = useCallback(() => {
+    setActiveForecastHorizonDays(null);
     setHistoricalDisplay((prev) => resetHistoricalToLive(prev));
   }, []);
 
@@ -312,26 +414,56 @@ function PlotWorkspaceShellContent(props: PlotWorkspaceProps) {
   const pubInventory = rawPub?.surface_inventory || null;
   const validationState = classifyCanonicalHeadValidation(rawPub?.validation);
 
+  const activeForecastEntry = useMemo(() => {
+    if (activeForecastHorizonDays == null || !activeWorldModelData?.causal_forecasts) return null;
+    return (
+      activeWorldModelData.causal_forecasts.find(
+        (fc) => Number(fc.horizon_days) === activeForecastHorizonDays,
+      ) || null
+    );
+  }, [activeForecastHorizonDays, activeWorldModelData]);
+
   const effectivePubSurfaces = useMemo(() => {
+    if (activeForecastEntry && Array.isArray(activeForecastEntry.spatial_forecast_surfaces) && activeForecastEntry.spatial_forecast_surfaces.length > 0) {
+      return activeForecastEntry.spatial_forecast_surfaces;
+    }
     if (isHistoricalActive && Array.isArray(historicalData?.spatial_surfaces)) {
       return historicalData.spatial_surfaces;
     }
     if (isHistoricalTransitionOrFailed) {
       return [];
     }
+    if (pubSurfaces.length > 0) {
+      return pubSurfaces;
+    }
+    if (!historicalAsOfDate && Array.isArray(liveWorldModelData?.spatial_surfaces)) {
+      return liveWorldModelData.spatial_surfaces;
+    }
     return pubSurfaces;
-  }, [isHistoricalActive, isHistoricalTransitionOrFailed, historicalData, pubSurfaces]);
+  }, [activeForecastEntry, isHistoricalActive, isHistoricalTransitionOrFailed, historicalData, pubSurfaces, historicalAsOfDate, liveWorldModelData]);
 
   const effectivePosteriorRecord = useMemo(() => {
-    if (isHistoricalActive && historicalData) {
-      const ledger = historicalData.state_support_ledger || {};
+    if (activeForecastEntry && activeForecastEntry.predicted_states) {
+      const states: Record<string, number> = {};
+      const sigmas: Record<string, number> = {};
+      for (const sKey of ASMAE_13_STATE_ORDER) {
+        const m = activeForecastEntry.predicted_states?.[sKey];
+        const sd = activeForecastEntry.predicted_state_stds?.[sKey];
+        if (typeof m === "number" && Number.isFinite(m)) states[sKey] = m;
+        if (typeof sd === "number" && Number.isFinite(sd)) sigmas[sKey] = sd;
+      }
+      return { states, sigmas };
+    }
+    const sourceData = isHistoricalActive ? historicalData : (!posteriorRecord && !historicalAsOfDate ? liveWorldModelData : null);
+    if (sourceData) {
+      const ledger = sourceData.state_support_ledger || {};
       const states: Record<string, number> = {};
       const sigmas: Record<string, number> = {};
       for (const sKey of ASMAE_13_STATE_ORDER) {
         const st = ledger[sKey]?.support_status;
         if (st && st !== "unsupported") {
-          const m = historicalData.state_means?.[sKey];
-          const sd = historicalData.state_stds?.[sKey];
+          const m = sourceData.state_means?.[sKey];
+          const sd = sourceData.state_stds?.[sKey];
           if (typeof m === "number" && Number.isFinite(m)) states[sKey] = m;
           if (typeof sd === "number" && Number.isFinite(sd)) sigmas[sKey] = sd;
         }
@@ -342,7 +474,7 @@ function PlotWorkspaceShellContent(props: PlotWorkspaceProps) {
       return null;
     }
     return posteriorRecord;
-  }, [isHistoricalActive, isHistoricalTransitionOrFailed, historicalData, posteriorRecord]);
+  }, [activeForecastEntry, isHistoricalActive, isHistoricalTransitionOrFailed, historicalData, posteriorRecord, historicalAsOfDate, liveWorldModelData]);
 
   const effectivePubInventory = useMemo(() => {
     if (isHistoricalActive && historicalData) {
@@ -604,21 +736,23 @@ function PlotWorkspaceShellContent(props: PlotWorkspaceProps) {
             backdropFilter: "blur(8px)",
           }}
         >
-          <span data-testid="hist-floating-badge" style={{ fontWeight: 700, color: isHistoricalActive ? "#e0f2fe" : (historicalError ? "#fecaca" : "#94a3b8") }}>
-            {isHistoricalActive
-              ? `HIST ${historicalData?.as_of_date || historicalAsOfDate}`
-              : (historicalLoading && historicalAsOfDate
-                  ? `LOADING ${historicalAsOfDate}...`
-                  : (historicalError && historicalAsOfDate
-                      ? `UNAVAILABLE ${historicalAsOfDate}`
-                      : "TIME-TRAVEL"))}
+          <span data-testid="hist-floating-badge" style={{ fontWeight: 700, color: activeForecastHorizonDays ? "#ddd6fe" : isHistoricalActive ? "#e0f2fe" : (historicalError ? "#fecaca" : "#94a3b8") }}>
+            {activeForecastHorizonDays
+              ? `FORECAST +${activeForecastHorizonDays}d`
+              : isHistoricalActive
+                ? `HIST ${historicalData?.as_of_date || historicalAsOfDate}${historicalKnowledgeCutoffK ? ` (K:${historicalKnowledgeCutoffK.slice(0, 10)})` : ""}`
+                : (historicalLoading && historicalAsOfDate
+                    ? `LOADING ${historicalAsOfDate}...`
+                    : (historicalError && historicalAsOfDate
+                        ? `UNAVAILABLE ${historicalAsOfDate}`
+                        : "TIME-TRAVEL"))}
           </span>
           {(["2018-07-15", "2021-04-15", "2026-09-01"] as const).map((dt) => (
             <button
               key={dt}
               type="button"
               data-testid={`hist-quick-${dt.slice(0, 4)}`}
-              onClick={() => handleSelectHistoricalDate(dt)}
+              onClick={() => handleSelectHistoricalDate(dt, historicalKnowledgeCutoffK)}
               style={{
                 padding: "2px 7px",
                 borderRadius: "999px",
@@ -633,7 +767,7 @@ function PlotWorkspaceShellContent(props: PlotWorkspaceProps) {
               {dt.slice(0, 4)}
             </button>
           ))}
-          {historicalAsOfDate && (
+          {(historicalAsOfDate || activeForecastHorizonDays != null) && (
             <button
               type="button"
               data-testid="hist-quick-live"
@@ -811,11 +945,16 @@ function PlotWorkspaceShellContent(props: PlotWorkspaceProps) {
           activeAsmaeAvailability={activeAsmaeAvailability}
           sirePixelHover={!isHistoricalTransitionOrFailed && activeAsmaeAvailability?.canRenderPixels ? sirePixelHover : null}
           historicalAsOfDate={historicalAsOfDate}
-          historicalLoading={historicalLoading}
+          historicalKnowledgeCutoffK={historicalKnowledgeCutoffK}
+          activeForecastHorizonDays={activeForecastHorizonDays}
+          incrementalUpdateMessage={incrementalUpdateMessage}
+          historicalLoading={historicalAsOfDate ? historicalLoading : liveWorldModelLoading}
           historicalError={historicalError}
-          historicalData={historicalData}
+          historicalData={activeWorldModelData}
           onSelectHistoricalDate={handleSelectHistoricalDate}
           onReturnHistoricalToLive={handleReturnHistoricalToLive}
+          onSelectForecastHorizon={setActiveForecastHorizonDays}
+          onDismissIncrementalUpdate={() => setIncrementalUpdateMessage(null)}
           onCollapse={() => {
             if (window.matchMedia("(max-width: 820px)").matches) {
               setMobileInspectorOpen(false);

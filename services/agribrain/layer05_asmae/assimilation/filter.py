@@ -11,6 +11,7 @@ V79A changes:
 
 from __future__ import annotations
 
+import copy
 import logging
 import math
 import random
@@ -38,6 +39,10 @@ from ..config import (
 from ..state.descriptors import STATE_DESCRIPTORS, AssimilationPolicy
 
 logger = logging.getLogger(__name__)
+
+# Bounded node/zone chunk size so temporary (batch, n_targets, n_ens) float64
+# assimilation buffers remain strictly bounded even at 67k+ microzones.
+ENKF_NODE_BATCH_SIZE: int = 8192
 
 
 def select_ensemble_size(mode: str, n_microzones: int) -> int:
@@ -695,15 +700,14 @@ def initialize_ensemble(
     # the millions of independent Gaussian samples in native code.
     generator = np.random.default_rng(rng.getrandbits(128))
     shape = (len(node_ids), n_ensemble, N_STATES)
-    values = (
-        np.asarray(mids, dtype=float)[None, None, :]
-        + generator.standard_normal(shape)
-        * np.asarray(spreads, dtype=float)[None, None, :]
-    )
-    values = np.clip(
+    values = generator.standard_normal(shape)
+    values *= np.asarray(spreads, dtype=float)[None, None, :]
+    values += np.asarray(mids, dtype=float)[None, None, :]
+    np.clip(
         values,
         np.asarray(lows, dtype=float)[None, None, :],
         np.asarray(highs, dtype=float)[None, None, :],
+        out=values,
     )
     for state_index, state_name in enumerate(STATE_NAMES):
         posterior = (initial_posterior or {}).get(state_name, {})
@@ -1543,6 +1547,7 @@ def _batch_scalar_etkf_target_update(
     observed_values: Any,
     observation_variance: float,
     node_positions: Any,
+    batch_size: Optional[int] = None,
 ) -> Any:
     """Apply independent scalar ETKF updates without per-zone eigensolves.
 
@@ -1552,6 +1557,10 @@ def _batch_scalar_etkf_target_update(
     to the predicted observation is contracted.  Batching that exact transform
     avoids thousands of identical-size ``eigh`` calls on large plots while
     preserving the result of :func:`_etkf_target_update` for every zone.
+
+    When ``positions.size > batch_size`` (default ``ENKF_NODE_BATCH_SIZE``),
+    zones are processed in bounded slices so temporary ``(B, n_targets, n_ens)``
+    arrays remain strictly bounded in memory.
     """
     import numpy as np
 
@@ -1571,89 +1580,92 @@ def _batch_scalar_etkf_target_update(
     if observed.shape != (positions.size,):
         raise ValueError("batched_scalar_etkf_observation_shape_mismatch")
 
-    if is_array:
-        forecast = ensemble[positions][:, :, target_indices].transpose(0, 2, 1)
-    else:
-        forecast = np.asarray(
-            [
+    effective_batch = ENKF_NODE_BATCH_SIZE if batch_size is None else max(1, int(batch_size))
+    inverse_r = 1.0 / max(float(observation_variance), 1e-12)
+
+    # Guard against hypothetical duplicate node_positions across chunks while
+    # avoiding any full-ensemble copy on normal unique/sorted active_positions.
+    source_ensemble: Any = ensemble
+    if positions.size > effective_batch:
+        strictly_increasing = bool(np.all(positions[1:] > positions[:-1]))
+        if not strictly_increasing and np.unique(positions).size != positions.size:
+            source_ensemble = ensemble.copy() if is_array else copy.deepcopy(ensemble)
+
+    for chunk_start in range(0, positions.size, effective_batch):
+        chunk_end = min(chunk_start + effective_batch, positions.size)
+        pos_chunk = positions[chunk_start:chunk_end]
+        pred_chunk = predicted[chunk_start:chunk_end]
+        obs_chunk = observed[chunk_start:chunk_end]
+
+        if is_array:
+            forecast = source_ensemble[pos_chunk][:, :, target_indices].transpose(0, 2, 1)
+        else:
+            forecast = np.asarray(
                 [
                     [
-                        float(ensemble[node_ids[position]][member][state_index])
-                        for member in range(n_ensemble)
+                        [
+                            float(source_ensemble[node_ids[position]][member][state_index])
+                            for member in range(n_ensemble)
+                        ]
+                        for state_index in target_indices
                     ]
-                    for state_index in target_indices
-                ]
-                for position in positions
-            ],
-            dtype=float,
+                    for position in pos_chunk
+                ],
+                dtype=float,
+            )
+        forecast_mean = np.mean(forecast, axis=2)
+        state_anomalies = forecast - forecast_mean[:, :, None]
+        predicted_mean = np.mean(pred_chunk, axis=1)
+        observation_anomalies = pred_chunk - predicted_mean[:, None]
+        innovation = obs_chunk - predicted_mean
+
+        anomaly_energy = np.einsum(
+            "zn,zn->z", observation_anomalies, observation_anomalies,
         )
-    forecast_mean = np.mean(forecast, axis=2)
-    state_anomalies = forecast - forecast_mean[:, :, None]
-    predicted_mean = np.mean(predicted, axis=1)
-    observation_anomalies = predicted - predicted_mean[:, None]
-    innovation = observed - predicted_mean
+        cross_anomaly = np.einsum(
+            "ztn,zn->zt", state_anomalies, observation_anomalies,
+        )
+        denominator = (n_ensemble - 1) + inverse_r * anomaly_energy
+        analysis_mean = forecast_mean + (
+            cross_anomaly
+            * (inverse_r * innovation / denominator)[:, None]
+        )
 
-    inverse_r = 1.0 / max(float(observation_variance), 1e-12)
-    anomaly_energy = np.einsum(
-        "zn,zn->z", observation_anomalies, observation_anomalies,
-    )
-    cross_anomaly = np.einsum(
-        "ztn,zn->zt", state_anomalies, observation_anomalies,
-    )
-    denominator = (n_ensemble - 1) + inverse_r * anomaly_energy
-    analysis_mean = forecast_mean + (
-        cross_anomaly
-        * (inverse_r * innovation / denominator)[:, None]
-    )
+        contraction = np.sqrt((n_ensemble - 1) / denominator)
+        projection_scale = np.zeros_like(anomaly_energy)
+        nonzero = anomaly_energy > 1e-15
+        projection_scale[nonzero] = (
+            contraction[nonzero] - 1.0
+        ) / anomaly_energy[nonzero]
+        analysis_anomalies = state_anomalies + (
+            projection_scale[:, None, None]
+            * cross_anomaly[:, :, None]
+            * observation_anomalies[:, None, :]
+        )
+        analysis = analysis_mean[:, :, None] + analysis_anomalies
 
-    contraction = np.sqrt((n_ensemble - 1) / denominator)
-    projection_scale = np.zeros_like(anomaly_energy)
-    nonzero = anomaly_energy > 1e-15
-    projection_scale[nonzero] = (
-        contraction[nonzero] - 1.0
-    ) / anomaly_energy[nonzero]
-    analysis_anomalies = state_anomalies + (
-        projection_scale[:, None, None]
-        * cross_anomaly[:, :, None]
-        * observation_anomalies[:, None, :]
-    )
-    analysis = analysis_mean[:, :, None] + analysis_anomalies
-
-    # Publish only after the entire analysis has been calculated from the
-    # frozen forecast, retaining ensemble-member order equivariance.
-    if is_array:
-        analysis_t = analysis.transpose(0, 2, 1)
-        for t_off, s_idx in enumerate(target_indices):
-            ensemble[positions, :, s_idx] = analysis_t[:, :, t_off]
-    else:
-        for zone_offset, position in enumerate(positions):
-            node_id = node_ids[int(position)]
-            for target_offset, state_index in enumerate(target_indices):
-                for member_index in range(n_ensemble):
-                    ensemble[node_id][member_index][state_index] = float(
-                        analysis[zone_offset, target_offset, member_index]
-                    )
+        # Publish only after the chunk analysis has been calculated from the
+        # frozen forecast, retaining ensemble-member order equivariance.
+        if is_array:
+            analysis_t = analysis.transpose(0, 2, 1)
+            for t_off, s_idx in enumerate(target_indices):
+                ensemble[pos_chunk, :, s_idx] = analysis_t[:, :, t_off]
+        else:
+            for zone_offset, position in enumerate(pos_chunk):
+                node_id = node_ids[int(position)]
+                for target_offset, state_index in enumerate(target_indices):
+                    for member_index in range(n_ensemble):
+                        ensemble[node_id][member_index][state_index] = float(
+                            analysis[zone_offset, target_offset, member_index]
+                        )
     return ensemble
 
 
-def _predict_observation_array(
+def _predict_observation_array_core(
     observation_name: str,
-    states: Any,
+    values: np.ndarray,
     sensor: str,
 ):
-    """Evaluate the scalar forward-model equations over a state cube.
-
-    ``states`` has shape ``(..., N_STATES)``.  This is deliberately kept in
-    this assimilation module so the hot path does not perform a Python call
-    for every zone/member pair.  The equations and clipping are identical to
-    the authoritative S1/S2 scalar forward models.
-    """
-    import numpy as np
-
-    values = np.asarray(states, dtype=float)
-    if values.ndim < 2 or values.shape[-1] < N_STATES:
-        raise ValueError("forward_model_state_cube_shape_mismatch")
-
     indices = {name: index for index, name in enumerate(STATE_NAMES)}
     name = str(observation_name or "").lower()
     sensor_name = str(sensor or "").upper()
@@ -1779,6 +1791,45 @@ def _predict_observation_array(
     else:
         return None
     return np.clip(prediction, -1.0, 1.0)
+
+
+def _predict_observation_array(
+    observation_name: str,
+    states: Any,
+    sensor: str,
+    batch_size: Optional[int] = None,
+):
+    """Evaluate the scalar forward-model equations over a state cube.
+
+    ``states`` has shape ``(..., N_STATES)``.  This is deliberately kept in
+    this assimilation module so the hot path does not perform a Python call
+    for every zone/member pair.  The equations and clipping are identical to
+    the authoritative S1/S2 scalar forward models, evaluated in bounded chunks
+    along axis 0 when ``n_nodes > ENKF_NODE_BATCH_SIZE``.
+    """
+    import numpy as np
+
+    values = np.asarray(states, dtype=float)
+    if values.ndim < 2 or values.shape[-1] < N_STATES:
+        raise ValueError("forward_model_state_cube_shape_mismatch")
+
+    effective_batch = ENKF_NODE_BATCH_SIZE if batch_size is None else max(1, int(batch_size))
+    if values.shape[0] <= effective_batch:
+        return _predict_observation_array_core(observation_name, values, sensor)
+
+    first_chunk = _predict_observation_array_core(
+        observation_name, values[:effective_batch], sensor,
+    )
+    if first_chunk is None:
+        return None
+    output = np.empty(values.shape[:-1], dtype=float)
+    output[:effective_batch] = first_chunk
+    for chunk_start in range(effective_batch, values.shape[0], effective_batch):
+        chunk_end = min(chunk_start + effective_batch, values.shape[0])
+        output[chunk_start:chunk_end] = _predict_observation_array_core(
+            observation_name, values[chunk_start:chunk_end], sensor,
+        )
+    return output
 
 
 def update_step_ht(
@@ -2342,6 +2393,7 @@ def _proxy_update_single_obs(
     ensemble, node_ids, obs_name, obs_value,
     mapping, sigma_obs, r_var, rng, target_indices=None,
     precomputed_predictions=None,
+    batch_size: Optional[int] = None,
 ):
     from ..observation.index_state_mapping import validate_forbidden_state_update
 
@@ -2418,51 +2470,63 @@ def _proxy_update_single_obs(
     if n_nodes == 0 or n_ensemble < 2:
         return
 
-    predicted = (
-        precomputed_predictions
-        if precomputed_predictions is not None
-        else _predict_observation_array(obs_name, state_cube, mapping.sensor)
-    )
-    if predicted is None:
-        return
+    effective_batch = ENKF_NODE_BATCH_SIZE if batch_size is None else max(1, int(batch_size))
+    obs_float = float(obs_value)
+    r_var_float = float(r_var)
+    denom_ens = float(n_ensemble - 1)
 
-    finite_mask = np.all(np.isfinite(predicted), axis=1)
-    pred_mean = np.mean(predicted, axis=1)
-    pred_anom = predicted - pred_mean[:, None]
-    pred_var = np.sum(pred_anom * pred_anom, axis=1) / float(n_ensemble - 1)
-    total_var = pred_var + float(r_var)
-    active_mask = finite_mask & (pred_var >= 1e-12) & (total_var > 0.0)
-    active_pos = np.flatnonzero(active_mask)
-    if active_pos.size == 0:
-        return
+    for chunk_start in range(0, n_nodes, effective_batch):
+        chunk_end = min(chunk_start + effective_batch, n_nodes)
+        if precomputed_predictions is not None:
+            pred_chunk = np.asarray(precomputed_predictions[chunk_start:chunk_end], dtype=float)
+        else:
+            pred_chunk = _predict_observation_array(
+                obs_name,
+                state_cube[chunk_start:chunk_end],
+                mapping.sensor,
+                batch_size=effective_batch,
+            )
+            if pred_chunk is None:
+                return
 
-    p_mean = pred_mean[active_pos]
-    p_anom = pred_anom[active_pos]
-    t_var = total_var[active_pos]
-    shrink = 1.0 / (1.0 + np.sqrt(max(float(r_var), 0.0) / t_var))
+        finite_mask = np.all(np.isfinite(pred_chunk), axis=1)
+        pred_mean = np.mean(pred_chunk, axis=1)
+        pred_anom = pred_chunk - pred_mean[:, None]
+        pred_var = np.sum(pred_anom * pred_anom, axis=1) / denom_ens
+        total_var = pred_var + r_var_float
+        active_mask = finite_mask & (pred_var >= 1e-12) & (total_var > 0.0)
+        local_active = np.flatnonzero(active_mask)
+        if local_active.size == 0:
+            continue
 
-    states_sel = state_cube[active_pos][:, :, valid_targets]
-    s_mean = np.mean(states_sel, axis=1)
-    s_anom = states_sel - s_mean[:, None, :]
-    cov = np.einsum("nmt,nm->nt", s_anom, p_anom) / float(n_ensemble - 1)
-    gain = cov / t_var[:, None]
-    analysis_mean = s_mean + gain * (float(obs_value) - p_mean)[:, None]
-    analysis_vals = (
-        analysis_mean[:, None, :]
-        + s_anom
-        - (shrink[:, None] * gain)[:, None, :] * p_anom[:, :, None]
-    )
+        global_active = local_active + chunk_start
+        p_mean = pred_mean[local_active]
+        p_anom = pred_anom[local_active]
+        t_var = total_var[local_active]
+        shrink = 1.0 / (1.0 + np.sqrt(max(r_var_float, 0.0) / t_var))
 
-    if is_ndarray:
-        for t_off, s_idx in enumerate(valid_targets):
-            state_cube[active_pos, :, s_idx] = analysis_vals[:, :, t_off]
-    else:
-        for z_off, pos in enumerate(active_pos):
-            members = ensemble[node_ids[int(pos)]]
+        states_sel = state_cube[global_active][:, :, valid_targets]
+        s_mean = np.mean(states_sel, axis=1)
+        s_anom = states_sel - s_mean[:, None, :]
+        cov = np.einsum("nmt,nm->nt", s_anom, p_anom) / denom_ens
+        gain = cov / t_var[:, None]
+        analysis_mean = s_mean + gain * (obs_float - p_mean)[:, None]
+        analysis_vals = (
+            analysis_mean[:, None, :]
+            + s_anom
+            - (shrink[:, None] * gain)[:, None, :] * p_anom[:, :, None]
+        )
+
+        if is_ndarray:
             for t_off, s_idx in enumerate(valid_targets):
-                col_vals = analysis_vals[z_off, :, t_off].tolist()
-                for m_idx in range(n_ensemble):
-                    members[m_idx][s_idx] = col_vals[m_idx]
+                state_cube[global_active, :, s_idx] = analysis_vals[:, :, t_off]
+        else:
+            for z_off, pos in enumerate(global_active):
+                members = ensemble[node_ids[int(pos)]]
+                for t_off, s_idx in enumerate(valid_targets):
+                    col_vals = analysis_vals[z_off, :, t_off].tolist()
+                    for m_idx in range(n_ensemble):
+                        members[m_idx][s_idx] = col_vals[m_idx]
 
 
 _STATE_LOWS = np.array([STATE_BOUNDS[name][0] for name in STATE_NAMES], dtype=float)
@@ -2587,4 +2651,663 @@ def _extract_observations_from_scene(scene: Any) -> Dict[str, float]:
         name: float(observation.mean)
         for name, observation in pixel_observations.items()
         if observation.n_valid > 0 and math.isfinite(float(observation.mean))
+    }
+
+
+def _dict_reference_update_ht(
+    ensemble: Dict[str, List[List[float]]],
+    scene: Any,
+    operator: Any,
+    node_ids: List[str],
+) -> Tuple[Dict[str, List[List[float]]], List[str]]:
+    """Scalar/dict reference H_t update using per-member forward models and per-zone eigh ETKF."""
+    from ..observation.index_state_mapping import (
+        INDEX_STATE_REGISTRY,
+        validate_forbidden_state_update,
+    )
+    from ..observation.observation_noise import compute_observation_noise
+    from ..observation.pixel_extraction import extract_pixel_observations
+    from ..observation.s1_sar_model import predict_sar_observation
+    from ..observation.s2_forward_model import predict_observation
+
+    observations = extract_pixel_observations(scene)
+    h_matrix = operator.H_matrix
+    n_nodes = len(node_ids)
+    n_ensemble = len(ensemble[node_ids[0]]) if n_nodes > 0 else 0
+    accepted_states: set[str] = set()
+
+    for obs_name in sorted(observations):
+        pixel_obs = observations[obs_name]
+        mapping = INDEX_STATE_REGISTRY.get(obs_name)
+        if mapping is None:
+            continue
+        target_indices = [
+            idx for idx in mapping.target_state_indices
+            if 0 <= idx < len(STATE_NAMES)
+            and not validate_forbidden_state_update(obs_name, idx)
+            and STATE_DESCRIPTORS[idx].assimilation_policy != AssimilationPolicy.NOT_ASSIMILATED
+        ]
+        if not target_indices:
+            continue
+        if not pixel_obs.is_per_pixel or pixel_obs.n_pixels != h_matrix.shape[0]:
+            continue
+
+        zone_pred_rows: List[List[float]] = []
+        valid_forward = True
+        for nid in node_ids:
+            row_preds: List[float] = []
+            for member in ensemble[nid]:
+                val = (
+                    predict_sar_observation(obs_name, member)
+                    if mapping.sensor == "S1"
+                    else predict_observation(obs_name, member)
+                )
+                if val is None or not math.isfinite(float(val)):
+                    valid_forward = False
+                    break
+                row_preds.append(float(val))
+            if not valid_forward:
+                break
+            zone_pred_rows.append(row_preds)
+        if not valid_forward:
+            continue
+
+        zone_predictions = np.asarray(zone_pred_rows, dtype=float)
+        pixel_predictions = np.asarray(h_matrix @ zone_predictions, dtype=float)
+        observed = np.asarray(pixel_obs.values, dtype=float)
+        valid = (
+            np.asarray(pixel_obs.valid_mask, dtype=bool)
+            & np.isfinite(observed)
+            & np.all(np.isfinite(pixel_predictions), axis=1)
+        )
+        valid_indices = np.flatnonzero(valid)
+        if valid_indices.size == 0:
+            continue
+
+        sigma_obs = compute_observation_noise(
+            obs_name,
+            crop_stage=str(getattr(scene, "crop_stage", "") or ""),
+            cloud_fraction=float(getattr(scene, "cloud_fraction", 0.0) or 0.0),
+            valid_support_fraction=float(getattr(scene, "valid_fraction", 0.0) or 0.0),
+            registration_uncertainty_m=float(getattr(operator, "registration_uncertainty_m", 0.0) or 0.0),
+            temporal_aggregation_days=float(getattr(scene, "temporal_aggregation_days", 1.0) or 1.0),
+        )
+        local_support = h_matrix[valid_indices, :]
+        if hasattr(local_support, "maximum") and hasattr(local_support, "tocsr"):
+            local_support = local_support.maximum(0.0).tocsr()
+            support_sums = np.asarray(local_support.sum(axis=0)).reshape(-1)
+            local_support_t = local_support.T.tocsr()
+        else:
+            local_support = np.maximum(np.asarray(local_support, dtype=float), 0.0)
+            support_sums = np.sum(local_support, axis=0)
+            local_support_t = local_support.T
+
+        active_positions = np.flatnonzero(support_sums > 1e-12)
+        if active_positions.size == 0:
+            continue
+        active_sums = support_sums[active_positions]
+        valid_predictions = pixel_predictions[valid_indices, :]
+        valid_observed = observed[valid_indices]
+        weighted_observed = np.asarray(local_support_t @ valid_observed, dtype=float).reshape(-1)
+        weighted_predictions = np.asarray(local_support_t @ valid_predictions, dtype=float)
+        local_predictions = weighted_predictions[active_positions, :] / active_sums[:, None]
+        local_observed = weighted_observed[active_positions] / active_sums
+
+        prior_snapshot = {
+            nid: [[ensemble[nid][m][s] for s in target_indices] for m in range(n_ensemble)]
+            for nid in node_ids
+        }
+        r_var = sigma_obs * sigma_obs
+        for z_idx, pos in enumerate(active_positions):
+            nid = node_ids[int(pos)]
+            _etkf_target_update(
+                ensemble,
+                [nid],
+                target_indices,
+                local_predictions[z_idx : z_idx + 1],
+                local_observed[z_idx : z_idx + 1],
+                r_var,
+            )
+
+        influenced_flags: Dict[int, bool] = {}
+        any_influenced = False
+        for t_off, s_idx in enumerate(target_indices):
+            desc = STATE_DESCRIPTORS[s_idx]
+            scale = (desc.bounds[1] - desc.bounds[0]) if (desc.bounds and desc.bounds[1] > desc.bounds[0]) else 1.0
+            max_dm = 0.0
+            max_vr = 0.0
+            for nid in node_ids:
+                p_vals = [prior_snapshot[nid][m][t_off] for m in range(n_ensemble)]
+                q_vals = [ensemble[nid][m][s_idx] for m in range(n_ensemble)]
+                p_mean = sum(p_vals) / n_ensemble
+                q_mean = sum(q_vals) / n_ensemble
+                p_var = sum((v - p_mean) ** 2 for v in p_vals) / n_ensemble
+                q_var = sum((v - q_mean) ** 2 for v in q_vals) / n_ensemble
+                max_dm = max(max_dm, abs(q_mean - p_mean))
+                max_vr = max(max_vr, max(0.0, p_var - q_var))
+            influenced = (max_dm > 1e-5 * scale) or (max_vr > 1e-7 * (scale ** 2))
+            influenced_flags[s_idx] = influenced
+            if influenced:
+                any_influenced = True
+
+        if not any_influenced:
+            for nid in node_ids:
+                for m in range(n_ensemble):
+                    for t_off, s_idx in enumerate(target_indices):
+                        ensemble[nid][m][s_idx] = prior_snapshot[nid][m][t_off]
+            continue
+
+        for t_off, s_idx in enumerate(target_indices):
+            if influenced_flags[s_idx]:
+                accepted_states.add(STATE_NAMES[s_idx])
+            else:
+                for nid in node_ids:
+                    for m in range(n_ensemble):
+                        ensemble[nid][m][s_idx] = prior_snapshot[nid][m][t_off]
+
+    return ensemble, sorted(accepted_states)
+
+
+def _dict_reference_update_proxy(
+    ensemble: Dict[str, List[List[float]]],
+    scene: Any,
+    node_ids: List[str],
+) -> Tuple[Dict[str, List[List[float]]], List[str]]:
+    """Scalar/dict reference proxy update using per-member forward models and Python loops."""
+    from ..observation.index_state_mapping import (
+        INDEX_STATE_REGISTRY,
+        validate_forbidden_state_update,
+    )
+    from ..observation.observation_noise import compute_observation_noise
+    from ..observation.s1_sar_model import predict_sar_observation
+    from ..observation.s2_forward_model import predict_observation
+
+    available_obs = _extract_observations_from_scene(scene)
+    n_nodes = len(node_ids)
+    n_ensemble = len(ensemble[node_ids[0]]) if n_nodes > 0 else 0
+    accepted_states: set[str] = set()
+
+    for obs_name, obs_value in available_obs.items():
+        mapping = INDEX_STATE_REGISTRY.get(obs_name)
+        if mapping is None:
+            continue
+        target_indices = [
+            idx for idx in mapping.target_state_indices
+            if 0 <= idx < len(STATE_NAMES)
+            and not validate_forbidden_state_update(obs_name, idx)
+            and STATE_DESCRIPTORS[idx].assimilation_policy != AssimilationPolicy.NOT_ASSIMILATED
+        ]
+        if not target_indices or n_ensemble < 2:
+            continue
+
+        sigma_obs = compute_observation_noise(
+            obs_name,
+            crop_stage=str(getattr(scene, "crop_stage", "") or ""),
+            cloud_fraction=float(getattr(scene, "cloud_fraction", 0.0) or 0.0),
+            valid_support_fraction=float(getattr(scene, "valid_fraction", 1.0) or 0.0),
+            registration_uncertainty_m=float(getattr(scene, "registration_uncertainty_m", 0.0) or 0.0),
+            temporal_aggregation_days=float(getattr(scene, "temporal_aggregation_days", 1.0) or 1.0),
+        )
+        r_var = sigma_obs * sigma_obs
+
+        node_preds: Dict[str, List[float]] = {}
+        valid_forward = True
+        for nid in node_ids:
+            preds: List[float] = []
+            for member in ensemble[nid]:
+                val = (
+                    predict_sar_observation(obs_name, member)
+                    if mapping.sensor == "S1"
+                    else predict_observation(obs_name, member)
+                )
+                if val is None or not math.isfinite(float(val)):
+                    valid_forward = False
+                    break
+                preds.append(float(val))
+            if not valid_forward:
+                break
+            node_preds[nid] = preds
+        if not valid_forward:
+            continue
+
+        prior_snapshot = {
+            nid: [[ensemble[nid][m][s] for s in target_indices] for m in range(n_ensemble)]
+            for nid in node_ids
+        }
+
+        for nid in node_ids:
+            members = ensemble[nid]
+            predicted = node_preds[nid]
+            prediction_mean = sum(predicted) / n_ensemble
+            prediction_anomalies = [v - prediction_mean for v in predicted]
+            prediction_variance = sum(v * v for v in prediction_anomalies) / (n_ensemble - 1)
+            total_variance = prediction_variance + r_var
+            if prediction_variance < 1e-12 or total_variance <= 0.0:
+                continue
+            shrink = 1.0 / (1.0 + math.sqrt(max(r_var, 0.0) / total_variance))
+            for s_idx in target_indices:
+                state_values = [float(member[s_idx]) for member in members]
+                state_mean = sum(state_values) / n_ensemble
+                state_anomalies = [v - state_mean for v in state_values]
+                covariance = sum(
+                    state_anomalies[idx] * prediction_anomalies[idx]
+                    for idx in range(n_ensemble)
+                ) / (n_ensemble - 1)
+                gain = covariance / total_variance
+                analysis_mean = state_mean + gain * (float(obs_value) - prediction_mean)
+                for idx in range(n_ensemble):
+                    members[idx][s_idx] = (
+                        analysis_mean + state_anomalies[idx]
+                        - shrink * gain * prediction_anomalies[idx]
+                    )
+
+        influenced_flags: Dict[int, bool] = {}
+        any_influenced = False
+        for t_off, s_idx in enumerate(target_indices):
+            desc = STATE_DESCRIPTORS[s_idx]
+            scale = (desc.bounds[1] - desc.bounds[0]) if (desc.bounds and desc.bounds[1] > desc.bounds[0]) else 1.0
+            max_dm = 0.0
+            max_vr = 0.0
+            for nid in node_ids:
+                p_vals = [prior_snapshot[nid][m][t_off] for m in range(n_ensemble)]
+                q_vals = [ensemble[nid][m][s_idx] for m in range(n_ensemble)]
+                p_mean = sum(p_vals) / n_ensemble
+                q_mean = sum(q_vals) / n_ensemble
+                p_var = sum((v - p_mean) ** 2 for v in p_vals) / n_ensemble
+                q_var = sum((v - q_mean) ** 2 for v in q_vals) / n_ensemble
+                max_dm = max(max_dm, abs(q_mean - p_mean))
+                max_vr = max(max_vr, max(0.0, p_var - q_var))
+            influenced = (max_dm > 1e-5 * scale) or (max_vr > 1e-7 * (scale ** 2))
+            influenced_flags[s_idx] = influenced
+            if influenced:
+                any_influenced = True
+
+        if not any_influenced:
+            for nid in node_ids:
+                for m in range(n_ensemble):
+                    for t_off, s_idx in enumerate(target_indices):
+                        ensemble[nid][m][s_idx] = prior_snapshot[nid][m][t_off]
+            continue
+
+        for t_off, s_idx in enumerate(target_indices):
+            if influenced_flags[s_idx]:
+                accepted_states.add(STATE_NAMES[s_idx])
+            else:
+                for nid in node_ids:
+                    for m in range(n_ensemble):
+                        ensemble[nid][m][s_idx] = prior_snapshot[nid][m][t_off]
+
+    return ensemble, sorted(accepted_states)
+
+
+def _dict_reference_statistics(
+    ensemble: Dict[str, List[List[float]]],
+    node_ids: List[str],
+) -> Dict[str, Dict[str, List[float]]]:
+    """Pure-Python per-node ensemble mean and sample std for reference benchmarking."""
+    means: Dict[str, List[float]] = {}
+    sigmas: Dict[str, List[float]] = {}
+    for nid in node_ids:
+        members = ensemble[nid]
+        n = len(members)
+        m_vals = [sum(member[s] for member in members) / n for s in range(N_STATES)]
+        s_vals = [
+            math.sqrt(sum((member[s] - m_vals[s]) ** 2 for member in members) / max(n - 1, 1))
+            if n > 1 else 0.0
+            for s in range(N_STATES)
+        ]
+        means[nid] = m_vals
+        sigmas[nid] = s_vals
+    return {"means": means, "sigmas": sigmas}
+
+
+def benchmark_enkf_scaling(
+    plot_shapes: Tuple[Tuple[int, int], ...] = ((10, 10), (32, 32), (100, 100)),
+    ensemble_sizes: Tuple[int, ...] = (15, 30),
+    include_dict_reference_max_nodes: int = 400,
+) -> Dict[str, Any]:
+    """Benchmark array-native chunked EnKF runtime, peak heap delta, and dict equivalence.
+
+    Measures:
+      - Wall-clock runtime (ms) for ``ht_per_pixel`` and ``proxy_mean_level`` modes
+        across ``plot_shapes`` and ``ensemble_sizes``.
+      - Peak Python+NumPy heap delta via ``tracemalloc``.
+      - Numerical equivalence (``max_abs_mean_diff``, ``max_abs_sigma_diff``) against
+        the scalar/dict reference implementation on plots with
+        ``n_nodes <= include_dict_reference_max_nodes``.
+      - Adaptive ensemble size selection across ``shadow``, ``standard``,
+        ``certification``, and ``n_microzones > LARGE_PLOT_MICROZONE_THRESHOLD``.
+    """
+    import time as _time
+    import tracemalloc
+    from datetime import timezone
+    from types import SimpleNamespace
+    from scipy import sparse
+
+    from ..geometry.support_contract import build_scene_valid_support
+
+    def _build_bench_scenes(n_rows: int, n_cols: int, t0: datetime) -> List[Any]:
+        gen = np.random.default_rng(1000 + n_rows * 131 + n_cols)
+        b04 = np.full((n_rows, n_cols), 0.12, dtype=float) + gen.uniform(-0.005, 0.005, (n_rows, n_cols))
+        b08 = np.full((n_rows, n_cols), 0.12 * (1.0 + 0.58) / (1.0 - 0.58), dtype=float)
+        s2 = SimpleNamespace(
+            scene_id=f"bench_s2_{n_rows}x{n_cols}",
+            sensor="S2",
+            acquisition_time=t0,
+            crs="EPSG:32631",
+            transform=(500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0),
+            width=n_cols,
+            height=n_rows,
+            source_reality="real_raster",
+            real_provider_product=True,
+            cloud_fraction=0.05,
+            valid_fraction=1.0,
+            crop_stage="vegetative",
+            temporal_aggregation_days=1.0,
+            bands={
+                "B04": b04,
+                "B08": b08,
+                "B05": np.full((n_rows, n_cols), 0.15, dtype=float),
+                "B06": np.full((n_rows, n_cols), 0.25, dtype=float),
+                "B8A": np.full((n_rows, n_cols), 0.35, dtype=float),
+                "B11": np.full((n_rows, n_cols), 0.20, dtype=float),
+                "B12": np.full((n_rows, n_cols), 0.14, dtype=float),
+                "NDWI": np.full((n_rows, n_cols), -0.35, dtype=float),
+                "BSI": np.full((n_rows, n_cols), -0.10, dtype=float),
+            },
+            masks={"SCL": np.full((n_rows, n_cols), 4), "DATAMASK": np.ones((n_rows, n_cols))},
+            valid_support=None,
+            valid_support_hash="",
+        )
+        build_scene_valid_support(s2)
+
+        s1 = SimpleNamespace(
+            scene_id=f"bench_s1_{n_rows}x{n_cols}",
+            sensor="S1",
+            acquisition_time=t0 + timedelta(days=2),
+            crs="EPSG:32631",
+            transform=(500000.0, 10.0, 0.0, 4000000.0, 0.0, -10.0),
+            width=n_cols,
+            height=n_rows,
+            source_reality="real_raster",
+            real_provider_product=True,
+            cloud_fraction=0.0,
+            valid_fraction=1.0,
+            crop_stage="vegetative",
+            temporal_aggregation_days=1.0,
+            bands={
+                "sar_vv": np.full((n_rows, n_cols), 0.35, dtype=float),
+                "sar_vh": np.full((n_rows, n_cols), 0.42, dtype=float),
+                "sar_ratio": np.full((n_rows, n_cols), 0.38, dtype=float),
+            },
+            masks={"DATAMASK": np.ones((n_rows, n_cols))},
+            valid_support=None,
+            valid_support_hash="",
+        )
+        build_scene_valid_support(s1)
+        return [s2, s1]
+
+    def _run_vectorized_pass(
+        scenes: List[Any],
+        ops: List[Any],
+        node_ids: List[str],
+        n_ens: int,
+        priors: dict,
+        crop: dict,
+        weather: dict,
+        soil: dict,
+        seed: int,
+        use_ht: bool,
+    ) -> Dict[str, Any]:
+        rng_local = random.Random(seed)
+        ens, _ = initialize_ensemble(
+            node_ids=node_ids,
+            n_ensemble=n_ens,
+            priors=priors,
+            crop_context=crop,
+            rng=rng_local,
+            scenes=scenes,
+            return_array=True,
+        )
+        prev_t = None
+        for scene, op in zip(scenes, ops):
+            scene_t = getattr(scene, "acquisition_time", None)
+            ens, _ = _forecast_elapsed_interval(
+                ensemble=ens,
+                previous_time=prev_t,
+                current_time=scene_t,
+                priors=priors,
+                crop_context=crop,
+                rng=rng_local,
+                scenes=scenes,
+                weather_daily_series=weather,
+                soil_context=soil,
+                management_events=[],
+            )
+            prev_t = scene_t or prev_t
+            if use_ht:
+                ens, _ = update_step_ht(ens, scene, op, rng_local, node_ids=node_ids)
+            else:
+                ens, _ = update_step_proxy(ens, scene, op, rng_local, node_ids=node_ids)
+            ens = clamp_ensemble(ens)
+        return compute_ensemble_statistics(ens, node_ids)
+
+    def _run_dict_reference_pass(
+        scenes: List[Any],
+        ops: List[Any],
+        node_ids: List[str],
+        n_ens: int,
+        priors: dict,
+        crop: dict,
+        weather: dict,
+        soil: dict,
+        seed: int,
+        use_ht: bool,
+    ) -> Dict[str, Any]:
+        rng_local = random.Random(seed)
+        ens, _ = initialize_ensemble(
+            node_ids=node_ids,
+            n_ensemble=n_ens,
+            priors=priors,
+            crop_context=crop,
+            rng=rng_local,
+            scenes=scenes,
+            return_array=False,
+        )
+        prev_t = None
+        for scene, op in zip(scenes, ops):
+            scene_t = getattr(scene, "acquisition_time", None)
+            if isinstance(prev_t, datetime) and isinstance(scene_t, datetime) and scene_t > prev_t:
+                cursor = prev_t
+                while cursor < scene_t:
+                    next_day = datetime.combine(
+                        cursor.date() + timedelta(days=1),
+                        time.min,
+                        tzinfo=cursor.tzinfo,
+                    )
+                    seg_end = min(scene_t, next_day)
+                    delta_days = (seg_end - cursor).total_seconds() / 86400.0
+                    if delta_days <= 0.0:
+                        break
+                    p_day = cursor.date().isoformat()
+                    ens = forecast_step(
+                        ens,
+                        priors,
+                        crop,
+                        rng_local,
+                        scenes=scenes,
+                        weather_day=_weather_for_day(weather, p_day),
+                        soil_context=soil,
+                        management_events=[],
+                        process_day=p_day,
+                        delta_days=delta_days,
+                    )
+                    cursor = seg_end
+            prev_t = scene_t or prev_t
+            if use_ht:
+                ens, _ = _dict_reference_update_ht(ens, scene, op, node_ids)
+            else:
+                ens, _ = _dict_reference_update_proxy(ens, scene, node_ids)
+            ens = clamp_ensemble(ens)
+        return _dict_reference_statistics(ens, node_ids)
+
+    t0 = datetime(2026, 7, 1, 10, 0, tzinfo=timezone.utc)
+    weather = {
+        (t0 + timedelta(days=d)).date().isoformat(): {
+            "precipitation_mm": 2.5 if d == 1 else 0.0,
+            "et0_mm": 4.0,
+            "temp_max_c": 30.0,
+            "temp_mean_c": 21.5,
+            "humidity_mean_pct": 62.0,
+            "solar_radiation_mj_m2": 20.0,
+        }
+        for d in range(4)
+    }
+    soil = {"field_capacity": 0.33, "wilting_point": 0.14, "rooting_depth_m": 0.45}
+    crop = {"crop_coefficient": 1.0}
+    priors = {"layer2": {"usable_as_prior": True, "growth_position": 0.55}}
+
+    # Warm up imports and sparse/NumPy kernels once on a tiny 2x2 plot so first
+    # benchmark row reflects steady-state runtime rather than module import cost.
+    warm_nodes = [f"mz_{r:03d}_{c:03d}" for r in range(2) for c in range(2)]
+    warm_scenes = _build_bench_scenes(2, 2, t0)
+    warm_ops = [
+        SimpleNamespace(
+            scene_id=s.scene_id,
+            source_crs=s.crs,
+            valid_support_hash=s.valid_support_hash,
+            target_resolution_m=10,
+            H_matrix=sparse.eye(4, format="csr", dtype=float),
+            node_ids=warm_nodes,
+            registration_uncertainty_m=0.0,
+        )
+        for s in warm_scenes
+    ]
+    _run_vectorized_pass(warm_scenes, warm_ops, warm_nodes, 4, priors, crop, weather, soil, 7, True)
+    _run_dict_reference_pass(warm_scenes, warm_ops, warm_nodes, 4, priors, crop, weather, soil, 7, True)
+
+    benchmarks: List[Dict[str, Any]] = []
+    for n_rows, n_cols in plot_shapes:
+        n_nodes = int(n_rows) * int(n_cols)
+        node_ids = [f"mz_{r:03d}_{c:03d}" for r in range(int(n_rows)) for c in range(int(n_cols))]
+        scenes = _build_bench_scenes(int(n_rows), int(n_cols), t0)
+        ops_ht = [
+            SimpleNamespace(
+                scene_id=s.scene_id,
+                source_crs=s.crs,
+                valid_support_hash=s.valid_support_hash,
+                target_resolution_m=10,
+                H_matrix=sparse.eye(n_nodes, format="csr", dtype=float),
+                node_ids=node_ids,
+                registration_uncertainty_m=0.0,
+            )
+            for s in scenes
+        ]
+        ops_proxy = [
+            SimpleNamespace(
+                scene_id=s.scene_id,
+                source_crs=s.crs,
+                valid_support_hash=s.valid_support_hash,
+                target_resolution_m=10,
+                H_matrix=None,
+            )
+            for s in scenes
+        ]
+
+        for n_ens in ensemble_sizes:
+            n_ens_int = int(n_ens)
+            for mode_name, ops, use_ht in (
+                ("ht_per_pixel", ops_ht, True),
+                ("proxy_mean_level", ops_proxy, False),
+            ):
+                seed = 3100 + n_nodes * 7 + n_ens_int * 3 + (1 if use_ht else 2)
+
+                # 1. Uninstrumented wall-clock pass (no tracemalloc hook overhead)
+                start_ns = _time.perf_counter_ns()
+                vec_stats = _run_vectorized_pass(
+                    scenes, ops, node_ids, n_ens_int, priors, crop, weather, soil, seed, use_ht,
+                )
+                elapsed_ms = (_time.perf_counter_ns() - start_ns) / 1_000_000.0
+
+                # 2. Dedicated tracemalloc peak-heap delta pass
+                was_tracing = tracemalloc.is_tracing()
+                if not was_tracing:
+                    tracemalloc.start()
+                tracemalloc.reset_peak()
+                base_bytes, _ = tracemalloc.get_traced_memory()
+                _run_vectorized_pass(
+                    scenes, ops, node_ids, n_ens_int, priors, crop, weather, soil, seed, use_ht,
+                )
+                _, peak_bytes = tracemalloc.get_traced_memory()
+                if not was_tracing:
+                    tracemalloc.stop()
+                peak_delta_bytes = max(0, int(peak_bytes - base_bytes))
+
+                compared = n_nodes <= int(include_dict_reference_max_nodes)
+                ref_ms: Optional[float] = None
+                speedup: Optional[float] = None
+                max_mean_diff: Optional[float] = None
+                max_sigma_diff: Optional[float] = None
+
+                if compared:
+                    ref_start_ns = _time.perf_counter_ns()
+                    ref_stats = _run_dict_reference_pass(
+                        scenes, ops, node_ids, n_ens_int, priors, crop, weather, soil, seed, use_ht,
+                    )
+                    ref_ms = (_time.perf_counter_ns() - ref_start_ns) / 1_000_000.0
+                    speedup = ref_ms / max(elapsed_ms, 1e-6)
+                    vec_means = np.asarray([vec_stats["means"][nid] for nid in node_ids], dtype=float)
+                    ref_means = np.asarray([ref_stats["means"][nid] for nid in node_ids], dtype=float)
+                    vec_sigmas = np.asarray([vec_stats["sigmas"][nid] for nid in node_ids], dtype=float)
+                    ref_sigmas = np.asarray([ref_stats["sigmas"][nid] for nid in node_ids], dtype=float)
+                    max_mean_diff = float(np.max(np.abs(vec_means - ref_means)))
+                    max_sigma_diff = float(np.max(np.abs(vec_sigmas - ref_sigmas)))
+
+                benchmarks.append({
+                    "plot_shape": [int(n_rows), int(n_cols)],
+                    "n_nodes": n_nodes,
+                    "n_ensemble": n_ens_int,
+                    "mode": mode_name,
+                    "chunked": bool(n_nodes > ENKF_NODE_BATCH_SIZE),
+                    "wall_time_ms": round(elapsed_ms, 4),
+                    "peak_heap_delta_bytes": peak_delta_bytes,
+                    "peak_heap_delta_mb": round(peak_delta_bytes / (1024.0 * 1024.0), 4),
+                    "dict_reference_compared": compared,
+                    "dict_reference_wall_time_ms": round(ref_ms, 4) if ref_ms is not None else None,
+                    "speedup_vs_dict_reference": round(speedup, 4) if speedup is not None else None,
+                    "max_abs_mean_diff": max_mean_diff,
+                    "max_abs_sigma_diff": max_sigma_diff,
+                })
+
+    small_n = min(100, LARGE_PLOT_MICROZONE_THRESHOLD)
+    large_n = LARGE_PLOT_MICROZONE_THRESHOLD + 5000
+    adaptive_modes = ("shadow", "standard", "certification", "training_export")
+    adaptive_selection = {
+        "small_plot_n_microzones": small_n,
+        "large_plot_n_microzones": large_n,
+        "by_mode": {
+            m: {
+                "small_plot": select_ensemble_size(m, small_n),
+                "large_plot": select_ensemble_size(m, large_n),
+            }
+            for m in adaptive_modes
+        },
+        "by_plot_shape": {
+            f"{int(r)}x{int(c)}": {
+                "n_microzones": int(r) * int(c),
+                "exceeds_large_plot_threshold": (int(r) * int(c)) > LARGE_PLOT_MICROZONE_THRESHOLD,
+                "shadow": select_ensemble_size("shadow", int(r) * int(c)),
+                "standard": select_ensemble_size("standard", int(r) * int(c)),
+                "certification": select_ensemble_size("certification", int(r) * int(c)),
+            }
+            for r, c in plot_shapes
+        },
+    }
+
+    return {
+        "node_batch_size": ENKF_NODE_BATCH_SIZE,
+        "large_plot_microzone_threshold": LARGE_PLOT_MICROZONE_THRESHOLD,
+        "include_dict_reference_max_nodes": int(include_dict_reference_max_nodes),
+        "adaptive_ensemble_selection": adaptive_selection,
+        "benchmarks": benchmarks,
     }

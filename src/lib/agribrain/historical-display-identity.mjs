@@ -121,3 +121,36 @@ export function formatDisplayIdentityToken(state, plotId, activeSurfaceKey) {
     `gen:${id.responseGeneration}`,
   ].join("|");
 }
+
+export function stepHistoricalPlaybackDate(availableDates, currentDate, direction) {
+  const sorted = Array.isArray(availableDates)
+    ? [...new Set(availableDates.filter((d) => typeof d === "string" && d.trim()).map((d) => d.slice(0, 10)))].sort()
+    : [];
+  if (sorted.length === 0) {
+    return null;
+  }
+  if (direction === "first") {
+    return sorted[0];
+  }
+  if (direction === "last") {
+    return sorted[sorted.length - 1];
+  }
+  const curDay = typeof currentDate === "string" && currentDate.trim() ? currentDate.slice(0, 10) : null;
+  if (!curDay) {
+    return direction === "prev" ? sorted[sorted.length - 1] : sorted[0];
+  }
+  const exactIdx = sorted.indexOf(curDay);
+  if (exactIdx >= 0) {
+    if (direction === "prev") {
+      return sorted[Math.max(0, exactIdx - 1)];
+    }
+    return sorted[Math.min(sorted.length - 1, exactIdx + 1)];
+  }
+  // Nearest neighbor step when currentDate sits between scene acquisition dates
+  if (direction === "prev") {
+    const prior = sorted.filter((d) => d < curDay);
+    return prior.length > 0 ? prior[prior.length - 1] : sorted[0];
+  }
+  const after = sorted.filter((d) => d > curDay);
+  return after.length > 0 ? after[0] : sorted[sorted.length - 1];
+}

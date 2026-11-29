@@ -1025,7 +1025,7 @@ def api_v2_historical_intelligence(
     ledger_sig = f"{int(iss_path.stat().st_mtime_ns) if iss_path.is_file() else 0}:{int(scr_path.stat().st_mtime_ns) if scr_path.is_file() else 0}"
     archive_state_version = (
         f"wl={len(wl_events)}:{wl_head_id[:12]}|cp={cp_sig}|rpt={rpt_mtime}|dom={dom_mtime}|ldgr={ledger_sig}"
-        f"|gh={geometry_hash[:12]}|dscope={dom_scope_sig}|wm=v2.1|rm={RECONSTRUCTOR_MODEL_VERSION}|cal={CALIBRATION_VERSION}"
+        f"|gh={geometry_hash[:12]}|dscope={dom_scope_sig}|wm=v3.1|rm={RECONSTRUCTOR_MODEL_VERSION}|cal={CALIBRATION_VERSION}"
     )
     cache_key = (namespace.stable_key(), plot_id, target_T, clean_kc, archive_state_version)
 
@@ -1533,6 +1533,25 @@ def api_v2_historical_intelligence(
         as_of_time=target_T,
     )
 
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        ProspectiveObservationScoringPipeline,
+    )
+
+    scoring_pipeline = ProspectiveObservationScoringPipeline(
+        worldline=worldline,
+        ledger=prospective_ledger,
+        scene_store=reconstructor.scene_store,
+        reconstructor=reconstructor,
+    )
+    continuous_prospective_qualification = scoring_pipeline.evaluate_continuous_qualification(
+        plot_id=plot_id,
+        tenant_id=namespace.tenant_id,
+        farm_id=namespace.farm_id,
+        geometry_hash=geometry_hash,
+        crop_identity_verified=bool((dom_identity_api or {}).get("crop_identity_verified")),
+        as_of_time=target_T,
+    )
+
     payload = {
         "available": bool(q_res.get("available")),
         "reason": q_res.get("reason"),
@@ -1616,6 +1635,7 @@ def api_v2_historical_intelligence(
         "withheld_reprocessed_after_k_count": withheld_reprocessed_after_k,
         "crop_identity_timeline": filtered_crop_timeline,
         "prospective_forecast_ledger": prospective_summary,
+        "continuous_prospective_qualification": continuous_prospective_qualification,
         "epistemic_skill_separation": {
             "doctrine": "reconstruction_skill != prospective_forecast_skill != causal_intervention_skill",
             "reconstruction_scope": "historical_archive_backfill_diagnostic",
@@ -1646,6 +1666,368 @@ def api_v2_historical_intelligence(
         _HIST_INTEL_RESPONSE_CACHE[cache_key] = raw_bytes
 
     return Response(content=raw_bytes, media_type="application/json", headers={"Cache-Control": "no-cache"})
+
+
+def _invalidate_hist_intel_cache_for_plot(namespace_key: str, plot_id: str) -> None:
+    """Evict cached historical-intelligence responses for a plot after worldline/score mutations."""
+    with _HIST_INTEL_RESPONSE_CACHE_LOCK:
+        stale_keys = [
+            k for k in _HIST_INTEL_RESPONSE_CACHE.keys()
+            if len(k) >= 2 and k[0] == namespace_key and k[1] == plot_id
+        ]
+        for k in stale_keys:
+            _HIST_INTEL_RESPONSE_CACHE.pop(k, None)
+
+
+def _resolve_plot_world_model_runtime(plot_id: str, namespace: PlotNamespace) -> Dict[str, Any]:
+    """Resolve authenticated 4-part plot scope, worldline, scene store, reconstructor, and V3.1 scoring pipeline."""
+    if namespace.plot_id != plot_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Header X-Plot-Id does not match URL path parameter plot_id",
+        )
+    if not str(namespace.farm_id or "").strip():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Authenticated farm_id is required for 4-part plot scope",
+        )
+
+    from services.agribrain.geometry_contract import compute_geometry_hash
+    from services.agribrain.layer0.asmae_scene_products.scene_product_store import SceneProductStore
+    from services.agribrain.layer05_asmae.history.domain_chronology import validate_domain_cache_scope
+    from services.agribrain.layer05_asmae.history.historical_state_reconstructor import (
+        CALIBRATION_VERSION,
+        RECONSTRUCTOR_MODEL_VERSION,
+        HistoricalStateReconstructor,
+    )
+    from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import ProspectiveForecastLedger
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        ProspectiveObservationScoringPipeline,
+    )
+    from services.agribrain.layer05_asmae.history.world_model_contracts import canonical_domain_cache_path
+    from services.agribrain.scripts.run_archive_pilot import COHORT_GEOMETRIES, _wkt_to_geojson_and_centroid
+    from services.agribrain.world_model.canonical_worldline import CanonicalWorldlineService
+
+    artifacts_dir = Path(os.getenv("AGRIBRAIN_ARTIFACTS_DIR") or (Path(__file__).resolve().parents[1] / "artifacts"))
+    ns_name = "default"
+    scoped_report_dir = artifacts_dir / "archive_pilot_reports" / namespace.tenant_id / namespace.farm_id / plot_id
+    summary_path = scoped_report_dir / "historical_state_intelligence_summary.json"
+    summary_data: Dict[str, Any] = {}
+    if summary_path.is_file():
+        try:
+            loaded = json.loads(summary_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(loaded, dict)
+                and str(loaded.get("tenant_id") or "").strip() == namespace.tenant_id
+                and str(loaded.get("farm_id") or "").strip() == namespace.farm_id
+                and str(loaded.get("plot_id") or "").strip() == plot_id
+            ):
+                summary_data = loaded
+        except Exception:
+            summary_data = {}
+
+    polygon_geojson: Optional[Dict[str, Any]] = summary_data.get("polygon_geojson")
+    if polygon_geojson is None and plot_id in COHORT_GEOMETRIES:
+        polygon_geojson, _, _ = _wkt_to_geojson_and_centroid(COHORT_GEOMETRIES[plot_id])
+
+    geometry_hash = str(summary_data.get("geometry_hash") or "").strip()
+    if not geometry_hash and polygon_geojson is not None:
+        geometry_hash = compute_geometry_hash(polygon_geojson)
+    if not geometry_hash:
+        try:
+            head_snap = _plot_snapshot_store.load_snapshot(namespace=namespace, plot_id=plot_id)
+            if isinstance(head_snap, dict):
+                geometry_hash = str(head_snap.get("geometry_hash") or "").strip()
+                if polygon_geojson is None and isinstance(head_snap.get("polygon_geojson"), dict):
+                    polygon_geojson = head_snap["polygon_geojson"]
+        except Exception:
+            geometry_hash = ""
+    if not geometry_hash:
+        # Also inspect canonical worldline events if already initialized
+        wl_probe = CanonicalWorldlineService(
+            root=artifacts_dir / "historical_intelligence_worldlines",
+            require_durable_anchor=False,
+        )
+        probe_events = wl_probe.load_all_events(plot_id, tenant_id=namespace.tenant_id, namespace=ns_name)
+        for ev in reversed(probe_events):
+            oq = (ev.get("payload") or {}).get("observation_qualified") or {}
+            if oq.get("geometry_hash"):
+                geometry_hash = str(oq["geometry_hash"]).strip()
+                break
+    if not geometry_hash:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Historical intelligence archive not initialized for this plot",
+        )
+
+    scoped_dom_cache = canonical_domain_cache_path(
+        artifacts_dir,
+        tenant_id=namespace.tenant_id,
+        farm_id=namespace.farm_id,
+        plot_id=plot_id,
+        geometry_hash=geometry_hash,
+    )
+    legacy_dom_cache = artifacts_dir / "multiplot_meta" / f"{plot_id}_domain.json"
+    dom_cand = scoped_dom_cache if scoped_dom_cache.is_file() else (legacy_dom_cache if legacy_dom_cache.is_file() else None)
+    dom_mtime = 0
+    dom_scope_ok = False
+    dom_scope_reason = "domain_cache_absent"
+    crop_identity_verified = False
+    if dom_cand is not None:
+        try:
+            dom_mtime = int(dom_cand.stat().st_mtime_ns)
+            loaded_dom = json.loads(dom_cand.read_text(encoding="utf-8"))
+            dom_scope_ok, dom_scope_reason = validate_domain_cache_scope(
+                loaded_dom,
+                expected_tenant_id=namespace.tenant_id,
+                expected_farm_id=namespace.farm_id,
+                expected_plot_id=plot_id,
+                expected_geometry_hash=geometry_hash,
+                geometry_hash_fn=compute_geometry_hash,
+            )
+            if dom_scope_ok and isinstance(loaded_dom, dict):
+                crop_identity_verified = bool((loaded_dom.get("domain_identity") or {}).get("crop_identity_verified"))
+        except Exception:
+            dom_scope_ok = False
+            dom_scope_reason = "domain_cache_parse_error"
+
+    worldline = CanonicalWorldlineService(
+        root=artifacts_dir / "historical_intelligence_worldlines",
+        require_durable_anchor=False,
+    )
+    scene_store = SceneProductStore(plot_id)
+    reconstructor = HistoricalStateReconstructor(
+        worldline=worldline,
+        checkpoint_root=artifacts_dir / "historical_intelligence_checkpoints",
+        scene_store=scene_store,
+    )
+    ledger = ProspectiveForecastLedger(
+        artifacts_dir / "prospective_forecast_ledger",
+        require_worldline_proof=True,
+    )
+    pipeline = ProspectiveObservationScoringPipeline(
+        worldline=worldline,
+        ledger=ledger,
+        scene_store=scene_store,
+        reconstructor=reconstructor,
+    )
+
+    wl_events = worldline.load_all_events(plot_id, tenant_id=namespace.tenant_id, namespace=ns_name)
+    wl_head_id = str(wl_events[-1].get("event_id") or "") if wl_events else "none"
+    cp_idx = reconstructor.load_checkpoint_index(plot_id, namespace.tenant_id, ns_name)
+    cp_sig = f"{cp_idx.get('latest_worldline_posterior_event_id') or ''}:{cp_idx.get('updated_at') or ''}:{len(cp_idx.get('active_chain') or [])}"
+    rpt_mtime = int(summary_path.stat().st_mtime_ns) if (summary_data and summary_path.is_file()) else 0
+    dom_scope_sig = hashlib.sha256(
+        f"{dom_mtime}:{geometry_hash}:{namespace.tenant_id}:{namespace.farm_id}:{int(dom_scope_ok)}:{dom_scope_reason}".encode("utf-8")
+    ).hexdigest()[:12]
+    iss_path = ledger._issuance_path(
+        plot_id=plot_id,
+        tenant_id=namespace.tenant_id,
+        farm_id=namespace.farm_id,
+        geometry_hash=geometry_hash,
+    )
+    scr_path = ledger._scores_path(
+        plot_id=plot_id,
+        tenant_id=namespace.tenant_id,
+        farm_id=namespace.farm_id,
+        geometry_hash=geometry_hash,
+    )
+    ledger_sig = f"{int(iss_path.stat().st_mtime_ns) if iss_path.is_file() else 0}:{int(scr_path.stat().st_mtime_ns) if scr_path.is_file() else 0}"
+    archive_state_version = (
+        f"wl={len(wl_events)}:{wl_head_id[:12]}|cp={cp_sig}|rpt={rpt_mtime}|dom={dom_mtime}|ldgr={ledger_sig}"
+        f"|gh={geometry_hash[:12]}|dscope={dom_scope_sig}|wm=v3.1|rm={RECONSTRUCTOR_MODEL_VERSION}|cal={CALIBRATION_VERSION}"
+    )
+
+    return {
+        "artifacts_dir": artifacts_dir,
+        "ns_name": ns_name,
+        "geometry_hash": geometry_hash,
+        "polygon_geojson": polygon_geojson,
+        "crop_identity_verified": crop_identity_verified,
+        "worldline": worldline,
+        "scene_store": scene_store,
+        "reconstructor": reconstructor,
+        "ledger": ledger,
+        "pipeline": pipeline,
+        "wl_events": wl_events,
+        "archive_state_version": archive_state_version,
+    }
+
+
+@app.get("/v2/plots/{plot_id}/worldline-head")
+def api_v2_plot_worldline_head(
+    plot_id: str,
+    namespace: PlotNamespace = Depends(require_internal_service_request),
+):
+    """Lightweight authenticated worldline & prospective-ledger head check for incremental UI updates."""
+    ctx = _resolve_plot_world_model_runtime(plot_id, namespace)
+    wl_events = ctx["wl_events"]
+    obs_events = [e for e in wl_events if e.get("event_type") == "OBSERVATION_QUALIFIED"]
+    last_obs_time = (
+        obs_events[-1].get("observation_or_valid_time") or obs_events[-1].get("effective_at")
+        if obs_events
+        else None
+    )
+    ledger_sum = ctx["ledger"].summarize(
+        plot_id=plot_id,
+        tenant_id=namespace.tenant_id,
+        farm_id=namespace.farm_id,
+        geometry_hash=ctx["geometry_hash"],
+    )
+    return {
+        "plot_id": plot_id,
+        "tenant_id": namespace.tenant_id,
+        "farm_id": namespace.farm_id,
+        "geometry_hash": ctx["geometry_hash"],
+        "archive_state_version": ctx["archive_state_version"],
+        "worldline_event_count": len(wl_events),
+        "observation_count": len(obs_events),
+        "assimilated_observation_count": len(obs_events),
+        "latest_event_id": wl_events[-1].get("event_id") if wl_events else None,
+        "last_observation_time": last_obs_time,
+        "prospective_issuance_count": int(ledger_sum.get("issuance_count") or 0),
+        "prospective_scored_count": int(ledger_sum.get("scored_forecast_count") or 0),
+        "prospective_verified_score_count": int(ledger_sum.get("worldline_verified_score_count") or 0),
+        "prospective_ledger_status": ledger_sum.get("status"),
+    }
+
+
+@app.get("/v2/plots/{plot_id}/prospective-qualification")
+def api_v2_plot_prospective_qualification(
+    plot_id: str,
+    as_of: Optional[str] = Query(default=None),
+    namespace: PlotNamespace = Depends(require_internal_service_request),
+):
+    """Continuous scientific qualification & prospective forecast ledger status for a plot."""
+    ctx = _resolve_plot_world_model_runtime(plot_id, namespace)
+    qual = ctx["pipeline"].evaluate_continuous_qualification(
+        plot_id=plot_id,
+        tenant_id=namespace.tenant_id,
+        farm_id=namespace.farm_id,
+        geometry_hash=ctx["geometry_hash"],
+        crop_identity_verified=ctx["crop_identity_verified"],
+        as_of_time=as_of,
+    )
+    summary = ctx["ledger"].summarize(
+        plot_id=plot_id,
+        tenant_id=namespace.tenant_id,
+        farm_id=namespace.farm_id,
+        geometry_hash=ctx["geometry_hash"],
+        as_of_time=as_of,
+    )
+    return {
+        "plot_id": plot_id,
+        "tenant_id": namespace.tenant_id,
+        "farm_id": namespace.farm_id,
+        "geometry_hash": ctx["geometry_hash"],
+        "qualification": qual,
+        "ledger_summary": summary,
+    }
+
+
+@app.post("/v2/plots/{plot_id}/prospective-observations/reconcile")
+async def api_v2_reconcile_prospective_observations(
+    plot_id: str,
+    request: Request,
+    namespace: PlotNamespace = Depends(require_internal_service_request),
+):
+    """Idempotently match and score pending prospective forecasts against authoritative worldline observations."""
+    from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import ProspectiveLedgerError
+
+    raw_body = await request.body()
+    body_dict: Dict[str, Any] = {}
+    if raw_body:
+        try:
+            parsed = json.loads(raw_body.decode("utf-8"))
+            if isinstance(parsed, dict):
+                body_dict = parsed
+        except Exception:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON request body") from None
+
+    ctx = _resolve_plot_world_model_runtime(plot_id, namespace)
+    try:
+        reconcile_res = ctx["pipeline"].reconcile_plot_prospective_scores(
+            plot_id=plot_id,
+            tenant_id=namespace.tenant_id,
+            farm_id=namespace.farm_id,
+            geometry_hash=ctx["geometry_hash"],
+            polygon_geojson=ctx["polygon_geojson"],
+            namespace=ctx["ns_name"],
+            scene_store=ctx["scene_store"],
+            as_of_time=body_dict.get("as_of_time"),
+            prediction_source=str(body_dict.get("prediction_source") or "calibrated"),
+            issue_next_forecasts=bool(body_dict.get("issue_next_forecasts")),
+            reconstructor=ctx["reconstructor"],
+        )
+        qualification = ctx["pipeline"].evaluate_continuous_qualification(
+            plot_id=plot_id,
+            tenant_id=namespace.tenant_id,
+            farm_id=namespace.farm_id,
+            geometry_hash=ctx["geometry_hash"],
+            crop_identity_verified=ctx["crop_identity_verified"],
+            as_of_time=body_dict.get("as_of_time"),
+        )
+    except ProspectiveLedgerError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    _invalidate_hist_intel_cache_for_plot(namespace.stable_key(), plot_id)
+    return {
+        "plot_id": plot_id,
+        "geometry_hash": ctx["geometry_hash"],
+        "reconciliation": reconcile_res,
+        "qualification": qualification,
+    }
+
+
+@app.post("/v2/plots/{plot_id}/prospective-observations/ingest")
+async def api_v2_ingest_and_score_prospective_observation(
+    plot_id: str,
+    request: Request,
+    namespace: PlotNamespace = Depends(require_internal_service_request),
+):
+    """Verify physical raster arrival on disk, commit OBSERVATION_QUALIFIED, and score pending forecasts."""
+    from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import ProspectiveLedgerError
+
+    raw_body = await request.body()
+    if not raw_body:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="JSON request body required")
+    try:
+        body_dict = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON request body") from None
+    if not isinstance(body_dict, dict):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="JSON object body required")
+
+    forbidden_top = {"y_obs", "forged_y_obs", "obs_committed_at", "committed_at"}.intersection(body_dict.keys())
+    if forbidden_top:
+        raise HTTPException(
+            status_code=422,
+            detail=f"caller_forged_observation_fields_rejected:{sorted(forbidden_top)}",
+        )
+
+    ctx = _resolve_plot_world_model_runtime(plot_id, namespace)
+    try:
+        ingest_res = ctx["pipeline"].ingest_and_score_observation(
+            plot_id=plot_id,
+            tenant_id=namespace.tenant_id,
+            farm_id=namespace.farm_id,
+            geometry_hash=ctx["geometry_hash"],
+            polygon_geojson=ctx["polygon_geojson"],
+            namespace=ctx["ns_name"],
+            observation_event_id=body_dict.get("observation_event_id"),
+            qualified_scene=body_dict.get("qualified_scene"),
+            scene_store=ctx["scene_store"],
+            as_of_time=body_dict.get("as_of_time"),
+            prediction_source=str(body_dict.get("prediction_source") or "calibrated"),
+            issue_next_forecasts=bool(body_dict.get("issue_next_forecasts")),
+            reconstructor=ctx["reconstructor"],
+            crop_identity_verified=ctx["crop_identity_verified"],
+        )
+    except (ProspectiveLedgerError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    _invalidate_hist_intel_cache_for_plot(namespace.stable_key(), plot_id)
+    return ingest_res
 
 
 _SENSITIVE_BENCHMARK_KEYS = {

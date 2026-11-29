@@ -14,7 +14,10 @@ import asyncio
 import copy
 from datetime import datetime, timezone, timedelta
 import os
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from irrigation_runtime.actuator import IrrigationActuator
 from irrigation_runtime.dispatcher import CommandDispatcher
@@ -137,10 +140,30 @@ def _make_budget(daily: float = 10.0, season: float = 100.0) -> WaterBudget:
 
 class TestRC01ToRC07Remediation(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        self._prev_quota_dir = os.environ.get("AGRIBRAIN_QUOTA_DIR")
+        self._prev_stop_dir = os.environ.get("AGRIBRAIN_STOP_RECEIPT_DIR")
+        quota_dir = os.path.join(self._tmp_dir.name, "quota")
+        stop_dir = os.path.join(self._tmp_dir.name, "stop_receipts")
+        os.makedirs(quota_dir, exist_ok=True)
+        os.makedirs(stop_dir, exist_ok=True)
+        os.environ["AGRIBRAIN_QUOTA_DIR"] = quota_dir
+        os.environ["AGRIBRAIN_STOP_RECEIPT_DIR"] = stop_dir
         SharedQuotaStore.reset()
 
     def tearDown(self):
-        SharedQuotaStore.reset()
+        try:
+            SharedQuotaStore.reset()
+        finally:
+            if self._prev_quota_dir is None:
+                os.environ.pop("AGRIBRAIN_QUOTA_DIR", None)
+            else:
+                os.environ["AGRIBRAIN_QUOTA_DIR"] = self._prev_quota_dir
+            if self._prev_stop_dir is None:
+                os.environ.pop("AGRIBRAIN_STOP_RECEIPT_DIR", None)
+            else:
+                os.environ["AGRIBRAIN_STOP_RECEIPT_DIR"] = self._prev_stop_dir
+            self._tmp_dir.cleanup()
 
     async def test_rc01_watchdog_unshielded_write_failure_still_cuts_off_actuator(self):
         """RC01: Storage failure during poll does not prevent duration watchdog from halting actuator."""
@@ -285,6 +308,53 @@ class TestRC01ToRC07Remediation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ret_dup.status, EventStatus.EMERGENCY_STOPPED)
         self.assertFalse(dr.running)
         self.assertEqual(dr.stops, 1)
+
+    async def test_rc04b_transient_windows_permission_error_on_lock_unlink_does_not_orphan_quota_lock(self):
+        """RC04b: Transient PermissionError on Path.unlink during _lock() exit retries cleanup; reentrant _lock() never self-deadlocks."""
+        lock_file = SharedQuotaStore._store_dir() / "quota.lock"
+
+        # 1. Same-thread reentrancy succeeds without self-deadlock and releases lock only on outer exit
+        with SharedQuotaStore._lock():
+            self.assertTrue(lock_file.exists())
+            with SharedQuotaStore._lock():
+                self.assertTrue(lock_file.exists())
+            self.assertTrue(lock_file.exists())
+        self.assertFalse(lock_file.exists())
+
+        # 2. Simulate transient Windows [WinError 32] PermissionError on first quota.lock unlink attempt
+        orig_unlink = Path.unlink
+        lock_unlink_attempts = 0
+
+        def flaky_unlink(path_self, *args, **kwargs):
+            nonlocal lock_unlink_attempts
+            if path_self.name == "quota.lock":
+                lock_unlink_attempts += 1
+                if lock_unlink_attempts == 1:
+                    raise PermissionError(
+                        32,
+                        "The process cannot access the file because it is being used by another process",
+                        str(path_self),
+                    )
+            return orig_unlink(path_self, *args, **kwargs)
+
+        with patch.object(Path, "unlink", autospec=True, side_effect=flaky_unlink):
+            with SharedQuotaStore._lock():
+                self.assertTrue(lock_file.exists())
+
+        self.assertGreaterEqual(lock_unlink_attempts, 2)
+        self.assertFalse(lock_file.exists())
+
+        # Subsequent submit_event and get_active_record succeed immediately with no orphaned quota.lock
+        dr = MockDriver("device")
+        monitor = SafetyMonitor()
+        disp = CommandDispatcher(registry=MockRegistry(dr), safety=monitor)
+        ev = _make_event("E", "device", volume=8.0, duration=10.0)
+        ret = await disp.submit_event(ev, budget=_make_budget())
+        rec = SharedQuotaStore.get_active_record("E")
+        self.assertEqual(ret.status, EventStatus.EXECUTING)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["actual_start"], ret.actual_start)
+        self.assertFalse(lock_file.exists())
 
     async def test_rc05_completion_queries_realtime_controller_before_certifying_terminal(self):
         """RC05: Completion qualifies physical controller status; running simulation prevents premature settlement."""

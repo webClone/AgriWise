@@ -59,11 +59,16 @@ export default function WorkspaceContextInspector({
   activeAsmaeAvailability,
   sirePixelHover,
   historicalAsOfDate = null,
+  historicalKnowledgeCutoffK = null,
+  activeForecastHorizonDays = null,
+  incrementalUpdateMessage = null,
   historicalLoading = false,
   historicalError = null,
   historicalData = null,
   onSelectHistoricalDate,
   onReturnHistoricalToLive,
+  onSelectForecastHorizon,
+  onDismissIncrementalUpdate,
 }: {
   farmId: string;
   plotId: string;
@@ -86,11 +91,16 @@ export default function WorkspaceContextInspector({
     coordinate: [number, number];
   } | null;
   historicalAsOfDate?: string | null;
+  historicalKnowledgeCutoffK?: string | null;
+  activeForecastHorizonDays?: number | null;
+  incrementalUpdateMessage?: string | null;
   historicalLoading?: boolean;
   historicalError?: string | null;
   historicalData?: HistoricalIntelligencePayload | null;
-  onSelectHistoricalDate?: (dateIso: string) => void;
+  onSelectHistoricalDate?: (dateIso: string, knowledgeCutoffK?: string | null) => void;
   onReturnHistoricalToLive?: () => void;
+  onSelectForecastHorizon?: (horizonDays: number | null) => void;
+  onDismissIncrementalUpdate?: () => void;
 }) {
   const [labViewMode, setLabViewMode] = useState<"farmer" | "expert">("farmer");
   const layer10 = useLayer10();
@@ -1167,11 +1177,17 @@ export default function WorkspaceContextInspector({
 
             <HistoricalIntelligencePanel
               activeAsOfDate={historicalAsOfDate}
+              activeKnowledgeCutoffK={historicalKnowledgeCutoffK}
+              activeStateKey={activeAsmaeKey}
+              activeForecastHorizonDays={activeForecastHorizonDays}
+              incrementalUpdateMessage={incrementalUpdateMessage}
               loading={historicalLoading}
               error={historicalError}
               data={historicalData}
-              onSelectDate={(d) => onSelectHistoricalDate?.(d)}
+              onSelectDate={(d, k) => onSelectHistoricalDate?.(d, k)}
               onReturnToLive={() => onReturnHistoricalToLive?.()}
+              onSelectForecastHorizon={(h) => onSelectForecastHorizon?.(h)}
+              onDismissIncrementalUpdate={() => onDismissIncrementalUpdate?.()}
             />
           </div>
 
