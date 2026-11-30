@@ -24,6 +24,7 @@ Canonical 6-state verification lifecycle (B.3):
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import hmac
 import json
@@ -37,7 +38,7 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from services.agribrain.world_model.canonical_worldline import (
     CanonicalWorldlineService,
@@ -3227,6 +3228,380 @@ class ProspectiveForecastLedger:
             "status": top_status,
         }
 
+    def build_verified_learning_projections(
+        self,
+        *,
+        plot_id: str,
+        tenant_id: str,
+        farm_id: Optional[str] = None,
+        geometry_hash: Optional[str] = None,
+        as_of_time: Optional[str] = None,
+        valid_time_T: Optional[str] = None,
+        knowledge_cutoff_K: Optional[str] = None,
+        crop_season_resolver: Optional[Callable[..., Optional[str]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Join verified prospective scores with immutable issuances under bitemporal (T, K) / as_of_time filtering."""
+        t_dt = (
+            _norm_utc_iso(valid_time_T, field_name="valid_time_T")
+            if valid_time_T is not None and str(valid_time_T).strip() != ""
+            else None
+        )
+        k_dt = (
+            _norm_utc_iso(knowledge_cutoff_K, field_name="knowledge_cutoff_K")
+            if knowledge_cutoff_K is not None and str(knowledge_cutoff_K).strip() != ""
+            else None
+        )
+        as_of_dt = (
+            _norm_utc_iso(as_of_time, field_name="as_of_time")
+            if as_of_time is not None and str(as_of_time).strip() != ""
+            else None
+        )
+        if t_dt is not None or k_dt is not None:
+            eff_t = t_dt or k_dt or as_of_dt or datetime.now(timezone.utc)
+            eff_k = k_dt or t_dt or as_of_dt or datetime.now(timezone.utc)
+            eff_valid_cutoff: Optional[datetime] = min(eff_t, eff_k)
+            eff_knowledge_cutoff: Optional[datetime] = eff_k
+        elif as_of_dt is not None:
+            eff_valid_cutoff = as_of_dt
+            eff_knowledge_cutoff = as_of_dt
+        else:
+            eff_valid_cutoff = None
+            eff_knowledge_cutoff = None
+
+        scope = self._resolve_scope(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            geometry_hash=geometry_hash,
+            allow_legacy_readonly=True,
+        )
+        if scope.is_legacy or not scope.scope_dir.exists():
+            return []
+
+        with _LedgerProcessLock(self._lock_path(scope)):
+            chain_info = self._verify_chain_unlocked(scope)
+
+        if not bool(chain_info.get("chain_valid")):
+            return []
+
+        raw_issuances = list(chain_info.get("issuances") or [])
+        raw_scores = list(chain_info.get("scores") or [])
+
+        vis_iss_map: Dict[str, Dict[str, Any]] = {}
+        for iss_r in raw_issuances:
+            if str(iss_r.get("ledger_schema_version") or "") == "asmae_prospective_issuance_v1":
+                continue
+            if eff_knowledge_cutoff is not None:
+                iss_dt_p = _parse_utc_iso(str(iss_r.get("issued_at") or ""))
+                if iss_dt_p is not None and iss_dt_p.astimezone(timezone.utc) > eff_knowledge_cutoff:
+                    continue
+                srv_raw = iss_r.get("server_recorded_at")
+                if srv_raw:
+                    srv_p = _parse_utc_iso(str(srv_raw))
+                    if srv_p is not None and srv_p.astimezone(timezone.utc) > eff_knowledge_cutoff:
+                        continue
+            fid = str(iss_r.get("forecast_id") or "").strip()
+            if fid:
+                vis_iss_map[fid] = iss_r
+
+        projections: List[Dict[str, Any]] = []
+        for scr_r in raw_scores:
+            if not bool(scr_r.get("worldline_verified")):
+                continue
+            fid = str(scr_r.get("forecast_id") or "").strip()
+            iss_parent = vis_iss_map.get(fid)
+            if iss_parent is None:
+                continue
+
+            if eff_valid_cutoff is not None and eff_knowledge_cutoff is not None:
+                tgt_p = _parse_utc_iso(str(iss_parent.get("target_valid_time") or ""))
+                if tgt_p is not None and tgt_p.astimezone(timezone.utc) > eff_valid_cutoff:
+                    continue
+                obs_p = _parse_utc_iso(str(scr_r.get("observed_at") or ""))
+                if obs_p is not None and obs_p.astimezone(timezone.utc) > eff_valid_cutoff:
+                    continue
+                is_future_k = False
+                for k_field in ("obs_committed_at", "scored_at"):
+                    kv = scr_r.get(k_field)
+                    if kv:
+                        kp = _parse_utc_iso(str(kv))
+                        if kp is not None and kp.astimezone(timezone.utc) > eff_knowledge_cutoff:
+                            is_future_k = True
+                            break
+                if is_future_k:
+                    continue
+
+            resolved_cs: Optional[str] = None
+            if crop_season_resolver is not None:
+                try:
+                    resolved_cs = crop_season_resolver(scr_r, iss_parent)
+                except TypeError:
+                    with contextlib.suppress(Exception):
+                        resolved_cs = crop_season_resolver(iss_parent)
+                except Exception:
+                    resolved_cs = None
+
+            try:
+                proj = project_score_with_issuance(
+                    scr_r,
+                    iss_parent,
+                    crop_season_id=resolved_cs,
+                )
+            except ProspectiveLedgerError:
+                continue
+            projections.append(proj)
+
+        projections.sort(
+            key=lambda p: (
+                str(p.get("observed_at") or ""),
+                str(p.get("scored_at") or ""),
+                str(p.get("forecast_id") or ""),
+                str(p.get("channel") or ""),
+            )
+        )
+        return projections
+
+
+def _extract_expert_preds_from_issuance(
+    issuance_rec: Mapping[str, Any],
+    channel: str,
+    ch_entry: Mapping[str, Any],
+    bma_weights: Mapping[str, Any],
+) -> Dict[str, float]:
+    """Extract per-expert channel predictions from channel entry or specialist_outputs without mutation."""
+    out: Dict[str, float] = {}
+    ch_lower = str(channel or "").strip().lower()
+
+    # 1. Explicit per-channel expert predictions on predicted_channels[channel]
+    for key in ("expert_preds", "specialist_preds", "specialist_predictions", "experts"):
+        raw_map = ch_entry.get(key)
+        if isinstance(raw_map, Mapping) and raw_map:
+            for exp_k, exp_v in raw_map.items():
+                val = _finite_float_or_none(exp_v)
+                if val is None and isinstance(exp_v, Mapping):
+                    val = _finite_float_or_none(
+                        exp_v.get("mean")
+                        if exp_v.get("mean") is not None
+                        else (exp_v.get("pred") if exp_v.get("pred") is not None else exp_v.get("value"))
+                    )
+                if val is not None:
+                    out[str(exp_k)] = float(val)
+            if out:
+                return out
+
+    # 2. Fallback to issuance_rec["specialist_outputs"]
+    spec_out = issuance_rec.get("specialist_outputs")
+    if isinstance(spec_out, Mapping) and spec_out:
+        # Shape A: specialist_outputs[channel] = {expert_name: pred_or_dict}
+        ch_bucket = spec_out.get(channel)
+        if ch_bucket is None and ch_lower:
+            ch_bucket = spec_out.get(ch_lower)
+        if isinstance(ch_bucket, Mapping):
+            for exp_k, exp_v in ch_bucket.items():
+                val = _finite_float_or_none(exp_v)
+                if val is None and isinstance(exp_v, Mapping):
+                    val = _finite_float_or_none(
+                        exp_v.get("mean")
+                        if exp_v.get("mean") is not None
+                        else (exp_v.get("pred") if exp_v.get("pred") is not None else exp_v.get("value"))
+                    )
+                if val is not None:
+                    out[str(exp_k)] = float(val)
+            if out:
+                return out
+
+        # Shape B: specialist_outputs[expert_name] = {channel: val, ...} or float (if expert in bma_weights)
+        bma_keys = {str(k) for k in bma_weights.keys()}
+        for exp_k, exp_v in spec_out.items():
+            exp_name = str(exp_k)
+            if isinstance(exp_v, Mapping):
+                cand = exp_v.get(channel)
+                if cand is None and ch_lower:
+                    cand = exp_v.get(ch_lower)
+                if cand is None and isinstance(exp_v.get("predicted_channels"), Mapping):
+                    pc_map = exp_v["predicted_channels"]
+                    cand = pc_map.get(channel) if channel in pc_map else pc_map.get(ch_lower)
+                if cand is None and exp_name in bma_keys:
+                    cand = exp_v.get("mean") if exp_v.get("mean") is not None else exp_v.get("pred")
+                val = _finite_float_or_none(cand)
+                if val is None and isinstance(cand, Mapping):
+                    val = _finite_float_or_none(
+                        cand.get("mean")
+                        if cand.get("mean") is not None
+                        else (cand.get("pred") if cand.get("pred") is not None else cand.get("value"))
+                    )
+                if val is not None:
+                    out[exp_name] = float(val)
+            elif exp_name in bma_keys:
+                val = _finite_float_or_none(exp_v)
+                if val is not None:
+                    out[exp_name] = float(val)
+
+    return out
+
+
+def project_score_with_issuance(
+    score_rec: Mapping[str, Any],
+    issuance_rec: Mapping[str, Any],
+    *,
+    crop_season_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Create a verified, non-mutating learning projection joining an immutable score with its issuance (V41-P1-01)."""
+    score_dict = (
+        copy.deepcopy(score_rec.to_dict())
+        if hasattr(score_rec, "to_dict")
+        else copy.deepcopy(dict(score_rec))
+    )
+    iss_dict = (
+        issuance_rec.to_dict()
+        if hasattr(issuance_rec, "to_dict")
+        else dict(issuance_rec)
+    )
+
+    score_fid = str(score_dict.get("forecast_id") or "").strip()
+    iss_fid = str(iss_dict.get("forecast_id") or "").strip()
+    if not score_fid or not iss_fid or score_fid != iss_fid:
+        raise ProspectiveLedgerError(
+            f"score_to_issuance_forecast_id_mismatch:score={score_fid!r}!=issuance={iss_fid!r}"
+        )
+
+    score_iss_sha = str(score_dict.get("issuance_record_sha256") or "").strip()
+    iss_sha = str(iss_dict.get("record_sha256") or "").strip()
+    if not score_iss_sha or not iss_sha or score_iss_sha != iss_sha:
+        raise ProspectiveLedgerError(
+            f"score_to_issuance_sha256_mismatch:forecast_id={score_fid}:"
+            f"score={score_iss_sha!r}!=issuance={iss_sha!r}"
+        )
+
+    crop_post = (
+        iss_dict.get("crop_posterior")
+        if isinstance(iss_dict.get("crop_posterior"), Mapping)
+        else {}
+    )
+    crop_identity_verified = bool(crop_post.get("crop_identity_verified", False))
+    crop_code = "unknown"
+    for c_key in ("crop_code", "crop", "crop_type", "resolved_crop_code"):
+        raw_c = str(crop_post.get(c_key) or "").strip()
+        if raw_c:
+            crop_code = raw_c
+            break
+
+    ref_ts_raw = (
+        score_dict.get("observed_at")
+        or iss_dict.get("target_valid_time")
+        or iss_dict.get("issued_at")
+        or ""
+    )
+    ref_dt = _parse_utc_iso(str(ref_ts_raw))
+    if ref_dt is not None:
+        ref_utc = ref_dt.astimezone(timezone.utc)
+        observed_year: Any = ref_utc.year
+        quarter_num = (ref_utc.month - 1) // 3 + 1
+    else:
+        observed_year = "unknown"
+        quarter_num = 0
+
+    explicit_cs = str(crop_season_id or "").strip()
+    post_cs = str(crop_post.get("crop_season_id") or crop_post.get("cycle_id") or "").strip()
+    if explicit_cs:
+        resolved_crop_season_id = explicit_cs
+    elif post_cs:
+        resolved_crop_season_id = post_cs
+    elif crop_identity_verified:
+        resolved_crop_season_id = f"{crop_code}_{observed_year}"
+    else:
+        resolved_crop_season_id = f"unverified_crop_{observed_year}_Q{quarter_num}"
+
+    bma_weights = dict(iss_dict.get("bma_weights") or {})
+    channel = str(score_dict.get("channel") or "").strip()
+    pred_channels = (
+        iss_dict.get("predicted_channels")
+        if isinstance(iss_dict.get("predicted_channels"), Mapping)
+        else {}
+    )
+    ch_entry_raw = pred_channels.get(channel)
+    if ch_entry_raw is None and channel:
+        ch_entry_raw = pred_channels.get(channel.lower())
+    ch_entry = ch_entry_raw if isinstance(ch_entry_raw, Mapping) else {}
+
+    raw_mean = _finite_float_or_none(ch_entry.get("raw_mean"))
+    raw_sigma = _finite_float_or_none(ch_entry.get("raw_sigma"))
+    bma_mean = _finite_float_or_none(ch_entry.get("bma_mean"))
+    bma_sigma = _finite_float_or_none(ch_entry.get("bma_sigma"))
+    y_pers = (
+        _finite_float_or_none(score_dict.get("y_pers"))
+        if score_dict.get("y_pers") is not None
+        else _finite_float_or_none(ch_entry.get("y_pers"))
+    )
+    y_clim = (
+        _finite_float_or_none(score_dict.get("y_clim"))
+        if score_dict.get("y_clim") is not None
+        else _finite_float_or_none(ch_entry.get("y_clim"))
+    )
+
+    y_obs = _finite_float_or_none(score_dict.get("y_obs"))
+    expert_preds = _extract_expert_preds_from_issuance(iss_dict, channel, ch_entry, bma_weights)
+    expert_errors: Dict[str, float] = {}
+    if expert_preds and y_obs is not None:
+        expert_errors = {
+            k: round(float(pred) - float(y_obs), 8)
+            for k, pred in expert_preds.items()
+        }
+    elif isinstance(score_dict.get("expert_errors"), Mapping) and score_dict.get("expert_errors"):
+        expert_errors = {
+            str(k): float(v)
+            for k, v in score_dict["expert_errors"].items()
+            if _finite_float_or_none(v) is not None
+        }
+
+    h_raw = iss_dict.get("horizon_days")
+    horizon_days: Optional[int] = int(h_raw) if h_raw is not None else None
+
+    obs_event_id = (
+        score_dict.get("matched_observation_event_id")
+        if score_dict.get("matched_observation_event_id") is not None
+        else score_dict.get("observation_event_id")
+    )
+
+    projection: Dict[str, Any] = dict(score_dict)
+    projection.update({
+        "model_version": str(iss_dict.get("model_version") or ""),
+        "calibration_version": str(iss_dict.get("calibration_version") or ""),
+        "state_schema_version": str(iss_dict.get("state_schema_version") or ""),
+        "tenant_id": str(iss_dict.get("tenant_id") or score_dict.get("tenant_id") or ""),
+        "farm_id": iss_dict.get("farm_id"),
+        "plot_id": str(iss_dict.get("plot_id") or score_dict.get("plot_id") or ""),
+        "geometry_hash": str(iss_dict.get("geometry_hash") or ""),
+        "issuance_authority_mode": str(iss_dict.get("issuance_authority_mode") or ""),
+        "prospective_qualification_eligible": bool(
+            iss_dict.get("prospective_qualification_eligible", False)
+        ),
+        "issued_at": iss_dict.get("issued_at"),
+        "server_recorded_at": iss_dict.get("server_recorded_at"),
+        "knowledge_cutoff_time": iss_dict.get("knowledge_cutoff_time"),
+        "target_valid_time": iss_dict.get("target_valid_time"),
+        "horizon_days": horizon_days,
+        "observation_event_id": obs_event_id,
+        "observation_content_hash": score_dict.get("observation_content_hash"),
+        "obs_committed_at": score_dict.get("obs_committed_at"),
+        "raster_content_hash_reverified": bool(score_dict.get("raster_content_hash_reverified", False)),
+        "baseline_frozen_at_issuance": bool(score_dict.get("baseline_frozen_at_issuance", False)),
+        "crop_identity_verified": crop_identity_verified,
+        "crop_code": crop_code,
+        "crop_season_id": resolved_crop_season_id,
+        "bma_weights": bma_weights,
+        "raw_mean": raw_mean,
+        "raw_sigma": raw_sigma,
+        "bma_mean": bma_mean,
+        "bma_sigma": bma_sigma,
+        "y_pers": y_pers,
+        "y_clim": y_clim,
+        "expert_preds": expert_preds,
+        "expert_errors": expert_errors,
+        "projection_source": "canonical_ledger_issuance_join_v4_2",
+    })
+    return projection
+
 
 def summarize_cohort_prospective_ledger(
     ledger_root: Path,
@@ -3369,5 +3744,6 @@ __all__ = [
     "compute_scene_raster_content_hash",
     "load_and_hash_scene_rasters_atomic",
     "predeclare_verification_window",
+    "project_score_with_issuance",
     "summarize_cohort_prospective_ledger",
 ]

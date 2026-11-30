@@ -1,0 +1,924 @@
+"""Comprehensive unit tests for ASMAE V4.2-B, V4.2-C, and V4.2-E:
+  - V4.2-B: CopernicusCDSECatalogueClient, OpenMeteoERA5RefreshClient (+5d causal available_at),
+            and SatelliteCatalogueAcquisitionAdapter (offline vs online reconciliation & download).
+  - V4.2-C: 6-state 2015 archive completeness reconciliation and all 5 gap diagnostic classes.
+  - V4.2-E: 6-stage structured historical event lifecycle with strict bitemporal non-leakage,
+            append-only hypothesis revision, and non-circular learning signals.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Mapping
+
+import numpy as np
+import pytest
+
+from services.agribrain.layer05_asmae.history.archive_completeness import (
+    ARCHIVE_STATUS_AVAILABLE_AND_ASSIMILATED,
+    ARCHIVE_STATUS_AVAILABLE_BUT_NOT_DOWNLOADED,
+    ARCHIVE_STATUS_AVAILABLE_BUT_REJECTED,
+    ARCHIVE_STATUS_DOWNLOADED_BUT_NOT_PROCESSED,
+    ARCHIVE_STATUS_TAXONOMY,
+    ARCHIVE_STATUS_UNAVAILABLE_FROM_PROVIDER,
+    ARCHIVE_STATUS_UNKNOWN_AVAILABILITY,
+    COPERNICUS_CDSE_STAC_SEARCH_URL,
+    GAP_CLASS_ACQUISITION_BACKLOG,
+    GAP_CLASS_PROCESSING_BACKLOG,
+    GAP_CLASS_QUALITY_REJECTION_GAP,
+    GAP_CLASS_UNAVAILABLE_FROM_PROVIDER,
+    GAP_CLASS_UNKNOWN_AVAILABILITY,
+    OPEN_METEO_ERA5_ARCHIVE_URL,
+    RECONCILIATION_CONTRACT_VERSION,
+    CopernicusCDSECatalogueClient,
+    OpenMeteoERA5RefreshClient,
+    SatelliteCatalogueAcquisitionAdapter,
+    reconcile_historical_archive_completeness,
+)
+from services.agribrain.layer05_asmae.history.autonomous_lifecycle import (
+    ObservationAcquisitionAdapter,
+)
+from services.agribrain.layer05_asmae.history.intervention_intelligence import (
+    COMPETING_HYPOTHESIS_CATALOG,
+    CausalInterventionEvaluator,
+)
+
+
+# ---------------------------------------------------------------------------
+# Shared Helpers
+# ---------------------------------------------------------------------------
+
+def _test_polygon() -> Dict[str, Any]:
+    return {
+        "type": "Feature",
+        "properties": {"name": "v42_plot"},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[
+                [2.655, 36.507],
+                [2.660, 36.507],
+                [2.660, 36.512],
+                [2.655, 36.512],
+                [2.655, 36.507],
+            ]],
+        },
+    }
+
+
+def _wl_obs_event(
+    scene_id: str,
+    acq_iso: str,
+    *,
+    geometry_hash: str = "gh_v42_test",
+    source: str = "sentinel2",
+) -> Dict[str, Any]:
+    return {
+        "event_id": f"ev_{scene_id}",
+        "event_type": "OBSERVATION_QUALIFIED",
+        "observation_or_valid_time": acq_iso,
+        "payload": {
+            "observation_qualified": {
+                "scene_id": scene_id,
+                "provider_product_id": f"{scene_id}.SAFE",
+                "geometry_hash": geometry_hash,
+                "source": source,
+                "acquisition_time": acq_iso,
+            }
+        },
+    }
+
+
+class _DummySceneStore:
+    def __init__(self, base_dir: Path) -> None:
+        self.base_dir = str(base_dir)
+        base_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _write_local_scene(
+    root: Path,
+    *,
+    scene_id: str,
+    acq_iso: str,
+    sensor: str = "sentinel2",
+    with_npz: bool = True,
+    as_safe_dir: bool = False,
+) -> Path:
+    dir_name = f"{scene_id}.SAFE" if as_safe_dir and not scene_id.endswith(".SAFE") else scene_id
+    sdir = root / dir_name
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "metadata.json").write_text(
+        json.dumps({
+            "scene_id": scene_id,
+            "provider_product_id": dir_name,
+            "sensor": sensor,
+            "source": sensor,
+            "acquisition_datetime": acq_iso,
+        }),
+        encoding="utf-8",
+    )
+    if with_npz:
+        np.savez(sdir / "B04.npz", data=np.full((4, 4), 0.08, dtype=np.float32))
+        np.savez(sdir / "B08.npz", data=np.full((4, 4), 0.35, dtype=np.float32))
+    return sdir
+
+
+def _build_era5_weather(
+    start_day: str,
+    num_days: int,
+    *,
+    rain_days: Dict[str, float] | None = None,
+    tmax: float = 28.0,
+    et0: float = 4.2,
+    lag_days: int = 5,
+) -> Dict[str, Dict[str, Any]]:
+    rain_map = rain_days or {}
+    d0 = datetime.fromisoformat(f"{start_day}T00:00:00+00:00").date()
+    out: Dict[str, Dict[str, Any]] = {}
+    for i in range(num_days):
+        d = d0 + timedelta(days=i)
+        ds = d.isoformat()
+        p = float(rain_map.get(ds, 0.0))
+        out[ds] = {
+            "precipitation_mm": p,
+            "et0_mm": float(et0),
+            "temp_max_c": float(tmax),
+            "temp_min_c": float(tmax - 10.0),
+            "available_at": f"{(d + timedelta(days=lag_days)).isoformat()}T00:00:00Z",
+        }
+    return out
+
+
+# ===========================================================================
+# 1. V4.2-C Tests: All 6 Archive Statuses & All 5 Gap Diagnostic Classes
+# ===========================================================================
+
+def test_v42c_all_6_archive_statuses_and_4_catalog_verified_gap_classes(tmp_path: Path):
+    """Verify all 6 statuses and acquisition/processing/rejection/unavailable gap classifications."""
+    gh = "gh_plot_2015"
+    # Assimilated anchors spaced to create 4 distinct interior gaps (> 20 days each) in 2015-2016:
+    # Anchor 1: 2015-07-01 (covers 2015 baseline!)
+    # Gap 1 (2015-07-01 -> 2015-08-15, 45d): contains ONLY provider catalog scene -> acquisition_backlog
+    # Anchor 2: 2015-08-15
+    # Gap 2 (2015-08-15 -> 2015-10-01, 47d): contains local .SAFE dir -> processing_backlog
+    # Anchor 3: 2015-10-01
+    # Gap 3 (2015-10-01 -> 2015-11-20, 50d): contains ONLY rejected scene -> quality_rejection_gap
+    # Anchor 4: 2015-11-20
+    # Gap 4 (2015-11-20 -> 2016-01-10, 51d): provider catalog SUCCEEDED and has 0 scenes -> unavailable_from_provider
+    # Anchor 5: 2016-01-10
+    wl_events = [
+        _wl_obs_event("S2A_MSIL2A_20150701T103000", "2015-07-01T10:30:00Z", geometry_hash=gh),
+        _wl_obs_event("S2A_MSIL2A_20150815T103000", "2015-08-15T10:30:00Z", geometry_hash=gh),
+        _wl_obs_event("S2A_MSIL2A_20151001T103000", "2015-10-01T10:30:00Z", geometry_hash=gh),
+        _wl_obs_event("S1A_IW_GRDH_20151120T060000", "2015-11-20T06:00:00Z", geometry_hash=gh, source="sentinel1"),
+        _wl_obs_event("S2A_MSIL2A_20160110T103000", "2016-01-10T10:30:00Z", geometry_hash=gh),
+    ]
+
+    # Local raw .SAFE directory (downloaded but not processed) inside Gap 2
+    local_safe = tmp_path / "S2A_MSIL2A_20150908T103021_N0204_R108.SAFE"
+    local_safe.mkdir(parents=True)
+
+    # Rejected scene inside Gap 3
+    rejected = [
+        {
+            "scene_id": "S2A_MSIL2A_20151025T103000",
+            "acquisition_time": "2015-10-25T10:30:00Z",
+            "sensor": "sentinel2",
+            "reason": "cloud_cover_exceeded",
+        }
+    ]
+
+    # Successful provider catalog covering 2015-06-23 -> 2016-01-20
+    # Includes assimilated scenes (must deduplicate!), rejected scene, local scene, + 1 missing scene in Gap 1
+    provider_catalog = {
+        "queried": True,
+        "query_succeeded": True,
+        "provider": "copernicus_cdse_stac",
+        "start_date": "2015-06-23",
+        "end_date": "2016-01-20",
+        "items": [
+            {
+                "scene_id": "S2A_MSIL2A_20150701T103000",
+                "provider_product_id": "S2A_MSIL2A_20150701T103000.SAFE",
+                "sensor": "sentinel2",
+                "acquisition_datetime": "2015-07-01T10:30:00Z",
+                "cloud_cover": 2.0,
+                "collection": "sentinel-2-l2a",
+            },
+            {
+                "scene_id": "S2A_MSIL2A_20150725T103000",
+                "provider_product_id": "S2A_MSIL2A_20150725T103000.SAFE",
+                "sensor": "sentinel2",
+                "acquisition_datetime": "2015-07-25T10:30:00Z",
+                "cloud_cover": 5.0,
+                "collection": "sentinel-2-l2a",
+            },
+            {
+                "scene_id": "S2A_MSIL2A_20150908T103021_N0204_R108",
+                "provider_product_id": "S2A_MSIL2A_20150908T103021_N0204_R108.SAFE",
+                "sensor": "sentinel2",
+                "acquisition_datetime": "2015-09-08T10:30:21Z",
+                "cloud_cover": 1.0,
+                "collection": "sentinel-2-l2a",
+            },
+            {
+                "scene_id": "S2A_MSIL2A_20151025T103000",
+                "provider_product_id": "S2A_MSIL2A_20151025T103000.SAFE",
+                "sensor": "sentinel2",
+                "acquisition_datetime": "2015-10-25T10:30:00Z",
+                "cloud_cover": 92.0,
+                "collection": "sentinel-2-l2a",
+            },
+        ],
+        "error": None,
+    }
+
+    report = reconcile_historical_archive_completeness(
+        plot_id="plot_2015",
+        geometry_hash=gh,
+        worldline_events=wl_events,
+        local_scene_dirs=[local_safe],
+        rejected_scenes=rejected,
+        provider_catalog_result=provider_catalog,
+        target_start_date="2015-06-23",
+        target_end_date="2016-01-20",
+        gap_threshold_days=20,
+    )
+
+    assert report["reconciliation_contract_version"] == RECONCILIATION_CONTRACT_VERSION
+    assert set(report["status_counts"].keys()) == set(ARCHIVE_STATUS_TAXONOMY)
+    assert report["status_counts"][ARCHIVE_STATUS_AVAILABLE_AND_ASSIMILATED] == 5
+    assert report["status_counts"][ARCHIVE_STATUS_AVAILABLE_BUT_REJECTED] == 1
+    assert report["status_counts"][ARCHIVE_STATUS_DOWNLOADED_BUT_NOT_PROCESSED] == 1
+    assert report["status_counts"][ARCHIVE_STATUS_AVAILABLE_BUT_NOT_DOWNLOADED] == 1
+    assert report["status_counts"][ARCHIVE_STATUS_UNAVAILABLE_FROM_PROVIDER] == 1
+    assert report["status_counts"][ARCHIVE_STATUS_UNKNOWN_AVAILABILITY] == 0
+
+    assert report["earliest_assimilated_date"] == "2015-07-01"
+    assert report["latest_assimilated_date"] == "2016-01-10"
+    assert report["covers_2015_baseline"] is True
+    assert report["backfill_backlog_count"] == 2  # 1 not downloaded + 1 downloaded not processed
+    assert report["longest_observation_gap_days"] == 51
+
+    # Verify all 4 interior gaps classified accurately
+    gap_map = {(g["gap_start_date"], g["gap_end_date"]): g for g in report["gap_diagnostics"]}
+    assert gap_map[("2015-07-01", "2015-08-15")]["classification"] == GAP_CLASS_ACQUISITION_BACKLOG
+    assert gap_map[("2015-08-15", "2015-10-01")]["classification"] == GAP_CLASS_PROCESSING_BACKLOG
+    assert gap_map[("2015-10-01", "2015-11-20")]["classification"] == GAP_CLASS_QUALITY_REJECTION_GAP
+    assert gap_map[("2015-11-20", "2016-01-10")]["classification"] == GAP_CLASS_UNAVAILABLE_FROM_PROVIDER
+    assert gap_map[("2015-11-20", "2016-01-10")]["provider_catalog_verified"] is True
+
+    # Annual coverage matrix covers 2015..2016
+    assert "2015" in report["annual_coverage"]
+    assert "2016" in report["annual_coverage"]
+    assert report["annual_coverage"]["2015"]["assimilated_count"] == 4
+    assert report["annual_coverage"]["2015"]["sensors"] == ["sentinel1", "sentinel2"]
+    assert report["annual_coverage"]["2016"]["assimilated_count"] == 1
+
+
+def test_v42c_unqueried_or_failed_catalog_never_claims_unavailable_from_provider():
+    """When provider catalog is unqueried or failed, empty gaps MUST be unknown_availability."""
+    gh = "gh_unknown_gap"
+    wl_events = [
+        _wl_obs_event("S2A_20220301", "2022-03-01T10:30:00Z", geometry_hash=gh),
+        _wl_obs_event("S2A_20220515", "2022-05-15T10:30:00Z", geometry_hash=gh),
+    ]
+
+    # Case A: provider_catalog_result is None (not queried)
+    rep_none = reconcile_historical_archive_completeness(
+        plot_id="plot_unk",
+        geometry_hash=gh,
+        worldline_events=wl_events,
+        provider_catalog_result=None,
+        target_start_date="2022-03-01",
+        target_end_date="2022-05-15",
+        gap_threshold_days=20,
+    )
+    assert rep_none["covers_2015_baseline"] is False
+    assert rep_none["status_counts"][ARCHIVE_STATUS_UNAVAILABLE_FROM_PROVIDER] == 0
+    assert rep_none["status_counts"][ARCHIVE_STATUS_UNKNOWN_AVAILABILITY] == 1
+    assert rep_none["gap_diagnostics"][0]["classification"] == GAP_CLASS_UNKNOWN_AVAILABILITY
+    assert rep_none["gap_diagnostics"][0]["provider_catalog_verified"] is False
+    # Annual matrix STILL starts at 2015 through 2022
+    assert list(rep_none["annual_coverage"].keys()) == [str(y) for y in range(2015, 2023)]
+
+    # Case B: provider catalog query FAILED
+    rep_failed = reconcile_historical_archive_completeness(
+        plot_id="plot_unk",
+        geometry_hash=gh,
+        worldline_events=wl_events,
+        provider_catalog_result={
+            "queried": True,
+            "query_succeeded": False,
+            "provider": "copernicus_cdse_stac",
+            "start_date": "2022-03-01",
+            "end_date": "2022-05-15",
+            "items": [],
+            "error": "TimeoutError: timed out",
+        },
+        target_start_date="2022-03-01",
+        target_end_date="2022-05-15",
+        gap_threshold_days=20,
+    )
+    assert rep_failed["provider_catalog_queried"] is True
+    assert rep_failed["provider_catalog_succeeded"] is False
+    assert rep_failed["status_counts"][ARCHIVE_STATUS_UNAVAILABLE_FROM_PROVIDER] == 0
+    assert rep_failed["status_counts"][ARCHIVE_STATUS_UNKNOWN_AVAILABILITY] == 1
+    assert rep_failed["gap_diagnostics"][0]["classification"] == GAP_CLASS_UNKNOWN_AVAILABILITY
+
+
+# ===========================================================================
+# 2. V4.2-B Tests: Copernicus CDSE Client, Open-Meteo ERA5 Client, Adapter
+# ===========================================================================
+
+def test_v42b_cdse_catalogue_client_pagination_normalization_and_error_handling():
+    """Verify CDSE STAC client follows paginated next links, normalizes items, and handles failures cleanly."""
+    calls: List[Dict[str, Any]] = []
+
+    def _mock_post(url: str, payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+        calls.append({"url": url, "payload": dict(payload), "timeout": timeout})
+        if "token" not in payload:
+            return {
+                "type": "FeatureCollection",
+                "features": [
+                    {
+                        "id": "S2A_MSIL2A_20150704T103026",
+                        "collection": "sentinel-2-l2a",
+                        "properties": {
+                            "datetime": "2015-07-04T10:30:26Z",
+                            "eo:cloud_cover": 8.5,
+                            "productIdentifier": "S2A_MSIL2A_20150704T103026.SAFE",
+                        },
+                    }
+                ],
+                "links": [
+                    {
+                        "rel": "next",
+                        "href": COPERNICUS_CDSE_STAC_SEARCH_URL,
+                        "method": "POST",
+                        "merge": True,
+                        "body": {"token": "page_2_cursor"},
+                    }
+                ],
+            }
+        return {
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "id": "S1A_IW_GRDH_1SDV_20150712T060100",
+                    "collection": "sentinel-1-grd",
+                    "properties": {
+                        "datetime": "2015-07-12T06:01:00Z",
+                    },
+                },
+                # Duplicate of page 1 item to verify deduplication
+                {
+                    "id": "S2A_MSIL2A_20150704T103026",
+                    "collection": "sentinel-2-l2a",
+                    "properties": {
+                        "datetime": "2015-07-04T10:30:26Z",
+                        "eo:cloud_cover": 8.5,
+                    },
+                },
+            ],
+            "links": [],
+        }
+
+    client = CopernicusCDSECatalogueClient(http_post_fn=_mock_post, max_pages=5)
+    res = client.search_plot_archive(
+        _test_polygon(),
+        start_date="2015-06-23",
+        end_date="2015-07-31",
+    )
+
+    assert res["queried"] is True
+    assert res["query_succeeded"] is True
+    assert res["provider"] == "copernicus_cdse_stac"
+    assert res["pages_fetched"] == 2
+    assert res["error"] is None
+    assert len(calls) == 2
+    assert calls[0]["url"] == COPERNICUS_CDSE_STAC_SEARCH_URL
+    assert calls[0]["payload"]["collections"] == ["sentinel-2-l2a", "sentinel-1-grd"]
+    assert calls[1]["payload"]["token"] == "page_2_cursor"
+
+    assert len(res["items"]) == 2
+    s2_item, s1_item = res["items"]
+    assert s2_item["scene_id"] == "S2A_MSIL2A_20150704T103026"
+    assert s2_item["provider_product_id"] == "S2A_MSIL2A_20150704T103026.SAFE"
+    assert s2_item["sensor"] == "sentinel2"
+    assert s2_item["cloud_cover"] == pytest.approx(8.5)
+    assert s2_item["collection"] == "sentinel-2-l2a"
+
+    assert s1_item["scene_id"] == "S1A_IW_GRDH_1SDV_20150712T060100"
+    assert s1_item["sensor"] == "sentinel1"
+    assert s1_item["cloud_cover"] is None
+    assert s1_item["collection"] == "sentinel-1-grd"
+
+    # Error handling when HTTP raises
+    def _failing_post(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        raise RuntimeError("cdse_unreachable")
+
+    err_client = CopernicusCDSECatalogueClient(http_post_fn=_failing_post)
+    err_res = err_client.search_plot_archive(_test_polygon(), start_date="2015-06-23", end_date="2015-07-31")
+    assert err_res["queried"] is True
+    assert err_res["query_succeeded"] is False
+    assert err_res["items"] == []
+    assert "cdse_unreachable" in str(err_res["error"])
+
+
+def test_v42b_open_meteo_era5_client_strict_5d_causal_available_at_and_cache(tmp_path: Path):
+    """Verify ERA5 client stamps strict +5d 00:00:00Z available_at and integrates with fail-closed bitemporal filter."""
+    captured: List[Dict[str, Any]] = []
+
+    def _mock_get(url: str, params: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+        captured.append({"url": url, "params": dict(params)})
+        return {
+            "daily": {
+                "time": ["2026-07-01", "2026-07-05", "2026-07-10"],
+                "temperature_2m_max": [31.2, 34.0, 36.5],
+                "temperature_2m_min": [18.0, 20.0, 21.5],
+                "precipitation_sum": [0.0, 12.5, 0.0],
+                "et0_fao_evapotranspiration": [4.8, 4.1, 5.6],
+            }
+        }
+
+    client = OpenMeteoERA5RefreshClient(http_get_fn=_mock_get)
+    cache_path = tmp_path / "weather_cache.json"
+    res = client.refresh_weather_cache(
+        _test_polygon(),
+        cache_path,
+        start_date="2026-07-01",
+        end_date="2026-07-10",
+    )
+
+    assert res["queried"] is True
+    assert res["query_succeeded"] is True
+    assert res["days_fetched"] == 3
+    assert captured[0]["url"] == OPEN_METEO_ERA5_ARCHIVE_URL
+    assert "et0_fao_evapotranspiration" in captured[0]["params"]["daily"]
+
+    wx = res["daily_weather"]
+    # Exact +5d ERA5 causal publication lag at 00:00:00Z
+    assert wx["2026-07-01"]["available_at"] == "2026-07-06T00:00:00Z"
+    assert wx["2026-07-05"]["available_at"] == "2026-07-10T00:00:00Z"
+    assert wx["2026-07-10"]["available_at"] == "2026-07-15T00:00:00Z"
+    assert wx["2026-07-05"]["precipitation_mm"] == pytest.approx(12.5)
+    assert wx["2026-07-05"]["et0_mm"] == pytest.approx(4.1)
+
+    # Cache persisted cleanly
+    saved = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert set(saved["daily_weather"].keys()) == {"2026-07-01", "2026-07-05", "2026-07-10"}
+
+    # Verify strict P1-04 causal availability in CausalInterventionEvaluator at K = 2026-07-10T12:00:00Z:
+    # 2026-07-01 (avail Jul 6) and 2026-07-05 (avail Jul 10 00:00Z) are admitted,
+    # while 2026-07-10 (avail Jul 15 00:00Z > K) MUST be excluded!
+    evaluator = CausalInterventionEvaluator()
+    ev_res = evaluator.evaluate_interventions_and_events(
+        trajectory=[],
+        daily_weather=wx,
+        management_events=[],
+        valid_time_T="2026-07-10T12:00:00Z",
+        knowledge_cutoff_K="2026-07-10T12:00:00Z",
+        strict_bitemporal=True,
+    )
+    assert ev_res["summary_counts"]["filtered_weather_days"] == 2
+    excluded_wx = [e for e in ev_res["excluded_bitemporal_events"] if e["record_type"] == "weather_day"]
+    assert len(excluded_wx) == 1
+    assert excluded_wx[0]["date"] == "2026-07-10"
+    assert excluded_wx[0]["reason"] == "after_knowledge_cutoff_K"
+
+
+def test_v42b_satellite_catalogue_acquisition_adapter_offline_vs_mocked_online(tmp_path: Path):
+    """Verify protocol compliance, truthful offline/online flags, optional download_fn, and weather refresh."""
+    plot_id = "plot_adapt"
+    gh = "gh_adapt_v42"
+    store = _DummySceneStore(tmp_path / "scenes" / plot_id)
+
+    # Pre-existing local scene (uncommitted)
+    _write_local_scene(
+        Path(store.base_dir),
+        scene_id="S2A_LOCAL_20250601",
+        acq_iso="2025-06-01T10:30:00Z",
+    )
+    wl_events = [
+        _wl_obs_event("S2A_ASSIM_20250501", "2025-05-01T10:30:00Z", geometry_hash=gh),
+    ]
+
+    def _mock_stac(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "features": [
+                {
+                    "id": "S2A_ASSIM_20250501",
+                    "collection": "sentinel-2-l2a",
+                    "properties": {"datetime": "2025-05-01T10:30:00Z", "eo:cloud_cover": 3.0},
+                },
+                {
+                    "id": "S2A_LOCAL_20250601",
+                    "collection": "sentinel-2-l2a",
+                    "properties": {"datetime": "2025-06-01T10:30:00Z", "eo:cloud_cover": 4.0},
+                },
+                {
+                    "id": "S2A_REMOTE_20250625",
+                    "collection": "sentinel-2-l2a",
+                    "properties": {"datetime": "2025-06-25T10:30:00Z", "eo:cloud_cover": 2.0},
+                },
+            ],
+            "links": [],
+        }
+
+    def _mock_era5(url: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "daily": {
+                "time": ["2025-06-01", "2025-06-02"],
+                "temperature_2m_max": [29.0, 30.0],
+                "temperature_2m_min": [17.0, 18.0],
+                "precipitation_sum": [0.0, 4.0],
+                "et0_fao_evapotranspiration": [4.5, 4.6],
+            }
+        }
+
+    adapter = SatelliteCatalogueAcquisitionAdapter(
+        catalogue_client=CopernicusCDSECatalogueClient(http_post_fn=_mock_stac),
+        weather_client=OpenMeteoERA5RefreshClient(http_get_fn=_mock_era5),
+    )
+
+    # Protocol conformance check
+    assert isinstance(adapter, ObservationAcquisitionAdapter)
+    disc_direct = adapter.discover_scenes(plot_id, store, geometry_hash=gh)
+    assert disc_direct["acquisition_mode"] == "local_scene_store_scan"
+    assert disc_direct["external_satellite_download_performed"] is False
+    assert len(disc_direct["scenes"]) == 1
+
+    # 1. Offline mode (query_external_catalog=False)
+    offline_res = adapter.reconcile_and_discover(
+        plot_id,
+        _test_polygon(),
+        store,
+        wl_events,
+        geometry_hash=gh,
+        start_date="2025-05-01",
+        end_date="2025-07-01",
+        query_external_catalog=False,
+    )
+    assert offline_res["acquisition_mode"] == "local_scene_store_scan"
+    assert offline_res["external_catalogue_queried"] is False
+    assert offline_res["external_catalogue_succeeded"] is False
+    assert offline_res["external_satellite_download_performed"] is False
+    assert offline_res["weather_refreshed"] is False
+    assert [s["scene_id"] for s in offline_res["scenes"]] == ["S2A_LOCAL_20250601"]
+    assert offline_res["archive_completeness"]["status_counts"][ARCHIVE_STATUS_DOWNLOADED_BUT_NOT_PROCESSED] == 1
+    assert offline_res["archive_completeness"]["status_counts"][ARCHIVE_STATUS_AVAILABLE_BUT_NOT_DOWNLOADED] == 0
+
+    # 2. Online catalog reconciliation WITHOUT download_fn -> NEVER claims external download!
+    cat_only_res = adapter.reconcile_and_discover(
+        plot_id,
+        _test_polygon(),
+        store,
+        wl_events,
+        geometry_hash=gh,
+        start_date="2025-05-01",
+        end_date="2025-07-01",
+        query_external_catalog=True,
+        download_fn=None,
+    )
+    assert cat_only_res["acquisition_mode"] == "catalogue_reconciled_local_scan"
+    assert cat_only_res["external_catalogue_queried"] is True
+    assert cat_only_res["external_catalogue_succeeded"] is True
+    assert cat_only_res["external_satellite_download_performed"] is False
+    assert cat_only_res["archive_completeness"]["status_counts"][ARCHIVE_STATUS_AVAILABLE_BUT_NOT_DOWNLOADED] == 1
+
+    # 3. Online catalog reconciliation WITH download_fn + weather refresh -> downloads remote scene & refreshes weather!
+    downloaded_calls: List[str] = []
+
+    def _mock_download(item: Mapping[str, Any], target_dir: Path) -> Path:
+        sid = str(item["scene_id"])
+        downloaded_calls.append(sid)
+        return _write_local_scene(
+            target_dir,
+            scene_id=sid,
+            acq_iso=str(item["acquisition_datetime"]),
+            sensor=str(item["sensor"]),
+        )
+
+    wx_cache = tmp_path / "refreshed_weather.json"
+    dl_res = adapter.reconcile_and_discover(
+        plot_id,
+        _test_polygon(),
+        store,
+        wl_events,
+        geometry_hash=gh,
+        start_date="2025-05-01",
+        end_date="2025-07-01",
+        query_external_catalog=True,
+        download_fn=_mock_download,
+        refresh_weather=True,
+        weather_cache_path=wx_cache,
+    )
+    assert downloaded_calls == ["S2A_REMOTE_20250625"]
+    assert dl_res["acquisition_mode"] == "catalogue_reconciled_with_external_download"
+    assert dl_res["external_satellite_download_performed"] is True
+    assert dl_res["downloaded_scene_count"] == 1
+    assert dl_res["weather_refreshed"] is True
+    assert wx_cache.is_file()
+    assert {s["scene_id"] for s in dl_res["scenes"]} == {"S2A_LOCAL_20250601", "S2A_REMOTE_20250625"}
+    # After download, missing count drops to 0 and downloaded_but_not_processed rises to 2!
+    assert dl_res["archive_completeness"]["status_counts"][ARCHIVE_STATUS_AVAILABLE_BUT_NOT_DOWNLOADED] == 0
+    assert dl_res["archive_completeness"]["status_counts"][ARCHIVE_STATUS_DOWNLOADED_BUT_NOT_PROCESSED] == 2
+
+
+# ===========================================================================
+# 3. V4.2-E Tests: 6-Stage Structured Historical Event Lifecycle
+# ===========================================================================
+
+def test_v42e_six_stage_lifecycle_bitemporal_cutoff_and_append_only_hypothesis_revision():
+    """Verify all 6 stages, weights summing to 1.0, zero post-cutoff revision leakage, and append-only revision."""
+    evaluator = CausalInterventionEvaluator()
+
+    # Dry summer weather (zero rain) with ERA5 +5d causal availability
+    weather = _build_era5_weather("2026-06-20", 60, rain_days={}, tmax=31.0, et0=4.5, lag_days=5)
+
+    # Trajectory:
+    # - 2026-07-01 -> 2026-07-08: unexplained canopy_water surge (+0.09) during completely dry weather!
+    # - 2026-07-15 (+7d after event): strong follow-up rebound in NDVI (+0.07), NDMI (+0.09), vigor (+0.08)
+    # - 2026-07-22 (+14d after event): sustained high NDVI (+0.09), NDMI (+0.10), vigor (+0.10)
+    # - 2026-08-07 (+30d after event): maintained high canopy state
+    trajectory = [
+        {
+            "scene_id": "S2_E0",
+            "source": "sentinel2",
+            "acquisition_time": "2026-06-24T10:30:00Z",
+            "committed_at": "2026-06-24T12:00:00Z",
+            "obs_channels": {"ndvi": 0.50, "ndmi": 0.11},
+            "posterior_state_means": {"vigor": 0.50, "root_zone_water": 0.25, "canopy_water": 0.26},
+        },
+        {
+            "scene_id": "S2_E1",
+            "source": "sentinel2",
+            "acquisition_time": "2026-07-01T10:30:00Z",
+            "committed_at": "2026-07-01T12:00:00Z",
+            "obs_channels": {"ndvi": 0.49, "ndmi": 0.10},
+            "posterior_state_means": {"vigor": 0.49, "root_zone_water": 0.24, "canopy_water": 0.25},
+        },
+        {
+            "scene_id": "S2_E2_ANOM",
+            "source": "sentinel2",
+            "acquisition_time": "2026-07-08T10:30:00Z",
+            "committed_at": "2026-07-08T12:00:00Z",
+            "obs_channels": {"ndvi": 0.51, "ndmi": 0.16},
+            "posterior_state_means": {"vigor": 0.51, "root_zone_water": 0.29, "canopy_water": 0.34},
+        },
+        {
+            "scene_id": "S2_E3_P7D",
+            "source": "sentinel2",
+            "acquisition_time": "2026-07-15T10:30:00Z",
+            "committed_at": "2026-07-15T12:00:00Z",
+            "obs_channels": {"ndvi": 0.58, "ndmi": 0.25},
+            "posterior_state_means": {"vigor": 0.59, "root_zone_water": 0.34, "canopy_water": 0.40},
+        },
+        {
+            "scene_id": "S2_E4_P14D",
+            "source": "sentinel2",
+            "acquisition_time": "2026-07-22T10:30:00Z",
+            "committed_at": "2026-07-22T12:00:00Z",
+            "obs_channels": {"ndvi": 0.60, "ndmi": 0.26},
+            "posterior_state_means": {"vigor": 0.61, "root_zone_water": 0.35, "canopy_water": 0.41},
+        },
+        {
+            "scene_id": "S2_E5_P30D",
+            "source": "sentinel2",
+            "acquisition_time": "2026-08-07T10:30:00Z",
+            "committed_at": "2026-08-07T12:00:00Z",
+            "obs_channels": {"ndvi": 0.59, "ndmi": 0.24},
+            "posterior_state_means": {"vigor": 0.60, "root_zone_water": 0.33, "canopy_water": 0.39},
+        },
+    ]
+
+    soil = {"soil_texture": "clay_loam"}
+
+    # --- Query 1: Early cutoff K1 = 2026-07-13T12:00:00Z (after anomaly on Jul 8 & its ERA5 lag, BEFORE +7d Jul 15) ---
+    k1 = "2026-07-13T12:00:00Z"
+    res_k1 = evaluator.evaluate_interventions_and_events(
+        trajectory=trajectory,
+        daily_weather=weather,
+        management_events=[],
+        valid_time_T=k1,
+        knowledge_cutoff_K=k1,
+        soil_context=soil,
+    )
+
+    assert res_k1["summary_counts"]["structured_event_lifecycles_count"] == len(res_k1["structured_event_lifecycles"])
+    assert res_k1["summary_counts"]["transferable_learning_signals_count"] == len(res_k1["transferable_learning_signals"])
+    assert len(res_k1["detected_anomalies"]) == 1
+
+    anom_k1 = res_k1["detected_anomalies"][0]
+    assert anom_k1["anomaly_type"] == "canopy_water_surge"
+    lc_k1 = anom_k1["event_lifecycle"]
+
+    # Stage 1: Physical Change
+    s1 = lc_k1["stage_1_physical_change"]
+    assert s1["variable_or_channel"] == "canopy_water"
+    assert s1["delta"] == pytest.approx(0.09, abs=1e-6)
+    assert s1["magnitude"] == pytest.approx(0.09, abs=1e-6)
+    assert s1["modality"] == "hydrological"
+    assert isinstance(s1["z_score"], float)
+    assert s1["rate_per_day"] > 0.0
+
+    # Stage 2: Ranked Competing Hypotheses (all 7 present, rationales present, exact sum == 1.0)
+    s2_k1 = lc_k1["stage_2_competing_hypotheses"]
+    assert len(s2_k1) == len(COMPETING_HYPOTHESIS_CATALOG)
+    assert {h["hypothesis"] for h in s2_k1} == set(COMPETING_HYPOTHESIS_CATALOG)
+    assert sum(h["prior_plausibility"] for h in s2_k1) == pytest.approx(1.0, abs=1e-6)
+    assert [h["rank"] for h in s2_k1] == list(range(1, 8))
+    assert all(isinstance(h["physical_rationale"], str) and len(h["physical_rationale"]) > 10 for h in s2_k1)
+    assert s2_k1[0]["hypothesis"] == "irrigation_event"
+
+    # Stage 3: Physical Context
+    s3_k1 = lc_k1["stage_3_physical_context"]
+    assert s3_k1["soil_texture"] == "clay_loam"
+    assert s3_k1["precip_mm"] == pytest.approx(0.0)
+    assert s3_k1["et0_mm"] > 0.0
+    assert s3_k1["tmax_max_c"] == pytest.approx(31.0)
+    assert s3_k1["pre_event_latent_state"]["vigor"] == pytest.approx(0.49)
+    assert s3_k1["pre_event_latent_state"]["root_zone_water"] == pytest.approx(0.24)
+    assert s3_k1["pre_event_latent_state"]["canopy_water"] == pytest.approx(0.25)
+
+    # Stage 4: Subsequent Observations at K1 MUST all be pending_after_cutoff (ZERO future leakage!)
+    s4_k1 = lc_k1["stage_4_subsequent_observations"]
+    for h_key in ("+7d", "+14d", "+30d"):
+        assert s4_k1["horizons"][h_key]["status"] == "pending_after_cutoff"
+        assert s4_k1["horizons"][h_key]["delta_ndvi"] is None
+    assert s4_k1["observed_horizons_count"] == 0
+    assert s4_k1["pending_horizons_count"] == 3
+
+    # Stage 5: No post-event revision applied at K1!
+    s5_k1 = lc_k1["stage_5_hypothesis_revision"]
+    assert s5_k1["rewrites_historical_knowledge"] is False
+    assert s5_k1["revision_applied"] is False
+    assert s5_k1["revision_log"] == []
+    for h in s5_k1["revised_hypotheses"]:
+        assert h["plausibility_delta"] == pytest.approx(0.0)
+        assert h["support_direction"] == "unchanged"
+
+    # Stage 6: Transferable Learning Signal
+    s6_k1 = lc_k1["stage_6_transferable_learning_signals"]
+    assert s6_k1["event_type"] == "canopy_water_surge"
+    assert s6_k1["pre_vigor"] == pytest.approx(0.49)
+    assert s6_k1["post_delta_ndvi"] is None
+    assert s6_k1["post_delta_ndmi"] is None
+    assert s6_k1["causal_proof_claimed"] is False
+
+    # --- Query 2: Later cutoff K2 = 2026-07-25T00:00:00Z (+7d and +14d observed, +30d still pending!) ---
+    k2 = "2026-07-25T00:00:00Z"
+    res_k2 = evaluator.evaluate_interventions_and_events(
+        trajectory=trajectory,
+        daily_weather=weather,
+        management_events=[],
+        valid_time_T=k2,
+        knowledge_cutoff_K=k2,
+        soil_context=soil,
+    )
+
+    # Locate the same Jul-8 canopy_water_surge event
+    anom_k2 = next(a for a in res_k2["detected_anomalies"] if a["detected_at"] == anom_k1["detected_at"])
+    lc_k2 = anom_k2["event_lifecycle"]
+
+    # Historical Stage 2 priors MUST remain identical to K1 (never rewritten!)
+    assert lc_k2["stage_2_competing_hypotheses"] == s2_k1
+    assert lc_k2["stage_5_hypothesis_revision"]["prior_hypotheses"] == s2_k1
+
+    # Stage 4: +7d & +14d observed, +30d STILL pending_after_cutoff!
+    s4_k2 = lc_k2["stage_4_subsequent_observations"]
+    assert s4_k2["horizons"]["+7d"]["status"] == "observed"
+    assert s4_k2["horizons"]["+14d"]["status"] == "observed"
+    assert s4_k2["horizons"]["+30d"]["status"] == "pending_after_cutoff"
+    assert s4_k2["horizons"]["+7d"]["delta_ndvi"] == pytest.approx(0.07, abs=1e-5)
+    assert s4_k2["horizons"]["+14d"]["delta_ndmi"] == pytest.approx(0.10, abs=1e-5)
+
+    # Stage 5: Append-only revision_log records +7d and +14d revisions & strengthens irrigation_event!
+    s5_k2 = lc_k2["stage_5_hypothesis_revision"]
+    assert s5_k2["rewrites_historical_knowledge"] is False
+    assert s5_k2["revision_applied"] is True
+    assert s5_k2["as_of_cutoff"] == "2026-07-25T00:00:00+00:00"
+    assert len(s5_k2["revision_log"]) == 2
+    assert [e["horizon_key"] for e in s5_k2["revision_log"]] == ["+7d", "+14d"]
+    assert all(e["rewrites_historical_knowledge"] is False for e in s5_k2["revision_log"])
+    assert sum(h["revised_plausibility"] for h in s5_k2["revised_hypotheses"]) == pytest.approx(1.0, abs=1e-6)
+
+    irr_rev = next(h for h in s5_k2["revised_hypotheses"] if h["hypothesis"] == "irrigation_event")
+    rain_rev = next(h for h in s5_k2["revised_hypotheses"] if h["hypothesis"] == "rainfall_pulse")
+    assert irr_rev["revised_plausibility"] > irr_rev["prior_plausibility"]
+    assert irr_rev["support_direction"] == "gained"
+    assert rain_rev["revised_plausibility"] < rain_rev["prior_plausibility"]
+    assert rain_rev["support_direction"] == "lost"
+
+    # Stage 6: Populated post-event deltas, causal_proof_claimed strictly False
+    s6_k2 = lc_k2["stage_6_transferable_learning_signals"]
+    assert s6_k2["top_hypothesis"] == "irrigation_event"
+    assert s6_k2["revised_confidence"] == pytest.approx(irr_rev["revised_plausibility"])
+    assert s6_k2["post_delta_ndvi"] == pytest.approx(0.09, abs=1e-5)
+    assert s6_k2["post_delta_ndmi"] == pytest.approx(0.10, abs=1e-5)
+    assert s6_k2["causal_proof_claimed"] is False
+
+    # Re-querying at K1 still returns identical untouched early snapshot (non-mutation / bitemporal invariance)
+    res_k1_repeat = evaluator.evaluate_interventions_and_events(
+        trajectory=trajectory,
+        daily_weather=weather,
+        management_events=[],
+        valid_time_T=k1,
+        knowledge_cutoff_K=k1,
+        soil_context=soil,
+    )
+    assert res_k1_repeat["detected_anomalies"][0]["event_lifecycle"] == lc_k1
+
+
+def test_v42e_evaluated_intervention_lifecycle_and_v4_p1_05_invariants_preserved():
+    """Verify evaluated interventions also get 6-stage lifecycle and V4-P1-05 fail-closed invariants hold."""
+    evaluator = CausalInterventionEvaluator()
+    weather = _build_era5_weather("2026-06-25", 45, rain_days={}, tmax=29.0, et0=4.0, lag_days=1)
+    trajectory = [
+        {
+            "scene_id": "S2_I1",
+            "source": "sentinel2",
+            "acquisition_time": "2026-07-02T10:30:00Z",
+            "committed_at": "2026-07-02T12:00:00Z",
+            "obs_channels": {"ndvi": 0.50, "ndmi": 0.12},
+            "posterior_state_means": {"vigor": 0.51, "root_zone_water": 0.26, "canopy_water": 0.28},
+        },
+        {
+            "scene_id": "S2_I2",
+            "source": "sentinel2",
+            "acquisition_time": "2026-07-09T10:30:00Z",
+            "committed_at": "2026-07-09T12:00:00Z",
+            "obs_channels": {"ndvi": 0.49, "ndmi": 0.11},
+            "posterior_state_means": {"vigor": 0.50, "root_zone_water": 0.24, "canopy_water": 0.27},
+        },
+        {
+            "scene_id": "S2_I3",
+            "source": "sentinel2",
+            "acquisition_time": "2026-07-17T10:30:00Z",
+            "committed_at": "2026-07-17T12:00:00Z",
+            "obs_channels": {"ndvi": 0.57, "ndmi": 0.21},
+            "posterior_state_means": {"vigor": 0.58, "root_zone_water": 0.33, "canopy_water": 0.37},
+        },
+    ]
+    mgmt = [
+        {
+            "event_id": "irr_confirmed_01",
+            "type": "irrigation",
+            "status": "applied",
+            "timestamp": "2026-07-10T06:00:00Z",
+            "known_from": "2026-07-10T07:00:00Z",
+            "amount_mm": 25.0,
+        },
+        # Unconfirmed missing status -> MUST NOT default to applied!
+        {
+            "event_id": "irr_missing_status",
+            "type": "irrigation",
+            "timestamp": "2026-07-11T06:00:00Z",
+            "known_from": "2026-07-11T07:00:00Z",
+        },
+        # Missing knowledge timestamp -> MUST be excluded under strict_bitemporal=True!
+        {
+            "event_id": "irr_no_k_ts",
+            "type": "irrigation",
+            "status": "applied",
+            "timestamp": "2026-07-11T08:00:00Z",
+        },
+    ]
+
+    res = evaluator.evaluate_interventions_and_events(
+        trajectory=trajectory,
+        daily_weather=weather,
+        management_events=mgmt,
+        valid_time_T="2026-07-22T00:00:00Z",
+        knowledge_cutoff_K="2026-07-22T00:00:00Z",
+        soil_context={"soil_texture": "sandy_loam"},
+        # Bare is_randomized_control_trial=True MUST still be rejected!
+        control_plot_data={"is_randomized_control_trial": True},
+        strict_bitemporal=True,
+    )
+
+    assert len(res["evaluated_interventions"]) == 1
+    assert len(res["unconfirmed_or_inferred_events"]) == 1
+    assert res["unconfirmed_or_inferred_events"][0]["event_id"] == "irr_missing_status"
+    assert any(
+        e.get("event_id") == "irr_no_k_ts" and e.get("reason") == "missing_knowledge_timestamp"
+        for e in res["excluded_bitemporal_events"]
+    )
+
+    ev = res["evaluated_interventions"][0]
+    assert "unverified_rct_flag_rejected" in ev["confounders_detected"]
+    assert ev["causal_proof_claimed"] is False
+
+    lc = ev["event_lifecycle"]
+    assert lc["event_category"] == "confirmed_intervention"
+    assert sum(h["prior_plausibility"] for h in lc["stage_2_competing_hypotheses"]) == pytest.approx(1.0, abs=1e-6)
+    assert lc["stage_3_physical_context"]["soil_texture"] == "sandy_loam"
+    assert lc["stage_4_subsequent_observations"]["horizons"]["+7d"]["status"] == "observed"
+    assert lc["stage_4_subsequent_observations"]["horizons"]["+14d"]["status"] == "pending_after_cutoff"
+    assert lc["stage_4_subsequent_observations"]["horizons"]["+30d"]["status"] == "pending_after_cutoff"
+    assert lc["stage_5_hypothesis_revision"]["revision_applied"] is True
+    assert lc["stage_6_transferable_learning_signals"]["causal_proof_claimed"] is False
+    assert res["summary_counts"]["structured_event_lifecycles_count"] >= 1
+    assert res["summary_counts"]["transferable_learning_signals_count"] >= 1

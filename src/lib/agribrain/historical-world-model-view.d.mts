@@ -20,6 +20,7 @@ export interface ContinuousQualificationView {
   uniqueObservationEvents: number;
   effectiveIndependentObservations: number;
   distinctSeasonsEvaluated: number;
+  distinctVerifiedCropSeasonsEvaluated: number;
   distinctPlotsEvaluated: number;
   skillVsFrozenPersistence: number | null;
   spatialVerifiedCount: number;
@@ -41,6 +42,7 @@ export interface InterventionIntelligenceView {
   anomalyCount: number;
   evaluatedInterventions: any[];
   detectedAnomalies: any[];
+  structuredEventLifecyclesCount: number;
   byEpistemicClassification: Record<string, number> | null;
   epistemicDisclaimer: string;
 }
@@ -48,6 +50,7 @@ export interface InterventionIntelligenceView {
 export interface ControlledLearningView {
   status: string | null;
   executionMode: string | null;
+  isFullSpatialEnsembleReplay: boolean;
   parametersUpdated: boolean;
   productionPromotionBlocked: boolean;
   eligibleSampleCount: number;

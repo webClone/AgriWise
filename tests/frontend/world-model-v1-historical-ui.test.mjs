@@ -353,12 +353,14 @@ test("World Model V3.1 operational spatial intelligence: variable resolution, fo
       evaluated_interventions: [{ event_id: "irr_1", event_type: "irrigation", hypothesis_verdict: "confounded_ambiguous", epistemic_classification: "confirmed" }],
       detected_anomalies: [{ event_type: "rapid_vigor_drop", epistemic_classification: "inferred" }],
       summary_counts: {
+        structured_event_lifecycles_count: 2,
         by_epistemic_classification: { detected: 0, inferred: 1, consistent: 0, confirmed: 1, causally_validated: 0 },
       },
     },
     controlled_learning: {
       status: "CANDIDATE_SHADOW_ONLY",
-      execution_mode: "REAL_SEQUENTIAL_ENKF_KNKF_BMA_REPLAY",
+      execution_mode: "FULL_COUPLED_13STATE_ENKF_KNKF_BMA_REPLAY",
+      kalman_replay_diagnostics: { is_full_spatial_ensemble_replay: true },
       parameters_updated: false,
       production_promotion_blocked: true,
       eligible_sample_count: 18,
@@ -375,6 +377,7 @@ test("World Model V3.1 operational spatial intelligence: variable resolution, fo
       unique_observation_event_count: 3,
       effective_independent_observation_count: 2,
       distinct_seasons_evaluated: 1,
+      distinct_verified_crop_seasons_evaluated: 1,
       distinct_plots_evaluated: 1,
     },
   });
@@ -382,9 +385,11 @@ test("World Model V3.1 operational spatial intelligence: variable resolution, fo
   assert.equal(v4View.geographicalGridLineage?.cellFootprintAreaM2, 100);
   assert.equal(v4View.interventionIntelligence?.evaluatedCount, 1);
   assert.equal(v4View.interventionIntelligence?.anomalyCount, 1);
+  assert.equal(v4View.interventionIntelligence?.structuredEventLifecyclesCount, 2);
   assert.equal(v4View.interventionIntelligence?.byEpistemicClassification?.confirmed, 1);
   assert.equal(v4View.controlledLearning?.status, "CANDIDATE_SHADOW_ONLY");
-  assert.equal(v4View.controlledLearning?.executionMode, "REAL_SEQUENTIAL_ENKF_KNKF_BMA_REPLAY");
+  assert.equal(v4View.controlledLearning?.executionMode, "FULL_COUPLED_13STATE_ENKF_KNKF_BMA_REPLAY");
+  assert.equal(v4View.controlledLearning?.isFullSpatialEnsembleReplay, true);
   assert.equal(v4View.controlledLearning?.knkfBlendWeight, 0.12);
   assert.equal(v4View.controlledLearning?.productionPromotionBlocked, true);
   assert.equal(v4View.controlledLearning?.rollbackAvailable, true);
@@ -392,4 +397,5 @@ test("World Model V3.1 operational spatial intelligence: variable resolution, fo
   assert.equal(v4View.continuousQualification?.cropConfirmedAt, "2026-08-10T12:00:00+00:00");
   assert.equal(v4View.continuousQualification?.effectiveIndependentObservations, 2);
   assert.equal(v4View.continuousQualification?.distinctSeasonsEvaluated, 1);
+  assert.equal(v4View.continuousQualification?.distinctVerifiedCropSeasonsEvaluated, 1);
 });

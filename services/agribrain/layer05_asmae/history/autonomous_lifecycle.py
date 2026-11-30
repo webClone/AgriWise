@@ -23,19 +23,20 @@ Coordinates the 6-stage continuous causal loop for a 4-part plot scope
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, runtime_checkable
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, runtime_checkable
 
 from services.agribrain.world_model.canonical_worldline import (
     CanonicalWorldlineService,
     _parse_utc_iso,
 )
 
-from .controlled_learning import ControlledScientificLearner
+from .controlled_learning import ASMAECandidateModelExecutor, ControlledScientificLearner
 from .historical_state_reconstructor import HistoricalStateReconstructor
 from .intervention_intelligence import CausalInterventionEvaluator
 from .prospective_forecast_ledger import (
@@ -48,6 +49,11 @@ from .prospective_forecast_ledger import (
 from .prospective_scoring_pipeline import ProspectiveObservationScoringPipeline
 
 CONTRACT_VERSION = "asmae_autonomous_lifecycle_v4"
+
+EXECUTION_AUTHORITY_MODES: Tuple[str, ...] = (
+    "LIVE_PROSPECTIVE_QUALIFYING",
+    "DIAGNOSTIC_NON_QUALIFYING",
+)
 
 _DEFAULT_BMA_WEIGHTS: Dict[str, float] = {
     "asmae_causal_calibrated": 0.60,
@@ -219,6 +225,9 @@ class AutonomousLifecycleReceipt:
     learning_proposal: Dict[str, Any]
     qualification: Dict[str, Any]
     receipt_sha256: str
+    execution_authority_mode: str = "LIVE_PROSPECTIVE_QUALIFYING"
+    learning_projection_count: int = 0
+    learning_execution_mode: str = "WITHHELD_NOT_EXECUTED"
 
     def body_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -455,6 +464,142 @@ class AutonomousWorldModelLifecycle:
             return list(info.get("issuances") or []), list(info.get("scores") or [])
         return [], []
 
+    @staticmethod
+    def _invoke_projection_builder(
+        owner: Any,
+        *,
+        plot_id: str,
+        tenant_id: str,
+        farm_id: str,
+        geometry_hash: str,
+        valid_time_T: str,
+        knowledge_cutoff_K: str,
+        as_of_time: str,
+    ) -> Optional[List[Dict[str, Any]]]:
+        fn = getattr(owner, "build_verified_learning_projections", None)
+        if not callable(fn):
+            return None
+        candidate_kwargs: Dict[str, Any] = {
+            "plot_id": plot_id,
+            "tenant_id": tenant_id,
+            "farm_id": farm_id,
+            "geometry_hash": geometry_hash,
+            "valid_time_T": valid_time_T,
+            "knowledge_cutoff_K": knowledge_cutoff_K,
+            "as_of_time": as_of_time,
+        }
+        try:
+            sig = inspect.signature(fn)
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            call_kwargs = (
+                candidate_kwargs
+                if has_var_kw
+                else {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
+            )
+        except (TypeError, ValueError):
+            call_kwargs = candidate_kwargs
+
+        raw = fn(**call_kwargs)
+        if isinstance(raw, Mapping):
+            items = (
+                raw.get("projections")
+                if raw.get("projections") is not None
+                else (
+                    raw.get("learning_projections")
+                    if raw.get("learning_projections") is not None
+                    else raw.get("records")
+                )
+            )
+            if isinstance(items, (list, tuple)):
+                return [
+                    r.to_dict() if hasattr(r, "to_dict") else dict(r)
+                    for r in items
+                    if hasattr(r, "to_dict") or isinstance(r, Mapping)
+                ]
+            return []
+        if isinstance(raw, (list, tuple)):
+            return [
+                r.to_dict() if hasattr(r, "to_dict") else dict(r)
+                for r in raw
+                if hasattr(r, "to_dict") or isinstance(r, Mapping)
+            ]
+        return []
+
+    def _build_verified_learning_projections(
+        self,
+        *,
+        plot_id: str,
+        tenant_id: str,
+        farm_id: str,
+        geometry_hash: str,
+        valid_time_T: str,
+        knowledge_cutoff_K: str,
+        as_of_time: str,
+        issuances_pre: Sequence[Mapping[str, Any]],
+        all_scores_pre: Sequence[Mapping[str, Any]],
+        scored_now_fallback: Sequence[Mapping[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Join verified ledger scores with immutable issuances for strict affirmative learning admission."""
+        from_pipeline = self._invoke_projection_builder(
+            self.scoring_pipeline,
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            geometry_hash=geometry_hash,
+            valid_time_T=valid_time_T,
+            knowledge_cutoff_K=knowledge_cutoff_K,
+            as_of_time=as_of_time,
+        )
+        if from_pipeline is not None:
+            return from_pipeline
+
+        from_ledger = self._invoke_projection_builder(
+            self.ledger,
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            geometry_hash=geometry_hash,
+            valid_time_T=valid_time_T,
+            knowledge_cutoff_K=knowledge_cutoff_K,
+            as_of_time=as_of_time,
+        )
+        if from_ledger is not None:
+            return from_ledger
+
+        raw_scores = list(all_scores_pre) if all_scores_pre else list(scored_now_fallback)
+        if not issuances_pre:
+            return [
+                r.to_dict() if hasattr(r, "to_dict") else dict(r)
+                for r in raw_scores
+                if hasattr(r, "to_dict") or isinstance(r, Mapping)
+            ]
+
+        iss_by_id = {str(r.get("forecast_id") or ""): dict(r) for r in issuances_pre if isinstance(r, Mapping)}
+        projected: List[Dict[str, Any]] = []
+        for raw_s in raw_scores:
+            scr = raw_s.to_dict() if hasattr(raw_s, "to_dict") else (dict(raw_s) if isinstance(raw_s, Mapping) else None)
+            if scr is None:
+                continue
+            fid = str(scr.get("forecast_id") or "")
+            iss = iss_by_id.get(fid)
+            if iss is not None:
+                for key in (
+                    "model_version",
+                    "calibration_version",
+                    "issuance_authority_mode",
+                    "prospective_qualification_eligible",
+                    "issued_at",
+                    "horizon_days",
+                    "bma_weights",
+                ):
+                    if key not in scr or scr.get(key) is None:
+                        if key in iss:
+                            scr[key] = iss[key]
+            projected.append(scr)
+        return projected
+
     # ------------------------------------------------------------------
     # Full 6-stage continuous cycle
     # ------------------------------------------------------------------
@@ -492,6 +637,10 @@ class AutonomousWorldModelLifecycle:
         heldout_validation_fraction: float = 0.30,
         enforce_weather_publication_lag: bool = True,
         strict_weather_availability: bool = True,
+        execution_authority_mode: str = "LIVE_PROSPECTIVE_QUALIFYING",
+        previously_used_validation_obs_ids: Sequence[str] = (),
+        candidate_model_executor: Optional[Any] = None,
+        stage_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         """Execute all 6 autonomous world-model lifecycle stages in strict causal order."""
         t_id = str(tenant_id or "").strip()
@@ -502,6 +651,21 @@ class AutonomousWorldModelLifecycle:
             raise ProspectiveLedgerError(
                 f"complete_4part_scope_required:tenant_id={t_id},farm_id={f_id},plot_id={p_id},geometry_hash={g_hash}"
             )
+
+        # V41-P1-04: Server-Authoritative Strict Weather & Issuance Authority Policy
+        eff_authority_mode = str(execution_authority_mode or "").strip().upper()
+        if eff_authority_mode not in EXECUTION_AUTHORITY_MODES:
+            raise ValueError(
+                f"invalid_execution_authority_mode:{execution_authority_mode!r}:allowed={EXECUTION_AUTHORITY_MODES}"
+            )
+        if eff_authority_mode == "LIVE_PROSPECTIVE_QUALIFYING":
+            if (not bool(strict_weather_availability)) or (not bool(enforce_weather_publication_lag)):
+                raise ProspectiveLedgerError("live_prospective_cycle_forbids_relaxed_weather_authority")
+        elif eff_authority_mode == "DIAGNOSTIC_NON_QUALIFYING":
+            if bool(issue_next_forecasts):
+                raise ProspectiveLedgerError(
+                    "diagnostic_non_qualifying_cycle_forbids_live_prospective_issuance"
+                )
 
         eff_store = scene_store if scene_store is not None else self.scene_store
         eff_adapter = acquisition_adapter if acquisition_adapter is not None else self.acquisition_adapter
@@ -526,6 +690,17 @@ class AutonomousWorldModelLifecycle:
             discovery_skipped_reason = "discover_from_scene_store_disabled"
             external_download_performed = False
 
+        stage1_discover = {
+            "discovered_count": len(discovered),
+            "scene_ids": [d["scene_id"] for d in discovered],
+            "discover_from_scene_store": bool(discover_from_scene_store),
+            "discovery_skipped_reason": discovery_skipped_reason,
+            "acquisition_mode": acquisition_mode,
+            "external_satellite_download_performed": external_download_performed,
+        }
+        if stage_callback is not None:
+            stage_callback("discover", dict(stage1_discover))
+
         # ---------------- Stage 2: Admit ----------------
         if discovered:
             admit_out = self.admit_discovered_scenes(
@@ -546,6 +721,8 @@ class AutonomousWorldModelLifecycle:
                 "already_committed": [],
                 "rejected_scenes": [],
             }
+        if stage_callback is not None:
+            stage_callback("admit", dict(admit_out))
 
         # Determine effective as_of timestamp so newly committed events are visible
         if as_of_time is not None:
@@ -627,6 +804,8 @@ class AutonomousWorldModelLifecycle:
             "window_dispositions": dict(rec_out.get("window_dispositions") or {}),
             "reconciled_at": rec_out.get("reconciled_at"),
         }
+        if stage_callback is not None:
+            stage_callback("pre_assimilation_scoring", dict(stage3_scoring))
 
         # ---------------- Stage 4: Incremental Causal Assimilation ----------------
         recon_out = self.reconstructor.reconstruct(
@@ -667,6 +846,8 @@ class AutonomousWorldModelLifecycle:
             "state_means": dict(recon_out.get("state_means") or {}),
             "state_stds": dict(recon_out.get("state_stds") or {}),
         }
+        if stage_callback is not None:
+            stage_callback("assimilation", dict(stage4_assimilation))
 
         # ---------------- Stage 5: Next-Cycle Live Forecast Issuance (Single Canonical Delegation -> V4-P1-03) ----------------
         next_cycle_ids: List[str] = []
@@ -722,10 +903,13 @@ class AutonomousWorldModelLifecycle:
             "skipped_reason": issuance_skipped_reason,
             "legacy_pre_v3_preserved": True,
         }
+        if stage_callback is not None:
+            stage_callback("next_cycle_issuance", dict(stage5_issuance))
 
         # ---------------- Stage 6: Intervention Intelligence, Learning & Qualification ----------------
+        recon_trajectory = list(recon_out.get("trajectory") or [])
         intervention_report = self.intervention_evaluator.evaluate_interventions_and_events(
-            trajectory=recon_out.get("trajectory") or [],
+            trajectory=recon_trajectory,
             daily_weather=daily_weather,
             management_events=management_events,
             valid_time_T=eff_as_of_iso,
@@ -745,38 +929,66 @@ class AutonomousWorldModelLifecycle:
         )
 
         bma_w = dict(current_bma_weights) if current_bma_weights else dict(_DEFAULT_BMA_WEIGHTS)
-        learning_scores = all_scores_pre if all_scores_pre else list(rec_out.get("scored_receipts") or [])
+        projected_learning_scores = self._build_verified_learning_projections(
+            plot_id=p_id,
+            tenant_id=t_id,
+            farm_id=f_id,
+            geometry_hash=g_hash,
+            valid_time_T=eff_as_of_iso,
+            knowledge_cutoff_K=eff_as_of_iso,
+            as_of_time=eff_as_of_iso,
+            issuances_pre=issuances_pre,
+            all_scores_pre=all_scores_pre,
+            scored_now_fallback=list(rec_out.get("scored_receipts") or []),
+        )
+
+        if candidate_model_executor is None and recon_trajectory:
+            eff_candidate_executor: Optional[Any] = ASMAECandidateModelExecutor(
+                trajectory=recon_trajectory,
+                daily_weather=daily_weather,
+                crop_context=crop_context,
+                soil_context=soil_context,
+            )
+        else:
+            eff_candidate_executor = candidate_model_executor
+
         learning_proposal = self.scientific_learner.propose_controlled_update(
             current_bma_weights=bma_w,
             current_q_scale=current_q_scale,
             current_r_scale=current_r_scale,
-            prospective_score_receipts=learning_scores,
+            prospective_score_receipts=projected_learning_scores,
             historical_walkforward_residuals=historical_walkforward_residuals,
             min_verified_samples=min_verified_samples,
             max_relative_step=max_relative_step,
             heldout_validation_fraction=heldout_validation_fraction,
             plot_qualified=bool(qualification.get("qualification_passed")),
+            as_of_time=eff_as_of_iso,
+            knowledge_cutoff_K=eff_as_of_iso,
+            previously_used_validation_obs_ids=previously_used_validation_obs_ids,
+            candidate_model_executor=eff_candidate_executor,
         )
 
+        learning_projection_count = len(projected_learning_scores)
+        learning_execution_mode = str(learning_proposal.get("execution_mode") or "WITHHELD_NOT_EXECUTED")
+        stage6_intel = {
+            "intervention_contract_version": intervention_report.get("contract_version"),
+            "learning_status": learning_proposal.get("status"),
+            "learning_execution_mode": learning_execution_mode,
+            "learning_projection_count": learning_projection_count,
+            "execution_authority_mode": eff_authority_mode,
+            "qualification_status": qualification.get("qualification_status"),
+            "qualification_passed": bool(qualification.get("qualification_passed")),
+        }
+        if stage_callback is not None:
+            stage_callback("intelligence_and_learning", dict(stage6_intel))
+
         stages = {
-            "discover": {
-                "discovered_count": len(discovered),
-                "scene_ids": [d["scene_id"] for d in discovered],
-                "discover_from_scene_store": bool(discover_from_scene_store),
-                "discovery_skipped_reason": discovery_skipped_reason,
-                "acquisition_mode": acquisition_mode,
-                "external_satellite_download_performed": external_download_performed,
-            },
+            "discover": stage1_discover,
             "admit": admit_out,
             "pre_assimilation_scoring": stage3_scoring,
             "assimilation": stage4_assimilation,
             "next_cycle_issuance": stage5_issuance,
-            "intelligence_and_learning": {
-                "intervention_contract_version": intervention_report.get("contract_version"),
-                "learning_status": learning_proposal.get("status"),
-                "qualification_status": qualification.get("qualification_status"),
-                "qualification_passed": bool(qualification.get("qualification_passed")),
-            },
+            "intelligence_and_learning": stage6_intel,
         }
 
         cycle_seed = {
@@ -800,6 +1012,9 @@ class AutonomousWorldModelLifecycle:
             "plot_id": p_id,
             "geometry_hash": g_hash,
             "namespace": namespace,
+            "execution_authority_mode": eff_authority_mode,
+            "learning_projection_count": learning_projection_count,
+            "learning_execution_mode": learning_execution_mode,
             "scored_before_assimilation": scored_before_assimilation,
             "pre_assimilation_checkpoint_id": pre_assimilation_checkpoint_id,
             "post_assimilation_checkpoint_id": post_assimilation_checkpoint_id,
@@ -824,6 +1039,7 @@ __all__ = [
     "AutonomousLifecycleReceipt",
     "AutonomousWorldModelLifecycle",
     "CONTRACT_VERSION",
+    "EXECUTION_AUTHORITY_MODES",
     "LocalSceneStoreDiscoveryAdapter",
     "ObservationAcquisitionAdapter",
 ]

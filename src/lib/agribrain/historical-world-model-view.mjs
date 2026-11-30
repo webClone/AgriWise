@@ -133,6 +133,7 @@ export function summarizeWorldModelV1View(payload) {
           uniqueObservationEvents: Number(contQual.unique_observation_event_count || 0),
           effectiveIndependentObservations: Number(contQual.effective_independent_observation_count || 0),
           distinctSeasonsEvaluated: Number(contQual.distinct_seasons_evaluated || 0),
+          distinctVerifiedCropSeasonsEvaluated: Number(contQual.distinct_verified_crop_seasons_evaluated || 0),
           distinctPlotsEvaluated: Number(contQual.distinct_plots_evaluated || 0),
           skillVsFrozenPersistence: finiteNum(contQual.mse_skill_vs_frozen_persistence),
           spatialVerifiedCount: Number(contQual.spatial_verified_score_count || 0),
@@ -170,6 +171,10 @@ export function summarizeWorldModelV1View(payload) {
         anomalyCount: anomalies.length,
         evaluatedInterventions: evaluated.slice(0, 6),
         detectedAnomalies: anomalies.slice(0, 4),
+        structuredEventLifecyclesCount: Number(
+          ii.summary_counts?.structured_event_lifecycles_count ??
+            (Array.isArray(ii.structured_event_lifecycles) ? ii.structured_event_lifecycles.length : 0),
+        ),
         byEpistemicClassification: epTax,
         epistemicDisclaimer: ii.epistemic_disclaimer || "Consistency is not standalone causal proof.",
       };
@@ -180,6 +185,7 @@ export function summarizeWorldModelV1View(payload) {
       return {
         status: cl.status ? String(cl.status) : null,
         executionMode: cl.execution_mode ? String(cl.execution_mode) : null,
+        isFullSpatialEnsembleReplay: Boolean(cl.kalman_replay_diagnostics?.is_full_spatial_ensemble_replay),
         parametersUpdated: Boolean(cl.parameters_updated),
         productionPromotionBlocked: cl.production_promotion_blocked !== false,
         eligibleSampleCount: Number(cl.eligible_sample_count || 0),

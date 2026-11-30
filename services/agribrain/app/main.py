@@ -215,12 +215,47 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"[STARTUP] Surfaces cache temp and legacy cleanup failed: {e}")
 
+    # V4.2-F: Optional unattended ASMAE autonomous lifecycle scheduler worker
+    _asmae_autonomous_worker = None
+    app.state.asmae_autonomous_worker = None
+    if os.getenv("ASMAE_AUTONOMOUS_WORKER_ENABLED", "0").strip().lower() in {"1", "true", "yes"}:
+        try:
+            from services.agribrain.layer05_asmae.history.autonomous_scheduler import (
+                AutonomousLifecycleScheduler,
+                AutonomousSchedulerWorker,
+            )
+
+            _worker_artifacts = Path(
+                os.environ.get("AGRIBRAIN_ARTIFACTS_DIR") or (Path(__file__).resolve().parents[1] / "artifacts")
+            )
+            _worker_scheduler = AutonomousLifecycleScheduler(
+                state_dir=_worker_artifacts / "autonomous_scheduler",
+            )
+            _poll_s = float(os.getenv("ASMAE_AUTONOMOUS_WORKER_POLL_SECONDS", "300"))
+            _asmae_autonomous_worker = AutonomousSchedulerWorker(
+                scheduler=_worker_scheduler,
+                lifecycle_factory=_build_autonomous_lifecycle_for_registered_plot,
+                run_cycle_kwargs_factory=_build_autonomous_run_kwargs_for_registered_plot,
+                poll_interval_seconds=max(5.0, _poll_s),
+            )
+            _asmae_autonomous_worker.start()
+            app.state.asmae_autonomous_worker = _asmae_autonomous_worker
+            logger.info("[STARTUP] Started ASMAE AutonomousSchedulerWorker (poll=%ss).", _poll_s)
+        except Exception as _w_err:
+            logger.error(f"[STARTUP] ASMAE AutonomousSchedulerWorker failed to start: {_w_err}")
+
     yield
     # Remove server-owned, privileged verifier from the application runtime
     # before subsequent shutdown work. It is never request-controlled.
     app.state.layer0_verified_irrigation_verifier = None
     app.state.layer0_positive_admission_verifier = None
     app.state.layer0_packet_ownership_store = None
+    if _asmae_autonomous_worker is not None:
+        try:
+            _asmae_autonomous_worker.stop(timeout=5.0)
+        except Exception as _ws_err:
+            logger.error(f"[SHUTDOWN] ASMAE AutonomousSchedulerWorker failed to stop: {_ws_err}")
+    app.state.asmae_autonomous_worker = None
     logger.info("[SHUTDOWN] Stopping background data refresh worker...")
     if _asmae_recovery_stop is not None:
         _asmae_recovery_stop.set()
@@ -1623,9 +1658,18 @@ def api_v2_historical_intelligence(
     )
 
     bma_weights_cur = dict((causal_retro.get("bma") or {}).get("weights") or {"optical_physiology": 0.5, "sar_structure": 0.5})
+    learning_projections_api = scoring_pipeline.build_verified_learning_projections(
+        plot_id=plot_id,
+        tenant_id=namespace.tenant_id,
+        farm_id=namespace.farm_id,
+        geometry_hash=geometry_hash,
+        as_of_time=effective_cutoff_dt.isoformat(),
+        valid_time_T=t_dt.isoformat(),
+        knowledge_cutoff_K=k_dt.isoformat(),
+    )
     controlled_learning = ControlledScientificLearner().propose_controlled_update(
         current_bma_weights=bma_weights_cur,
-        prospective_score_receipts=(),
+        prospective_score_receipts=learning_projections_api,
         historical_walkforward_residuals=(),
         plot_qualified=bool((causal_retro.get("qualification") or {}).get("passed") and continuous_prospective_qualification.get("qualification_passed")),
         as_of_time=effective_cutoff_dt.isoformat(),
@@ -2147,18 +2191,65 @@ async def api_v2_ingest_and_score_prospective_observation(
     return ingest_res
 
 
+def _build_autonomous_lifecycle_for_registered_plot(plot_rec: Mapping[str, Any]):
+    """Build AutonomousWorldModelLifecycle for a scheduler-registered 4-part plot scope."""
+    from services.agribrain.layer05_asmae.history.autonomous_lifecycle import (
+        AutonomousWorldModelLifecycle,
+    )
+
+    t_id = str(plot_rec.get("tenant_id") or "").strip()
+    f_id = str(plot_rec.get("farm_id") or "").strip()
+    p_id = str(plot_rec.get("plot_id") or "").strip()
+    ns = PlotNamespace(tenant_id=t_id, farm_id=f_id, plot_id=p_id)
+    ctx = _resolve_plot_world_model_runtime(p_id, ns)
+    return AutonomousWorldModelLifecycle(
+        worldline=ctx["worldline"],
+        reconstructor=ctx["reconstructor"],
+        ledger=ctx["ledger"],
+        scene_store=ctx["scene_store"],
+        pipeline=ctx["pipeline"],
+    )
+
+
+def _build_autonomous_run_kwargs_for_registered_plot(plot_rec: Mapping[str, Any]) -> Dict[str, Any]:
+    """Build strict-causal run_cycle kwargs for a scheduler-registered 4-part plot scope."""
+    t_id = str(plot_rec.get("tenant_id") or "").strip()
+    f_id = str(plot_rec.get("farm_id") or "").strip()
+    p_id = str(plot_rec.get("plot_id") or "").strip()
+    ns = PlotNamespace(tenant_id=t_id, farm_id=f_id, plot_id=p_id)
+    ctx = _resolve_plot_world_model_runtime(p_id, ns)
+    dom_ctx = ctx.get("canonical_domain_ctx") or {}
+    return {
+        "polygon_geojson": ctx["polygon_geojson"],
+        "daily_weather": dom_ctx.get("daily_weather"),
+        "crop_context": dom_ctx.get("crop_context"),
+        "soil_context": dom_ctx.get("soil_context"),
+        "management_events": dom_ctx.get("confirmed_management") or dom_ctx.get("management_events"),
+        "crop_fusion": dom_ctx.get("crop_fusion"),
+        "domain_chronology": dom_ctx.get("domain_chronology"),
+        "issue_next_forecasts": True,
+        "discover_from_scene_store": True,
+        "execution_authority_mode": "LIVE_PROSPECTIVE_QUALIFYING",
+        "strict_weather_availability": True,
+        "enforce_weather_publication_lag": True,
+        "crop_identity_verified": ctx["crop_identity_verified"],
+        "crop_confirmed_at": dom_ctx.get("crop_confirmed_at"),
+    }
+
+
 @app.post("/v2/plots/{plot_id}/autonomous-cycle")
 async def api_v2_run_autonomous_world_model_cycle(
     plot_id: str,
     request: Request,
     namespace: PlotNamespace = Depends(require_internal_service_request),
 ):
-    """Execute one autonomous V4.1 lifecycle cycle under durable per-plot lock & WAL journal."""
+    """Execute one autonomous V4.2 lifecycle cycle under renewable lease, fencing generation & WAL journal."""
     from services.agribrain.layer05_asmae.history.autonomous_lifecycle import (
         AutonomousWorldModelLifecycle,
     )
     from services.agribrain.layer05_asmae.history.autonomous_scheduler import (
         AutonomousLifecycleScheduler,
+        LeaseLostError,
         PlotCycleLockedError,
     )
     from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import (
@@ -2174,6 +2265,29 @@ async def api_v2_run_autonomous_world_model_cycle(
                 body_dict = parsed
         except Exception:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON request body") from None
+
+    # V41-P1-04: Server-authoritative weather policy — callers CANNOT weaken weather availability on live cycles!
+    diagnostic_non_qualifying = bool(body_dict.get("diagnostic_non_qualifying", False))
+    requested_strict_weather = body_dict.get("strict_weather_availability", True)
+    requested_issue_next = bool(body_dict.get("issue_next_forecasts", not diagnostic_non_qualifying))
+    if not diagnostic_non_qualifying:
+        if requested_strict_weather is False:
+            raise HTTPException(
+                status_code=422,
+                detail="live_prospective_cycle_forbids_relaxed_weather_authority: set diagnostic_non_qualifying=true (with issue_next_forecasts=false) for relaxed diagnostic runs",
+            )
+        execution_authority_mode = "LIVE_PROSPECTIVE_QUALIFYING"
+        effective_strict_weather = True
+        effective_issue_next = requested_issue_next
+    else:
+        if requested_issue_next:
+            raise HTTPException(
+                status_code=422,
+                detail="diagnostic_non_qualifying_cycle_forbids_live_prospective_issuance",
+            )
+        execution_authority_mode = "DIAGNOSTIC_NON_QUALIFYING"
+        effective_strict_weather = bool(requested_strict_weather)
+        effective_issue_next = False
 
     ctx = _resolve_plot_world_model_runtime(plot_id, namespace)
     dom_ctx = ctx.get("canonical_domain_ctx") or {}
@@ -2204,13 +2318,15 @@ async def api_v2_run_autonomous_world_model_cycle(
             management_events=dom_ctx.get("confirmed_management") or dom_ctx.get("management_events"),
             crop_fusion=dom_ctx.get("crop_fusion"),
             domain_chronology=dom_ctx.get("domain_chronology"),
-            issue_next_forecasts=bool(body_dict.get("issue_next_forecasts", True)),
+            issue_next_forecasts=effective_issue_next,
             discover_from_scene_store=bool(body_dict.get("discover_from_scene_store", True)),
-            strict_weather_availability=bool(body_dict.get("strict_weather_availability", True)),
+            execution_authority_mode=execution_authority_mode,
+            strict_weather_availability=effective_strict_weather,
+            enforce_weather_publication_lag=True,
             crop_identity_verified=ctx["crop_identity_verified"],
             crop_confirmed_at=dom_ctx.get("crop_confirmed_at"),
         )
-    except PlotCycleLockedError as exc:
+    except (PlotCycleLockedError, LeaseLostError) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except (ProspectiveLedgerError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -2222,6 +2338,7 @@ async def api_v2_run_autonomous_world_model_cycle(
         out["scheduler_cycle_id"] = managed.get("cycle_id")
         out["scheduler_status"] = managed.get("status")
         out["scheduler_next_due_at"] = managed.get("next_due_at")
+        out["fencing_generation"] = managed.get("fencing_generation")
     return out
 
 
@@ -2231,7 +2348,7 @@ def api_v2_asmae_scheduler_status(
     recent_limit: int = Query(default=20, ge=1, le=100),
     namespace: PlotNamespace = Depends(require_internal_service_request),
 ):
-    """Inspect durable SQLite WAL autonomous scheduler status scoped to the authenticated tenant."""
+    """Inspect durable SQLite WAL autonomous scheduler & worker status scoped to the authenticated tenant."""
     from services.agribrain.layer05_asmae.history.autonomous_scheduler import (
         AutonomousLifecycleScheduler,
     )
@@ -2240,10 +2357,55 @@ def api_v2_asmae_scheduler_status(
         os.environ.get("AGRIBRAIN_ARTIFACTS_DIR") or (Path(__file__).resolve().parents[1] / "artifacts")
     )
     scheduler = AutonomousLifecycleScheduler(state_dir=artifacts_dir / "autonomous_scheduler")
-    return scheduler.get_status(
+    status_out = scheduler.get_status(
         plot_id=plot_id,
         tenant_id=namespace.tenant_id,
         recent_limit=recent_limit,
+    )
+    worker = getattr(app.state, "asmae_autonomous_worker", None)
+    status_out["worker_status"] = (
+        worker.status()
+        if worker is not None and hasattr(worker, "status")
+        else {
+            "running": False,
+            "enabled_by_env": os.getenv("ASMAE_AUTONOMOUS_WORKER_ENABLED", "0").strip().lower() in {"1", "true", "yes"},
+        }
+    )
+    return status_out
+
+
+@app.post("/v2/asmae/scheduler/run-due")
+async def api_v2_asmae_scheduler_run_due(
+    request: Request,
+    namespace: PlotNamespace = Depends(require_internal_service_request),
+):
+    """Run one unattended recovery + due-plot scheduler tick for the authenticated tenant."""
+    from services.agribrain.layer05_asmae.history.autonomous_scheduler import (
+        AutonomousLifecycleScheduler,
+        AutonomousSchedulerWorker,
+    )
+
+    raw_body = await request.body()
+    body_dict: Dict[str, Any] = {}
+    if raw_body:
+        try:
+            parsed = json.loads(raw_body.decode("utf-8"))
+            if isinstance(parsed, dict):
+                body_dict = parsed
+        except Exception:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON request body") from None
+
+    artifacts_dir = Path(
+        os.environ.get("AGRIBRAIN_ARTIFACTS_DIR") or (Path(__file__).resolve().parents[1] / "artifacts")
+    )
+    scheduler = AutonomousLifecycleScheduler(state_dir=artifacts_dir / "autonomous_scheduler")
+    max_plots_raw = body_dict.get("max_plots")
+    max_plots = int(max_plots_raw) if max_plots_raw is not None else None
+    return scheduler.run_due_plots(
+        _build_autonomous_lifecycle_for_registered_plot,
+        max_plots=max_plots,
+        run_cycle_kwargs_factory=_build_autonomous_run_kwargs_for_registered_plot,
+        tenant_id=namespace.tenant_id,
     )
 
 

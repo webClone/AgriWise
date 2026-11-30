@@ -3115,3 +3115,563 @@ def test_v41_durable_autonomous_scheduler_locks_recovery_backoff_and_unattended_
     assert final_status["interrupted_count"] == 1
     assert final_status["active_lock_count"] == 0
     assert all(p["consecutive_failures"] == 0 for p in final_status["registered_plots"])
+
+
+def test_v42_p1_01_real_ledger_score_to_issuance_learning_projection_immutable(tmp_path: Path):
+    """V4.2 P1-01: Verified score-to-issuance learning projections bind immutable issuance metadata without disk mutation."""
+    import hashlib
+    import numpy as np
+
+    from services.agribrain.geometry_contract import compute_geometry_hash
+    from services.agribrain.layer0.archive.raster_store import RasterStore
+    from services.agribrain.layer05_asmae.history.controlled_learning import (
+        LearningDatasetAdmissionContract,
+    )
+    from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import (
+        ProspectiveLedgerError,
+        project_score_with_issuance,
+    )
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        ProspectiveObservationScoringPipeline,
+    )
+
+    poly = {
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[2.655, 36.507], [2.660, 36.507], [2.660, 36.512], [2.655, 36.512], [2.655, 36.507]]],
+        },
+    }
+    gh = compute_geometry_hash(poly)
+    tenant_id, farm_id, plot_id = "t_v42_proj", "f_v42_proj", "p_v42_proj"
+
+    class _LocalStore:
+        def __init__(self, base: Path) -> None:
+            self.base_dir = str(base)
+            base.mkdir(parents=True, exist_ok=True)
+            self.raster_store = RasterStore()
+
+    store = _LocalStore(tmp_path / "scenes" / plot_id)
+    wl = CanonicalWorldlineService(root=tmp_path / "wl_v42", require_durable_anchor=False)
+    ledger = ProspectiveForecastLedger(
+        tmp_path / "ledger_v42",
+        require_worldline_proof=True,
+        enforce_server_issuance_clock=True,
+    )
+    pipeline = ProspectiveObservationScoringPipeline(worldline=wl, ledger=ledger, scene_store=store)
+
+    iss_dt_1 = datetime(2026, 4, 1, 10, 0, tzinfo=timezone.utc)
+    tgt_dt_1 = datetime(2026, 4, 8, 10, 0, tzinfo=timezone.utc)
+    kw1 = _make_base_issuance_kwargs(
+        forecast_id="fc_v42_verified_crop",
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        geometry_hash=gh,
+        issued_at=iss_dt_1.isoformat(),
+        target_valid_time=tgt_dt_1.isoformat(),
+        horizon_days=7,
+    )
+    kw1["farm_id"] = farm_id
+    kw1["model_version"] = "asmae_v4_2_phys"
+    kw1["calibration_version"] = "cal_v4_2_01"
+    kw1["state_schema_version"] = "asmae_state_v1_13"
+    kw1["crop_posterior"] = {
+        "crop_code": "citrus",
+        "crop_identity_verified": True,
+        "crop_season_id": "citrus_2026_spring",
+        "crop_confirmed_at": "2026-03-01T00:00:00+00:00",
+    }
+    kw1["bma_weights"] = {"asmae_causal_calibrated": 0.6, "water_balance": 0.25, "phenology_memory": 0.15}
+    kw1["predicted_channels"]["ndvi"] = {
+        "mean": 0.60,
+        "raw_mean": 0.58,
+        "raw_sigma": 0.06,
+        "bma_mean": 0.60,
+        "bma_sigma": 0.05,
+        "sigma": 0.05,
+        "y_pers": 0.50,
+        "y_pers_observed_at": (iss_dt_1 - timedelta(days=2)).isoformat(),
+        "y_clim": 0.52,
+        "expert_preds": {
+            "asmae_causal_calibrated": 0.61,
+            "water_balance": 0.59,
+            "phenology_memory": 0.57,
+        },
+    }
+    iss1 = ledger.record_forecast_issuance(**kw1, server_now_override=iss_dt_1)
+
+    # Second issuance with unverified crop (must transparently label unverified_crop_<year>_Q<q>)
+    iss_dt_2 = datetime(2026, 7, 1, 10, 0, tzinfo=timezone.utc)
+    tgt_dt_2 = datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc)
+    kw2 = _make_base_issuance_kwargs(
+        forecast_id="fc_v42_unverified_crop",
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        geometry_hash=gh,
+        issued_at=iss_dt_2.isoformat(),
+        target_valid_time=tgt_dt_2.isoformat(),
+        horizon_days=14,
+    )
+    kw2["farm_id"] = farm_id
+    kw2["model_version"] = "asmae_v4_2_phys"
+    kw2["calibration_version"] = "cal_v4_2_02"
+    kw2["crop_posterior"] = {"crop": "unknown", "crop_identity_verified": False}
+    kw2["bma_weights"] = {"asmae_causal_calibrated": 1.0}
+    kw2["predicted_channels"]["ndvi"] = {
+        "mean": 0.55,
+        "raw_mean": 0.54,
+        "raw_sigma": 0.07,
+        "bma_mean": 0.55,
+        "bma_sigma": 0.05,
+        "sigma": 0.05,
+        "y_pers": 0.48,
+        "y_pers_observed_at": (iss_dt_2 - timedelta(days=2)).isoformat(),
+        "y_clim": 0.50,
+    }
+    ledger.record_forecast_issuance(**kw2, server_now_override=iss_dt_2)
+
+    # Seed two real physical S2 scenes and admit them to CanonicalWorldlineService
+    h, w = 10, 10
+    dx = (2.660 - 2.655) / w
+    dy = (36.512 - 36.507) / h
+    for sid, acq_dt, b04_v, b08_v in [
+        ("S2_V42_OBS_1", tgt_dt_1, 0.10, 0.42),  # NDVI = (0.42 - 0.10) / 0.52 = 0.615385
+        ("S2_V42_OBS_2", tgt_dt_2, 0.12, 0.42),  # NDVI = (0.42 - 0.12) / 0.54 = 0.555556
+    ]:
+        sdir = Path(store.base_dir) / sid
+        sdir.mkdir(parents=True, exist_ok=True)
+        store.raster_store.save_band(str(sdir / "B04.npz"), np.full((h, w), b04_v, dtype=np.float32))
+        store.raster_store.save_band(str(sdir / "B08.npz"), np.full((h, w), b08_v, dtype=np.float32))
+        store.raster_store.save_band(str(sdir / "SCL.npz"), np.full((h, w), 4, dtype=np.int16))
+        (sdir / "metadata.json").write_text(
+            json.dumps({
+                "scene_id": sid,
+                "sensor": "sentinel2",
+                "acquisition_datetime": acq_dt.isoformat(),
+                "crs": "EPSG:4326",
+                "transform": [2.655, dx, 0.0, 36.512, 0.0, -dy],
+                "width": w,
+                "height": h,
+            }),
+            encoding="utf-8",
+        )
+        admitted = pipeline.admit_verified_scene_to_worldline(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            geometry_hash=gh,
+            qualified_scene={"scene_id": sid, "source": "sentinel2"},
+            polygon_geojson=poly,
+        )
+        assert admitted["already_committed"] is False
+
+    # Reconcile with worldline so real immutable scores are written with raster_content_hash_reverified=True
+    reconcile_cutoff = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+    rec_out = ledger.reconcile_with_worldline(
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        geometry_hash=gh,
+        worldline=wl,
+        scene_store=store,
+        polygon_geojson=poly,
+        as_of_time=reconcile_cutoff,
+    )
+    assert rec_out["scored_now_count"] == 2
+
+    # Hash immutable ledger files on disk BEFORE building projections
+    scope = ledger._resolve_scope(plot_id=plot_id, tenant_id=tenant_id, farm_id=farm_id, geometry_hash=gh)
+    tracked_files = [
+        scope.scope_dir / "issuances.jsonl",
+        scope.scope_dir / "scores.jsonl",
+        scope.anchor_path,
+    ]
+    pre_digests = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in tracked_files}
+
+    # Project verified learning records via pipeline & ledger
+    projections = pipeline.build_verified_learning_projections(
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        geometry_hash=gh,
+    )
+    assert len(projections) == 2
+
+    p_ver = next(p for p in projections if p["forecast_id"] == "fc_v42_verified_crop")
+    assert p_ver["model_version"] == "asmae_v4_2_phys"
+    assert p_ver["calibration_version"] == "cal_v4_2_01"
+    assert p_ver["state_schema_version"] == "asmae_state_v1_13"
+    assert p_ver["tenant_id"] == tenant_id
+    assert p_ver["farm_id"] == farm_id
+    assert p_ver["plot_id"] == plot_id
+    assert p_ver["geometry_hash"] == gh
+    assert p_ver["issuance_authority_mode"] == "LIVE_PROSPECTIVE_SERVER_CLOCK"
+    assert p_ver["prospective_qualification_eligible"] is True
+    assert p_ver["crop_identity_verified"] is True
+    assert p_ver["crop_code"] == "citrus"
+    assert p_ver["crop_season_id"] == "citrus_2026_spring"
+    assert p_ver["bma_weights"] == {"asmae_causal_calibrated": 0.6, "water_balance": 0.25, "phenology_memory": 0.15}
+    assert p_ver["raw_mean"] == pytest.approx(0.58)
+    assert p_ver["raw_sigma"] == pytest.approx(0.06)
+    assert p_ver["bma_mean"] == pytest.approx(0.60)
+    assert p_ver["bma_sigma"] == pytest.approx(0.05)
+    assert p_ver["y_pers"] == pytest.approx(0.50)
+    assert p_ver["y_clim"] == pytest.approx(0.52)
+    assert p_ver["raster_content_hash_reverified"] is True
+    assert p_ver["baseline_frozen_at_issuance"] is True
+    assert p_ver["observation_event_id"] == p_ver["matched_observation_event_id"]
+    assert p_ver["projection_source"] == "canonical_ledger_issuance_join_v4_2"
+    assert set(p_ver["expert_errors"].keys()) == {"asmae_causal_calibrated", "water_balance", "phenology_memory"}
+    assert p_ver["expert_errors"]["asmae_causal_calibrated"] == pytest.approx(0.61 - p_ver["y_obs"], abs=1e-6)
+
+    p_unv = next(p for p in projections if p["forecast_id"] == "fc_v42_unverified_crop")
+    assert p_unv["crop_identity_verified"] is False
+    assert p_unv["crop_season_id"] == "unverified_crop_2026_Q3"
+
+    # Projections pass LearningDatasetAdmissionContract with ZERO rejections!
+    admitted_learning, audit = LearningDatasetAdmissionContract().admit_records(
+        prospective_score_receipts=projections,
+        historical_walkforward_residuals=[],
+    )
+    assert len(admitted_learning) == 2
+    assert audit["rejected_count"] == 0
+
+    # Bitemporal cutoff excludes July score when valid_time_T = 2026-05-01
+    proj_early = pipeline.build_verified_learning_projections(
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        geometry_hash=gh,
+        valid_time_T="2026-05-01T00:00:00+00:00",
+        knowledge_cutoff_K=reconcile_cutoff,
+    )
+    assert [p["forecast_id"] for p in proj_early] == ["fc_v42_verified_crop"]
+
+    # Mismatched forecast_id or issuance_record_sha256 MUST fail closed with ProspectiveLedgerError
+    bad_score = dict(rec_out["scored_receipts"][0])
+    bad_score["issuance_record_sha256"] = "f" * 64
+    with pytest.raises(ProspectiveLedgerError, match="score_to_issuance_sha256_mismatch"):
+        project_score_with_issuance(bad_score, iss1.to_dict())
+
+    bad_fid = dict(rec_out["scored_receipts"][0])
+    bad_fid["forecast_id"] = "wrong_forecast_id"
+    with pytest.raises(ProspectiveLedgerError, match="score_to_issuance_forecast_id_mismatch"):
+        project_score_with_issuance(bad_fid, iss1.to_dict())
+
+    # Continuous qualification reports BOTH calendar quarters and verified crop seasons + nested breakdown
+    qual = pipeline.evaluate_continuous_qualification(
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        geometry_hash=gh,
+    )
+    assert qual["distinct_calendar_quarters_evaluated"] == 2
+    assert qual["distinct_verified_crop_seasons_evaluated"] == 1
+    assert qual["verified_crop_seasons_evaluated"] == ["citrus_2026_spring"]
+    assert "citrus_2026_spring" in qual["by_crop_season_channel_horizon"]
+    assert "ndvi" in qual["by_crop_season_channel_horizon"]["citrus_2026_spring"]
+    assert "short_1_7d" in qual["by_crop_season_channel_horizon"]["citrus_2026_spring"]["ndvi"]
+    assert "unverified_crop_2026_Q3" in qual["by_crop_season_channel_horizon"]
+
+    # Immutable files on disk MUST remain 100% byte-identical after all projections & evaluations
+    post_digests = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in tracked_files}
+    assert post_digests == pre_digests
+
+
+def test_v42_p1_03_renewable_lease_heartbeat_fencing_generation_and_stage_checkpoints(tmp_path: Path):
+    """V4.2 P1-03 / V4.2-F: Renewable leases, fencing_generation, per-stage checkpoints, validation history & daemon worker."""
+    import sqlite3
+    import time as _time
+
+    from services.agribrain.layer05_asmae.history.autonomous_scheduler import (
+        AutonomousLifecycleScheduler,
+        AutonomousSchedulerWorker,
+        LeaseLostError,
+        PlotCycleLockedError,
+        compute_plot_scope_hash,
+    )
+
+    state_dir = tmp_path / "sched_v42"
+    sched = AutonomousLifecycleScheduler(
+        state_dir,
+        lock_ttl_seconds=0.35,
+        base_backoff_seconds=60.0,
+        max_backoff_seconds=600.0,
+    )
+    tenant_id, farm_id, plot_id = "t_v42", "f_v42", "plot_lease"
+    geom_hash = "sha256:" + "c" * 64
+    scope_hash = compute_plot_scope_hash(tenant_id, farm_id, plot_id, geom_hash)
+    sched.register_plot(tenant_id, farm_id, plot_id, geom_hash, cadence_seconds=3600)
+
+    # 1. Long-running worker renewing lease past initial TTL is NOT stale, blocks concurrent workers,
+    #    checkpoints EVERY stage in SQLite, and persists validation consumption + candidate lineage!
+    observed_db_stages: list[str] = []
+    concurrent_blocked = False
+    recovered_during_active = -1
+
+    class _LongRunningLifecycle:
+        def __init__(self) -> None:
+            self.seen_prior_val_ids: list[list[str]] = []
+
+        def run_cycle(
+            self,
+            *,
+            tenant_id: str,
+            farm_id: str,
+            plot_id: str,
+            geometry_hash: str,
+            namespace: str = "default",
+            stage_callback=None,
+            previously_used_validation_obs_ids=(),
+            **kwargs,
+        ):
+            nonlocal concurrent_blocked, recovered_during_active
+            self.seen_prior_val_ids.append(list(previously_used_validation_obs_ids))
+            stages = [
+                "discover",
+                "admit",
+                "pre_assimilation_scoring",
+                "assimilation",
+                "next_cycle_issuance",
+                "intelligence_and_learning",
+            ]
+            for idx, st in enumerate(stages):
+                if idx == 2:
+                    # Sleep PAST the initial 0.35s TTL so heartbeat renewal must keep the lease alive!
+                    _time.sleep(0.55)
+                    assert sched._is_lock_stale(
+                        sched._lock_file_path(scope_hash),
+                        now_dt=datetime.now(timezone.utc),
+                        ttl_seconds=0.35,
+                    ) is False
+                    try:
+                        with sched.acquire_plot_lock(tenant_id, farm_id, plot_id, geometry_hash, namespace, lock_ttl_seconds=0.35):
+                            pass
+                    except PlotCycleLockedError:
+                        concurrent_blocked = True
+                    recovered_during_active = sched.recover_interrupted_cycles()["recovered_count"]
+                if callable(stage_callback):
+                    stage_callback(st, {"ok": True})
+                    with sqlite3.connect(str(sched.db_path)) as conn:
+                        row = conn.execute(
+                            "SELECT last_completed_stage FROM cycle_runs WHERE scope_hash = ? ORDER BY started_at DESC LIMIT 1",
+                            (scope_hash,),
+                        ).fetchone()
+                        assert row is not None
+                        observed_db_stages.append(str(row[0]))
+            return {
+                "cycle_id": "rc_v42_long",
+                "plot_id": plot_id,
+                "stages": {s: {"ok": True} for s in stages},
+                "learning_proposal": {
+                    "proposal_id": f"learn_v42_{len(self.seen_prior_val_ids)}",
+                    "status": "CANDIDATE_SHADOW_ONLY",
+                    "execution_mode": "REAL_SEQUENTIAL_ENKF_KNKF_BMA_REPLAY",
+                    "dataset_manifest_hash": "d" * 64,
+                    "previous_parameter_hash": "a" * 64,
+                    "candidate_parameter_hash": "b" * 64,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "validation_observation_ids": ["obs_val_001::ndvi", "obs_val_002::ndvi"],
+                },
+            }
+
+    lc = _LongRunningLifecycle()
+    res1 = sched.run_plot_cycle_managed(
+        lc,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        plot_id=plot_id,
+        geometry_hash=geom_hash,
+        force=True,
+        lock_ttl_seconds=0.35,
+    )
+    assert res1["status"] == "COMPLETED"
+    assert res1["fencing_generation"] == 1
+    assert res1["lease_renewals"] >= 2
+    assert concurrent_blocked is True
+    assert recovered_during_active == 0
+    assert observed_db_stages == [
+        "discover",
+        "admit",
+        "pre_assimilation_scoring",
+        "assimilation",
+        "next_cycle_issuance",
+        "intelligence_and_learning",
+    ]
+    assert lc.seen_prior_val_ids[0] == []
+
+    # 2. Persistent validation consumption & learning lineage survive scheduler restart!
+    sched_restarted = AutonomousLifecycleScheduler(state_dir, lock_ttl_seconds=30.0)
+    consumed_after_restart = sched_restarted.get_consumed_validation_obs_ids(scope_hash)
+    assert consumed_after_restart == ["obs_val_001::ndvi", "obs_val_002::ndvi"]
+    lineage = sched_restarted.get_learning_lineage(scope_hash)
+    assert len(lineage) == 1
+    assert lineage[0]["proposal_id"] == "learn_v42_1"
+    assert lineage[0]["status"] == "CANDIDATE_SHADOW_ONLY"
+
+    # Next cycle automatically receives persisted validation IDs from SQLite WAL
+    class _FastLifecycle:
+        def __init__(self) -> None:
+            self.received_val_ids: list[str] = []
+
+        def run_cycle(self, *, previously_used_validation_obs_ids=(), stage_callback=None, **kwargs):
+            self.received_val_ids = list(previously_used_validation_obs_ids)
+            if callable(stage_callback):
+                stage_callback("discover")
+            return {"cycle_id": "rc_fast", "stages": {"discover": {}}}
+
+    fast_lc = _FastLifecycle()
+    res2 = sched_restarted.run_plot_cycle_managed(
+        fast_lc,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        plot_id=plot_id,
+        geometry_hash=geom_hash,
+        force=True,
+    )
+    assert res2["status"] == "COMPLETED"
+    assert res2["fencing_generation"] == 2
+    assert fast_lc.received_val_ids == ["obs_val_001::ndvi", "obs_val_002::ndvi"]
+
+    # 3. Stale worker with old fencing_generation raises LeaseLostError on renew/assert/stage commit
+    t_base = datetime(2026, 11, 30, 10, 0, tzinfo=timezone.utc)
+    with sched_restarted.acquire_plot_lock(
+        tenant_id, farm_id, plot_id, geom_hash, lock_ttl_seconds=30.0, now_utc=t_base,
+    ) as lease_old:
+        assert lease_old.fencing_generation == 3
+        # Insert a RUNNING cycle owned by lease_old
+        with sqlite3.connect(str(sched_restarted.db_path)) as conn:
+            conn.execute(
+                """
+                INSERT INTO cycle_runs (
+                    cycle_id, scope_hash, tenant_id, farm_id, plot_id, geometry_hash, namespace,
+                    status, last_completed_stage, started_at, updated_at, consecutive_failures,
+                    worker_pid, fencing_generation
+                ) VALUES ('cyc_stale_gen3', ?, ?, ?, ?, ?, 'default', 'RUNNING', 'discover', ?, ?, 0, 123, 3)
+                """,
+                (scope_hash, tenant_id, farm_id, plot_id, geom_hash, t_base.isoformat(), t_base.isoformat()),
+            )
+            conn.commit()
+
+        # Worker B takes over after expiry (t_base + 60s) -> fencing_generation advances to 4!
+        with sched_restarted.acquire_plot_lock(
+            tenant_id, farm_id, plot_id, geom_hash, lock_ttl_seconds=30.0, now_utc=t_base + timedelta(seconds=60),
+        ) as lease_new:
+            assert lease_new.fencing_generation == 4
+            assert lease_new["stale_recovered"] is True
+
+            # Stale worker with old fencing_generation=3 MUST fail closed with LeaseLostError!
+            with pytest.raises(LeaseLostError):
+                lease_old.assert_lease_valid(now_utc=t_base + timedelta(seconds=61))
+            with pytest.raises(LeaseLostError):
+                lease_old.renew_lease(now_utc=t_base + timedelta(seconds=61))
+            with pytest.raises(LeaseLostError):
+                sched_restarted._update_cycle_stage(
+                    "cyc_stale_gen3",
+                    "assimilation",
+                    lease=lease_old,
+                    now_utc=t_base + timedelta(seconds=61),
+                )
+            # Confirm cycle_runs was NOT mutated by stale worker!
+            with sqlite3.connect(str(sched_restarted.db_path)) as conn:
+                st_val = conn.execute(
+                    "SELECT last_completed_stage FROM cycle_runs WHERE cycle_id = 'cyc_stale_gen3'"
+                ).fetchone()[0]
+                assert st_val == "discover"
+
+    # 4. AutonomousSchedulerWorker: run_once() + background start()/stop() executes unattended!
+    worker_calls: list[str] = []
+
+    class _WorkerLifecycle:
+        def run_cycle(self, *, plot_id: str, stage_callback=None, **kwargs):
+            worker_calls.append(plot_id)
+            if callable(stage_callback):
+                stage_callback("intelligence_and_learning")
+            return {"cycle_id": f"worker_{len(worker_calls)}", "stages": {"intelligence_and_learning": {}}}
+
+    # Register a due plot and run_once()
+    t_worker = datetime.now(timezone.utc)
+    sched_restarted.register_plot(
+        tenant_id,
+        farm_id,
+        "plot_worker_due",
+        "sha256:" + "e" * 64,
+        cadence_seconds=60,
+        next_due_at=(t_worker - timedelta(seconds=10)).isoformat(),
+        now_utc=t_worker,
+    )
+    worker = AutonomousSchedulerWorker(
+        sched_restarted,
+        lambda plot_rec: _WorkerLifecycle(),
+        poll_interval_seconds=0.1,
+        max_plots_per_tick=5,
+    )
+    tick1 = worker.run_once(now_utc=t_worker)
+    assert tick1["completed_count"] >= 1
+    assert "plot_worker_due" in worker_calls
+    st_w1 = worker.status()
+    assert st_w1["ticks_executed"] == 1
+    assert st_w1["last_error"] is None
+
+    # Make plot due again and prove background daemon start()/stop() picks it up automatically!
+    sched_restarted.register_plot(
+        tenant_id,
+        farm_id,
+        "plot_worker_daemon",
+        "sha256:" + "f" * 64,
+        cadence_seconds=3600,
+        next_due_at=(datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
+    )
+    worker.start()
+    try:
+        assert worker.is_running is True
+        deadline = _time.monotonic() + 3.0
+        while "plot_worker_daemon" not in worker_calls and _time.monotonic() < deadline:
+            _time.sleep(0.05)
+        assert "plot_worker_daemon" in worker_calls
+    finally:
+        worker.stop(timeout=3.0)
+    assert worker.is_running is False
+    assert worker.status()["ticks_executed"] >= 2
+
+    # 5. Scheduler status exposes fencing generations, validation consumption & lineage counts
+    status_full = sched_restarted.get_status()
+    assert status_full["max_fencing_generation"] >= 4
+    assert status_full["consumed_validation_observation_count"] == 2
+    assert status_full["learning_lineage_count"] == 1
+    assert status_full["active_lease_count"] == 0
+
+    # 6. Pre-V4.2 DB migration (older cycle_runs table without fencing_generation) upgrades safely
+    legacy_dir = tmp_path / "legacy_sched_db"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    legacy_db = legacy_dir / "autonomous_scheduler_state.sqlite3"
+    with sqlite3.connect(str(legacy_db)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE cycle_runs (
+                cycle_id TEXT PRIMARY KEY,
+                scope_hash TEXT NOT NULL,
+                tenant_id TEXT NOT NULL,
+                farm_id TEXT NOT NULL,
+                plot_id TEXT NOT NULL,
+                geometry_hash TEXT NOT NULL,
+                namespace TEXT NOT NULL DEFAULT 'default',
+                status TEXT NOT NULL,
+                last_completed_stage TEXT,
+                started_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                finished_at TEXT,
+                next_due_at TEXT,
+                consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                error_message TEXT,
+                receipt_json TEXT,
+                worker_pid INTEGER
+            )
+            """
+        )
+        conn.commit()
+    migrated_sched = AutonomousLifecycleScheduler(legacy_dir)
+    with sqlite3.connect(str(migrated_sched.db_path)) as conn:
+        col_names = {r[1] for r in conn.execute("PRAGMA table_info(cycle_runs)").fetchall()}
+        assert "fencing_generation" in col_names
+

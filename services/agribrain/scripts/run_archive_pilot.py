@@ -1012,6 +1012,7 @@ def run_historical_intelligence_for_plot(
     skip_bootstrap: bool = False,
     local_scene_cache: bool = False,
     record_prospective: bool = False,
+    reconcile_cdse_catalog: bool = False,
 ) -> Dict[str, Any]:
     """Run canonical Historical State Intelligence reconstruction across real plot domain metadata."""
     repo_root = str(Path(__file__).resolve().parents[3])
@@ -1369,6 +1370,35 @@ def run_historical_intelligence_for_plot(
         },
     }
     manifest_reconcile["archive_completeness_reconciliation"] = archive_completeness
+    # V4.2-C: 6-state historical archive completeness & optional live CDSE STAC catalog reconciliation
+    try:
+        from services.agribrain.layer05_asmae.history.archive_completeness import (
+            CopernicusCDSECatalogueClient,
+            reconcile_historical_archive_completeness,
+        )
+
+        wl_all_events = worldline.load_all_events(plot_id=plot_id, tenant_id=tenant_id, namespace=ns_name)
+        local_safe_dirs = [
+            p for p in Path(str(scene_store.base_dir)).iterdir()
+            if p.is_dir() and p.name.endswith(".SAFE")
+        ] if Path(str(scene_store.base_dir)).is_dir() else []
+        provider_cat = None
+        if reconcile_cdse_catalog and not offline:
+            provider_cat = CopernicusCDSECatalogueClient().search_plot_archive(
+                geom_geojson,
+                start_date="2015-06-23",
+            )
+        manifest_reconcile["archive_completeness_v42"] = reconcile_historical_archive_completeness(
+            plot_id=plot_id,
+            geometry_hash=canonical_geom_hash,
+            worldline_events=wl_all_events,
+            local_scene_dirs=local_safe_dirs,
+            rejected_scenes=[],
+            provider_catalog_result=provider_cat,
+            target_start_date="2015-06-23",
+        )
+    except Exception as _ac_err:
+        manifest_reconcile["archive_completeness_v42_error"] = str(_ac_err)
 
     reconcile_res = prospective_ledger.reconcile_with_worldline(
         plot_id=plot_id,
@@ -1430,6 +1460,7 @@ def main():
     parser.add_argument("--local-scene-cache", action="store_true", help="Ingest verified real .SAFE scenes from SceneProductStore without re-downloading")
     parser.add_argument("--offline", action="store_true", help="Run strictly from local domain/weather/scene caches without network or DB calls")
     parser.add_argument("--record-prospective", action="store_true", help="Append genuine forward issued_at=now prospective forecasts into the immutable V3 ledger")
+    parser.add_argument("--reconcile-cdse-catalog", action="store_true", help="Query public Copernicus CDSE STAC catalog since 2015 for 6-state archive completeness audit")
     parser.add_argument("--json-summary-out", help="Optional path to write multi-plot compact summary JSON")
     args = parser.parse_args()
 
@@ -1448,6 +1479,7 @@ def main():
                 skip_bootstrap=bool(args.skip_bootstrap),
                 local_scene_cache=bool(args.local_scene_cache),
                 record_prospective=bool(args.record_prospective),
+                reconcile_cdse_catalog=bool(args.reconcile_cdse_catalog),
             )
             _ws_art = Path(os.getcwd()) / "services" / "agribrain" / "artifacts"
             _dom_p = _resolve_plot_domain_context(target_plot, _ws_art, offline=True)

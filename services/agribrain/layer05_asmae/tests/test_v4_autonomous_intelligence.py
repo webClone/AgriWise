@@ -1178,7 +1178,8 @@ def test_v41_p1_06_learning_admission_contract_dedup_validation_reuse_and_sequen
         min_verified_samples=15,
         plot_qualified=False,
     )
-    assert res1["execution_mode"] == "REAL_SEQUENTIAL_ENKF_KNKF_BMA_REPLAY"
+    assert res1["execution_mode"] == "REDUCED_ORDER_SCALAR_KALMAN_BMA_REPLAY"
+    assert res1["kalman_replay_diagnostics"]["is_full_spatial_ensemble_replay"] is False
     assert res1["dataset_admission_audit"]["deduplicated_observation_count"] == 1
     assert res1["dataset_admission_audit"]["rejected_by_reason"].get("historical_missing_or_false_is_out_of_sample", 0) == 1
     assert res1["eligible_sample_count"] == 20
@@ -1352,3 +1353,289 @@ def test_v41_p1_04_fastapi_historical_intelligence_propagates_K_and_crop_confirm
         assert str(eff_cut or "").startswith("2026-08-15")
     assert cq["crop_identity_verified"] is False
     assert cq["qualification_passed"] is False
+
+
+# ===========================================================================
+# 5. V4.2 Scientific Operations End-to-End Tests (V41-P1-01 .. V41-P1-04 & V4.2-D/F)
+# ===========================================================================
+
+def test_v42_p1_01_p1_02_e2e_real_ledger_scores_flow_to_13state_replay_and_persist_validation(
+    tmp_path: Path,
+) -> None:
+    """V41-P1-01 + V41-P1-02 + V4.2-D: Real ledger score receipts (lacking model_version) flow via enriched projection into 13-state EnKF/KNKF/BMA replay and persist consumed validation IDs across cycles."""
+    from services.agribrain.layer05_asmae.history.autonomous_scheduler import AutonomousLifecycleScheduler
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        ProspectiveObservationScoringPipeline,
+    )
+
+    tenant_id = "tenant_v42_e2e"
+    farm_id = "farm_v42_e2e"
+    plot_id = "plot_v42_e2e"
+    poly = _make_test_polygon()
+    geom_hash = compute_geometry_hash(poly)
+
+    wl = CanonicalWorldlineService(root=tmp_path / "wl", require_durable_anchor=False)
+    scene_store = _LocalSceneStore(tmp_path / "scenes" / plot_id)
+    recon = HistoricalStateReconstructor(
+        worldline=wl, checkpoint_root=tmp_path / "cp", scene_store=scene_store,
+    )
+    ledger = ProspectiveForecastLedger(
+        tmp_path / "ledger", require_worldline_proof=True, enforce_server_issuance_clock=True,
+    )
+    pipeline = ProspectiveObservationScoringPipeline(
+        worldline=wl, ledger=ledger, scene_store=scene_store, reconstructor=recon,
+    )
+    scheduler = AutonomousLifecycleScheduler(state_dir=tmp_path / "sched")
+
+    # Build 180 days of causal daily weather with strict available_at
+    wx = _build_weather("2026-01-01", 220)
+
+    # Seed 16 real issuances + 16 real S2 .npz scenes (spaced 6 days apart) and score via REAL ledger reconcile_with_worldline!
+    base_dt = datetime(2026, 2, 1, 10, 30, tzinfo=timezone.utc)
+    # Seed initial scene so reconstructor has baseline state
+    _write_s2_scene(scene_store, scene_id="S2_INIT_V42", acq_iso="2026-01-20T10:30:00+00:00", base_ndvi=0.52)
+    pipeline.admit_verified_scene_to_worldline(
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        geometry_hash=geom_hash,
+        qualified_scene={"scene_id": "S2_INIT_V42", "source": "sentinel2"},
+        polygon_geojson=poly,
+        scene_store=scene_store,
+    )
+
+    err_cycle = [0.036, -0.042, 0.030, -0.048, 0.055, -0.040, 0.028, -0.058]
+    for i in range(16):
+        iss_dt = base_dt + timedelta(days=i * 6)
+        tgt_dt = iss_dt + timedelta(days=7)
+        obs_ndvi = 0.56 + 0.02 * np.sin(i * 0.4)
+        err = err_cycle[i % len(err_cycle)]
+        pred_ndvi = float(obs_ndvi + err)
+        fid = f"fc_real_v42_{i:02d}"
+        ledger.record_forecast_issuance(
+            forecast_id=fid,
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            geometry_hash=geom_hash,
+            issued_at=iss_dt.isoformat(),
+            knowledge_cutoff_time=iss_dt.isoformat(),
+            target_valid_time=tgt_dt.isoformat(),
+            target_window_start=(tgt_dt - timedelta(days=2)).isoformat(),
+            target_window_end=(tgt_dt + timedelta(days=2)).isoformat(),
+            issuance_cycle_id=f"cyc_v42_{i:02d}",
+            horizon_days=7,
+            model_version="asmae_hist_recon_v42",
+            calibration_version="asmae_cal_v42",
+            state_schema_version="asmae_state_v1_13",
+            input_manifest_hash=f"sha256:{hashlib.sha256(f'inp_{i}'.encode()).hexdigest()}",
+            observation_lineage_hash=f"sha256:{hashlib.sha256(f'obs_{i}'.encode()).hexdigest()}",
+            crop_chronology_hash=f"sha256:{hashlib.sha256(f'crop_{i}'.encode()).hexdigest()}",
+            weather_lineage_hash=f"sha256:{hashlib.sha256(f'wx_{i}'.encode()).hexdigest()}",
+            specialist_config_hash=f"sha256:{hashlib.sha256(f'spec_{i}'.encode()).hexdigest()}",
+            complete_model_state={"state_means": {"vigor": 0.55}},
+            crop_posterior={"crop_code": "citrus", "crop_identity_verified": True, "crop_season_id": "citrus_2026"},
+            weather_forecast={"window_start": iss_dt.date().isoformat(), "window_end": tgt_dt.date().isoformat(), "days": []},
+            channel_calibration={"ndvi": {"slope": 1.0, "intercept": 0.0}},
+            specialist_outputs={
+                "ndvi": {
+                    "asmae_causal_calibrated": float(obs_ndvi + err * 0.45),
+                    "water_balance": float(obs_ndvi + err * 1.35),
+                    "phenology_memory": float(obs_ndvi + err * 1.45),
+                }
+            },
+            bma_weights={"asmae_causal_calibrated": 0.40, "water_balance": 0.30, "phenology_memory": 0.30},
+            predicted_channels={
+                "ndvi": {
+                    "mean": pred_ndvi,
+                    "raw_mean": pred_ndvi,
+                    "bma_mean": pred_ndvi,
+                    "sigma": 0.030,
+                    "raw_sigma": 0.032,
+                    "bma_sigma": 0.030,
+                    "y_pers": 0.50,
+                    "y_pers_observed_at": (iss_dt - timedelta(days=1)).isoformat(),
+                    "y_clim": 0.53,
+                }
+            },
+            server_now_override=iss_dt,
+        )
+        sid = f"S2_REAL_V42_{i:02d}"
+        _write_s2_scene(scene_store, scene_id=sid, acq_iso=tgt_dt.isoformat(), base_ndvi=float(obs_ndvi))
+        pipeline.admit_verified_scene_to_worldline(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            geometry_hash=geom_hash,
+            qualified_scene={"scene_id": sid, "source": "sentinel2"},
+            polygon_geojson=poly,
+            scene_store=scene_store,
+        )
+        ledger.reconcile_with_worldline(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            geometry_hash=geom_hash,
+            worldline=wl,
+            scene_store=scene_store,
+            polygon_geojson=poly,
+        )
+
+    # Confirm raw immutable ledger score receipts on disk do NOT contain model_version (proving V41-P1-01 scenario!)
+    raw_chain = ledger.verify_chain_integrity(
+        plot_id=plot_id, tenant_id=tenant_id, farm_id=farm_id, geometry_hash=geom_hash,
+    )
+    assert raw_chain["chain_valid"] is True
+    raw_scores_path = ledger._scores_path(
+        plot_id=plot_id, tenant_id=tenant_id, farm_id=farm_id, geometry_hash=geom_hash,
+    )
+    raw_score_rows = [json.loads(ln) for ln in raw_scores_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(raw_score_rows) >= 16
+    assert "model_version" not in raw_score_rows[0]
+
+    # Run managed autonomous lifecycle -> enriches REAL ledger scores via projection, runs 13-state replay, persists validation IDs!
+    lifecycle = AutonomousWorldModelLifecycle(
+        worldline=wl, reconstructor=recon, ledger=ledger, scene_store=scene_store, pipeline=pipeline,
+    )
+    m1 = scheduler.run_plot_cycle_managed(
+        lifecycle,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        plot_id=plot_id,
+        geometry_hash=geom_hash,
+        force=True,
+        raise_on_error=True,
+        polygon_geojson=poly,
+        daily_weather=wx,
+        issue_next_forecasts=False,
+        discover_from_scene_store=False,
+        min_verified_samples=12,
+        current_bma_weights={"asmae_causal_calibrated": 0.40, "water_balance": 0.30, "phenology_memory": 0.30},
+    )
+    assert m1["status"] == "COMPLETED"
+    assert m1["fencing_generation"] == 1
+    assert len(m1["checkpointed_stages"]) == 6
+    lp1 = m1["receipt"]["learning_proposal"]
+    # REAL ledger scores were admitted (NOT rejected for missing model_version!)
+    assert lp1["eligible_sample_count"] >= 16
+    assert lp1["execution_mode"] == "FULL_COUPLED_13STATE_ENKF_KNKF_BMA_REPLAY"
+    assert lp1["kalman_replay_diagnostics"]["is_full_spatial_ensemble_replay"] is True
+    assert lp1["kalman_replay_diagnostics"]["n_states"] == 13
+    assert len(lp1["validation_observation_ids"]) >= 2
+
+    # Second cycle MUST automatically receive persisted previously_used_validation_obs_ids from SQLite WAL!
+    m2 = scheduler.run_plot_cycle_managed(
+        lifecycle,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        plot_id=plot_id,
+        geometry_hash=geom_hash,
+        force=True,
+        raise_on_error=True,
+        polygon_geojson=poly,
+        daily_weather=wx,
+        issue_next_forecasts=False,
+        discover_from_scene_store=False,
+        min_verified_samples=12,
+        current_bma_weights={"asmae_causal_calibrated": 0.40, "water_balance": 0.30, "phenology_memory": 0.30},
+    )
+    assert m2["fencing_generation"] == 2
+    lp2 = m2["receipt"]["learning_proposal"]
+    assert lp2["dataset_admission_audit"]["excluded_reused_validation_count"] >= len(lp1["validation_observation_ids"])
+
+
+def test_v42_p1_04_fastapi_forbids_relaxed_weather_on_live_cycle_and_supports_run_due(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """V41-P1-04 + V4.2-F: HTTP autonomous-cycle forbids caller disabling strict_weather_availability on live cycles and supports tenant-scoped /v2/asmae/scheduler/run-due."""
+    from fastapi.testclient import TestClient
+    from services.agribrain.app import main as main_mod
+    from services.agribrain.layer0.archive.raster_store import RasterStore
+    from services.agribrain.layer0.asmae_scene_products import scene_product_store as sps_mod
+
+    artifacts_dir = tmp_path / "artifacts_v42_http"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("AGRIBRAIN_ARTIFACTS_DIR", str(artifacts_dir))
+    main_mod._HIST_INTEL_RESPONSE_CACHE.clear()
+
+    class _IsolatedSceneProductStore:
+        def __init__(self, pid: str, run_id: str | None = None, provider_product_id: str | None = None):
+            self.plot_id = pid
+            self.run_id = run_id
+            self.provider_product_id = provider_product_id
+            self.base_dir = str(artifacts_dir / "real_scenes" / pid)
+            Path(self.base_dir).mkdir(parents=True, exist_ok=True)
+            self.raster_store = RasterStore()
+
+    monkeypatch.setattr(sps_mod, "SceneProductStore", _IsolatedSceneProductStore)
+
+    tenant_id = "tenant_v42_auth"
+    farm_id = "farm_v42_auth"
+    plot_id = "plot_v42_auth"
+    poly = _make_test_polygon()
+    geom_hash = compute_geometry_hash(poly)
+
+    rpt_dir = artifacts_dir / "archive_pilot_reports" / tenant_id / farm_id / plot_id
+    rpt_dir.mkdir(parents=True, exist_ok=True)
+    (rpt_dir / "historical_state_intelligence_summary.json").write_text(
+        json.dumps({"tenant_id": tenant_id, "farm_id": farm_id, "plot_id": plot_id, "geometry_hash": geom_hash, "polygon_geojson": poly}),
+        encoding="utf-8",
+    )
+    (rpt_dir / "historical_weather_cache.json").write_text(
+        json.dumps({"scope_binding": {"tenant_id": tenant_id, "farm_id": farm_id, "plot_id": plot_id, "geometry_hash": geom_hash}, "daily_weather": _build_weather("2026-10-01", 65)}),
+        encoding="utf-8",
+    )
+    store = _IsolatedSceneProductStore(plot_id)
+    _write_s2_scene(store, scene_id="S2_AUTH_01", acq_iso="2026-11-05T10:30:00+00:00", base_ndvi=0.57)
+
+    client = TestClient(main_mod.app)
+    path_cycle = f"/v2/plots/{plot_id}/autonomous-cycle"
+
+    # 1. Attempting strict_weather_availability=False on a live cycle MUST return HTTP 422!
+    b_bad1 = json.dumps({"strict_weather_availability": False, "issue_next_forecasts": True}).encode("utf-8")
+    r_bad1 = client.post(
+        path_cycle,
+        content=b_bad1,
+        headers={"Content-Type": "application/json", **_signed_v41_headers("POST", path_cycle, plot_id, tenant_id, farm_id, body_bytes=b_bad1)},
+    )
+    assert r_bad1.status_code == 422
+    assert "live_prospective_cycle_forbids_relaxed_weather_authority" in r_bad1.text
+
+    # 2. Attempting diagnostic_non_qualifying=True WITH issue_next_forecasts=True MUST return HTTP 422!
+    b_bad2 = json.dumps({"diagnostic_non_qualifying": True, "issue_next_forecasts": True}).encode("utf-8")
+    r_bad2 = client.post(
+        path_cycle,
+        content=b_bad2,
+        headers={"Content-Type": "application/json", **_signed_v41_headers("POST", path_cycle, plot_id, tenant_id, farm_id, body_bytes=b_bad2)},
+    )
+    assert r_bad2.status_code == 422
+    assert "diagnostic_non_qualifying_cycle_forbids_live_prospective_issuance" in r_bad2.text
+
+    # 3. Diagnostic non-qualifying with issue_next_forecasts=False succeeds (HTTP 200)
+    b_diag = json.dumps({"diagnostic_non_qualifying": True, "strict_weather_availability": False, "issue_next_forecasts": False}).encode("utf-8")
+    r_diag = client.post(
+        path_cycle,
+        content=b_diag,
+        headers={"Content-Type": "application/json", **_signed_v41_headers("POST", path_cycle, plot_id, tenant_id, farm_id, body_bytes=b_diag)},
+    )
+    assert r_diag.status_code == 200, r_diag.text
+    assert r_diag.json()["execution_authority_mode"] == "DIAGNOSTIC_NON_QUALIFYING"
+    assert r_diag.json()["fencing_generation"] >= 1
+
+    # 4. POST /v2/asmae/scheduler/run-due executes cleanly for the authenticated tenant
+    path_due = "/v2/asmae/scheduler/run-due"
+    b_due = json.dumps({"max_plots": 5}).encode("utf-8")
+    r_due = client.post(
+        path_due,
+        content=b_due,
+        headers={"Content-Type": "application/json", **_signed_v41_headers("POST", path_due, plot_id, tenant_id, farm_id, body_bytes=b_due)},
+    )
+    assert r_due.status_code == 200, r_due.text
+    assert "due_count" in r_due.json()
+
+    # 5. GET /v2/asmae/scheduler/status exposes worker_status
+    path_sched = "/v2/asmae/scheduler/status"
+    r_st = client.get(
+        f"{path_sched}?plot_id={plot_id}",
+        headers=_signed_v41_headers("GET", path_sched, plot_id, tenant_id, farm_id, query_pairs=[("plot_id", plot_id)]),
+    )
+    assert r_st.status_code == 200
+    assert "worker_status" in r_st.json()

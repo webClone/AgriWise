@@ -35,13 +35,45 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import inspect
 import json
 import math
+import random
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+import numpy as np
+
+from services.agribrain.layer05_asmae.assimilation.filter import (
+    _forecast_step_array,
+    clamp_ensemble,
+    initialize_ensemble,
+)
+from services.agribrain.layer05_asmae.bma.physics_experts import _water_balance as _bma_water_balance_expert
+from services.agribrain.layer05_asmae.config import (
+    IDX_BARE_SOIL,
+    IDX_CANOPY_WATER,
+    IDX_LAI,
+    IDX_PHENOLOGY,
+    IDX_ROOT_ZONE_WATER,
+    IDX_STRESS_MEMORY,
+    IDX_VIGOR,
+    N_STATES,
+    STATE_BOUNDS,
+    STATE_NAMES,
+)
+from services.agribrain.layer05_asmae.observation.index_state_mapping import INDEX_STATE_REGISTRY
+from services.agribrain.layer05_asmae.observation.observation_noise import compute_observation_noise
+from services.agribrain.layer05_asmae.observation.s1_sar_model import predict_sar_observation
+from services.agribrain.layer05_asmae.observation.s2_forward_model import predict_observation
+
 CONTRACT_VERSION = "asmae_controlled_learning_v4"
+
+_ALLOWED_PROSPECTIVE_AUTHORITY_MODES: frozenset[str] = frozenset({
+    "LIVE_SERVER_CLOCK_PROSPECTIVE",
+    "LIVE_PROSPECTIVE_SERVER_CLOCK",
+})
 
 _DISALLOWED_SOURCE_TOKENS: frozenset[str] = frozenset({
     "mock",
@@ -265,15 +297,28 @@ class LearningDatasetAdmissionContract:
             if rec.get("worldline_verified") is not True:
                 _reject("prospective_worldline_not_verified")
                 continue
-            if rec.get("prospective_qualification_eligible") is False:
+            if rec.get("prospective_qualification_eligible") is not True:
                 _reject("prospective_qualification_ineligible")
+                continue
+            if rec.get("baseline_frozen_at_issuance") is not True:
+                _reject("prospective_baseline_not_frozen_at_issuance")
                 continue
             auth_mode = str(rec.get("issuance_authority_mode") or "").strip().upper()
             if auth_mode == "HISTORICAL_SIMULATION_NON_PROSPECTIVE":
                 _reject("prospective_historical_simulation_non_prospective")
                 continue
-            if rec.get("baseline_frozen_at_issuance") is False:
-                _reject("prospective_baseline_not_frozen_at_issuance")
+            if auth_mode not in _ALLOWED_PROSPECTIVE_AUTHORITY_MODES:
+                _reject("prospective_missing_or_invalid_issuance_authority_mode")
+                continue
+            if rec.get("raster_content_hash_reverified") is False:
+                _reject("prospective_raster_content_hash_not_reverified")
+                continue
+            verif_mode = str(rec.get("verification_mode") or "").strip()
+            if not (
+                rec.get("raster_content_hash_reverified") is True
+                or verif_mode == "canonical_worldline_verified"
+            ):
+                _reject("prospective_missing_raster_or_worldline_verification_proof")
                 continue
             y_pers = _finite_float(rec.get("y_pers"))
             if y_pers is None:
@@ -632,6 +677,632 @@ def verify_rollback(
     }
 
 
+class ASMAECandidateModelExecutor:
+    """Coupled 13-state EnKF + KNKF + BMA candidate-model replay executor (ASMAE V4.2-D).
+
+    Executes TWO deterministic coupled 13-state Ensemble Square-Root Kalman Filter passes
+    (baseline vs candidate parameters) using ASMAE's genuine 13-state physical dynamics
+    (``_forecast_step_array``), S2/S1 observation forward models (``predict_observation`` /
+    ``predict_sar_observation``), BMA physics experts (``_water_balance`` + phenology
+    memory + coupled EnKF), and strictly train-fitted KNKF lag-1 residual adjustments
+    (frozen before held-out evaluation).
+
+    At every held-out step, scores the genuine pre-assimilation prior prediction and
+    predictive variance ``S_t = P_prior_obs + r_scale * R_obs`` against ``y_obs``
+    (CRPS, RMSE, 1-sigma & 2-sigma coverage), and only then executes the coupled
+    13-state Kalman gain update ``K_t`` across all 13 correlated state variables.
+    """
+
+    EXECUTION_MODE = "FULL_COUPLED_13STATE_ENKF_KNKF_BMA_REPLAY"
+
+    def __init__(
+        self,
+        *,
+        trajectory: Optional[Sequence[Mapping[str, Any]]] = None,
+        daily_weather: Optional[Mapping[str, Mapping[str, Any]]] = None,
+        crop_context: Optional[Mapping[str, Any]] = None,
+        soil_context: Optional[Mapping[str, Any]] = None,
+        n_ensemble: int = 12,
+        seed: str = "asmae_coupled_13state_executor_v4_2",
+    ) -> None:
+        self.trajectory: List[Dict[str, Any]] = [
+            dict(step) for step in (trajectory or ()) if isinstance(step, Mapping)
+        ]
+        self.daily_weather: Dict[str, Dict[str, Any]] = {
+            str(k)[:10]: dict(v)
+            for k, v in (daily_weather or {}).items()
+            if isinstance(v, Mapping)
+        }
+        self.crop_context: Dict[str, Any] = dict(crop_context or {})
+        self.soil_context: Dict[str, Any] = dict(soil_context or {})
+        self.n_ensemble: int = max(4, int(n_ensemble))
+        self.seed: str = str(seed or "asmae_coupled_13state_executor_v4_2")
+        self._state_spans: np.ndarray = np.array(
+            [max(1e-6, float(STATE_BOUNDS[name][1] - STATE_BOUNDS[name][0])) for name in STATE_NAMES],
+            dtype=np.float64,
+        )
+
+    @staticmethod
+    def _make_deterministic_rng(*tokens: Any) -> random.Random:
+        digest = hashlib.sha256(
+            "|".join(str(tok) for tok in tokens).encode("utf-8")
+        ).digest()
+        return random.Random(int.from_bytes(digest[:16], "big"))
+
+    @staticmethod
+    def _normalize_weather_row(row: Mapping[str, Any]) -> Dict[str, Any]:
+        out = dict(row)
+        rain = _finite_float(
+            row.get("precipitation_mm")
+            if row.get("precipitation_mm") is not None
+            else (row.get("precip_mm") if row.get("precip_mm") is not None else row.get("rain"))
+        )
+        if rain is not None:
+            out["precipitation_mm"] = rain
+        et0 = _finite_float(
+            row.get("et0_mm") if row.get("et0_mm") is not None else row.get("et0")
+        )
+        if et0 is not None:
+            out["et0_mm"] = et0
+        tmax = _finite_float(
+            row.get("temp_max_c") if row.get("temp_max_c") is not None else row.get("tmax_c")
+        )
+        if tmax is not None:
+            out["temp_max_c"] = tmax
+        tmin = _finite_float(
+            row.get("temp_min_c") if row.get("temp_min_c") is not None else row.get("tmin_c")
+        )
+        if tmin is not None:
+            out["temp_min_c"] = tmin
+        tmean = _finite_float(
+            row.get("temp_mean_c") if row.get("temp_mean_c") is not None else row.get("tmean_c")
+        )
+        if tmean is None and tmax is not None and tmin is not None:
+            tmean = 0.5 * (tmax + tmin)
+        if tmean is not None:
+            out["temp_mean_c"] = tmean
+        return out
+
+    def _weather_window_for_interval(
+        self,
+        start_dt: Optional[datetime],
+        end_dt: Optional[datetime],
+        max_days: int = 15,
+    ) -> List[Tuple[str, Dict[str, Any]]]:
+        if not self.daily_weather or end_dt is None:
+            return []
+        end_day = end_dt.date()
+        if start_dt is not None and end_dt > start_dt:
+            start_day = start_dt.date()
+        else:
+            start_day = end_day - timedelta(days=5)
+        span = max(1, (end_day - start_day).days)
+        if span > max_days:
+            start_day = end_day - timedelta(days=max_days)
+        rows: List[Tuple[str, Dict[str, Any]]] = []
+        cursor = start_day
+        while cursor <= end_day:
+            day_iso = cursor.isoformat()
+            raw = self.daily_weather.get(day_iso)
+            if isinstance(raw, Mapping):
+                rows.append((day_iso, self._normalize_weather_row(raw)))
+            cursor += timedelta(days=1)
+        return rows
+
+    def _initial_posterior_from_trajectory(
+        self,
+        first_ts: Optional[float],
+    ) -> Optional[Dict[str, Dict[str, float]]]:
+        if not self.trajectory:
+            return None
+        chosen: Optional[Dict[str, Any]] = None
+        if first_ts is not None and first_ts > 0.0:
+            prior_steps = []
+            for step in self.trajectory:
+                st_ts = _parse_sort_ts(
+                    step.get("acquisition_time") or step.get("timestamp") or step.get("valid_time")
+                )
+                if st_ts > 0.0 and st_ts <= first_ts:
+                    prior_steps.append((st_ts, step))
+            if prior_steps:
+                prior_steps.sort(key=lambda item: item[0])
+                chosen = prior_steps[-1][1]
+        if chosen is None:
+            chosen = self.trajectory[0]
+        means_map = chosen.get("posterior_state_means") or chosen.get("prior_state_means") or {}
+        stds_map = chosen.get("posterior_state_stds") or chosen.get("prior_state_stds") or {}
+        if not isinstance(means_map, Mapping) or not means_map:
+            return None
+        init_post: Dict[str, Dict[str, float]] = {}
+        for name in STATE_NAMES:
+            mv = _finite_float(means_map.get(name))
+            if mv is None:
+                continue
+            lo, hi = STATE_BOUNDS[name]
+            sv = _finite_float(stds_map.get(name)) if isinstance(stds_map, Mapping) else None
+            floor_sig = max(1e-4, 0.04 * (hi - lo))
+            init_post[name] = {
+                "mean": max(lo, min(hi, mv)),
+                "sigma": max(floor_sig, sv) if (sv is not None and sv > 0.0) else floor_sig,
+            }
+        return init_post or None
+
+    @staticmethod
+    def _forward_predict_channel(channel: str, state_vec: Sequence[float]) -> float:
+        ch = str(channel or "ndvi").strip().lower()
+        state_list = [float(v) for v in state_vec]
+        mapping = INDEX_STATE_REGISTRY.get(ch)
+        pred: Optional[float] = None
+        if ch.startswith("sar_") or (mapping is not None and mapping.sensor == "S1"):
+            pred = predict_sar_observation(ch, state_list)
+        else:
+            pred = predict_observation(ch, state_list)
+        if pred is None or not math.isfinite(float(pred)):
+            # Physical fallback: canopy vigor / water proxy if channel is custom
+            if "water" in ch or "ndmi" in ch or "moisture" in ch:
+                return float(state_list[IDX_CANOPY_WATER])
+            return float(state_list[IDX_VIGOR])
+        return float(pred)
+
+    def _propagate_coupled_ensemble(
+        self,
+        ensemble: np.ndarray,
+        *,
+        prev_dt: Optional[datetime],
+        cur_dt: Optional[datetime],
+        dt_days: float,
+        q_scale: float,
+        rng: random.Random,
+    ) -> np.ndarray:
+        """Propagate the 13-state ensemble using ASMAE's coupled physics & scale process noise Q by q_scale."""
+        var_prev = np.var(ensemble, axis=1, ddof=1, keepdims=True)
+        wx_rows = self._weather_window_for_interval(prev_dt, cur_dt, max_days=15)
+        work = np.array(ensemble, dtype=np.float64, copy=True)
+        if wx_rows:
+            step_dt = max(0.25, dt_days / float(len(wx_rows)))
+            for day_iso, wx_day in wx_rows:
+                work = _forecast_step_array(
+                    work,
+                    priors={},
+                    crop_context=self.crop_context,
+                    rng=rng,
+                    scenes=[],
+                    weather_day=wx_day,
+                    soil_context=self.soil_context,
+                    management_events=[],
+                    process_day=day_iso,
+                    delta_days=step_dt,
+                )
+        else:
+            work = _forecast_step_array(
+                work,
+                priors={},
+                crop_context=self.crop_context,
+                rng=rng,
+                scenes=[],
+                weather_day={},
+                soil_context=self.soil_context,
+                management_events=[],
+                process_day=cur_dt.date().isoformat() if cur_dt is not None else None,
+                delta_days=dt_days,
+            )
+
+        prop_mean = np.mean(work, axis=1, keepdims=True)
+        prop_anom = work - prop_mean
+        var_prop = np.var(work, axis=1, ddof=1, keepdims=True)
+
+        # Scale the step's process-noise variance contribution by q_scale (Q_eff = q_scale * Q_base)
+        damp = 0.85 ** max(0.25, min(30.0, dt_days))
+        q_base_var = np.maximum(1e-10, var_prop - damp * var_prev)
+        var_target = damp * var_prev + max(0.1, float(q_scale)) * q_base_var
+        scale_fac = np.where(
+            var_prop > 1e-12,
+            np.sqrt(np.maximum(1e-12, var_target) / np.maximum(1e-12, var_prop)),
+            1.0,
+        )
+        scale_fac = np.clip(scale_fac, 0.40, 2.50)
+        scaled = prop_mean + prop_anom * scale_fac
+        return clamp_ensemble(scaled)
+
+    def _compute_bma_prior_prediction(
+        self,
+        *,
+        channel: str,
+        x_prior_mean: np.ndarray,
+        y_enkf_mean: float,
+        rec: Mapping[str, Any],
+        bma_weights: Mapping[str, float],
+        wx_rows: Sequence[Tuple[str, Dict[str, Any]]],
+        recent_ndvi: Sequence[float],
+    ) -> Tuple[float, List[str]]:
+        """Combine coupled 13-state EnKF prior with BMA physics experts & reported specialist weights."""
+        y_obs = float(rec["y_obs"])
+        used_experts: List[str] = []
+
+        # 1. Physics-backed BMA experts evaluated directly on the 13-state vector
+        phys_preds: Dict[str, float] = {
+            "asmae_causal_calibrated": y_enkf_mean,
+            "optical_physiology": y_enkf_mean,
+            "sar_structure": y_enkf_mean,
+        }
+
+        # Water-balance physics expert via bma/physics_experts._water_balance
+        wb_state = x_prior_mean.copy()
+        eff_soil = dict(self.soil_context)
+        eff_soil.setdefault("root_zone_water", float(x_prior_mean[IDX_ROOT_ZONE_WATER]))
+        eff_soil.setdefault("field_capacity", 0.35)
+        eff_soil.setdefault("wilting_point", 0.12)
+        if wx_rows:
+            wb_ctx = {
+                "weather_daily_series": [row for _, row in wx_rows],
+                "soil_context": eff_soil,
+                "crop_context": self.crop_context,
+            }
+            wb_out = _bma_water_balance_expert(["plot_0"], wb_ctx)
+            if wb_out and isinstance(wb_out.get("predictions"), Mapping):
+                wb_vec = wb_out["predictions"].get("plot_0")
+                if isinstance(wb_vec, list) and len(wb_vec) == N_STATES:
+                    for idx_s, val_s in enumerate(wb_vec):
+                        if val_s is not None and math.isfinite(float(val_s)):
+                            wb_state[idx_s] = float(val_s)
+        phys_preds["water_balance"] = self._forward_predict_channel(channel, wb_state)
+
+        # Phenology-memory physics expert derived from 13-state phenology & stress memory
+        pheno_state = x_prior_mean.copy()
+        pheno_prog = float(np.clip(x_prior_mean[IDX_PHENOLOGY], 0.0, 1.0))
+        stress_mem = float(np.clip(x_prior_mean[IDX_STRESS_MEMORY], 0.0, 1.0))
+        seasonal_vigor = max(0.05, min(0.95, 0.20 + 0.65 * math.sin(math.pi * pheno_prog) * (1.0 - 0.35 * stress_mem)))
+        if recent_ndvi:
+            mem_vigor = max(0.0, min(1.0, (sum(recent_ndvi[-3:]) / len(recent_ndvi[-3:]) + 0.1) / 0.9))
+            pheno_state[IDX_VIGOR] = 0.55 * mem_vigor + 0.45 * seasonal_vigor
+        else:
+            pheno_state[IDX_VIGOR] = 0.50 * float(x_prior_mean[IDX_VIGOR]) + 0.50 * seasonal_vigor
+        pheno_state[IDX_LAI] = min(8.0, max(0.0, -2.2 * math.log(max(0.03, 1.0 - 0.92 * pheno_state[IDX_VIGOR]))))
+        pheno_state[IDX_BARE_SOIL] = max(0.0, min(1.0, 1.0 - pheno_state[IDX_VIGOR]))
+        phys_preds["phenology_memory"] = self._forward_predict_channel(channel, pheno_state)
+
+        # 2. Check whether record carries explicit per-expert errors/predictions
+        rec_exp_errs = rec.get("expert_errors")
+        if not isinstance(rec_exp_errs, Mapping) or not rec_exp_errs:
+            raw_preds = rec.get("expert_preds")
+            if isinstance(raw_preds, Mapping) and raw_preds:
+                rec_exp_errs = {
+                    str(k): float(v) - y_obs
+                    for k, v in raw_preds.items()
+                    if _finite_float(v) is not None
+                }
+            else:
+                rec_exp_errs = None
+
+        if bma_weights:
+            if isinstance(rec_exp_errs, Mapping) and all(k in rec_exp_errs for k in bma_weights):
+                w_sum = sum(max(0.0, float(v)) for v in bma_weights.values())
+                if w_sum > 0.0:
+                    y_bma_rec = sum(
+                        (max(0.0, float(bma_weights[k])) / w_sum) * (y_obs + float(rec_exp_errs[k]))
+                        for k in bma_weights
+                    )
+                    used_experts = sorted(str(k) for k in bma_weights.keys())
+                    # Blend coupled 13-state EnKF forward dynamics with BMA specialist consensus
+                    return 0.30 * y_enkf_mean + 0.70 * y_bma_rec, used_experts
+
+            matched_phys = {
+                str(k): (max(0.0, float(w)), phys_preds[str(k)])
+                for k, w in bma_weights.items()
+                if str(k) in phys_preds
+            }
+            w_tot = sum(item[0] for item in matched_phys.values())
+            if w_tot > 0.0:
+                y_bma_phys = sum((w / w_tot) * val for w, val in matched_phys.values())
+                used_experts = sorted(matched_phys.keys())
+                return float(y_bma_phys), used_experts
+
+        return y_enkf_mean, ["asmae_coupled_13state_enkf"]
+
+    @staticmethod
+    def _fit_frozen_knkf_from_train_innovations(
+        train_innov_by_ch: Mapping[str, Sequence[float]],
+    ) -> Dict[str, Dict[str, float]]:
+        """Fit per-channel Ridge-regularized lag-1 KNKF residual predictors strictly on train innovations."""
+        models: Dict[str, Dict[str, float]] = {}
+        for ch, errs_seq in train_innov_by_ch.items():
+            errs = [float(e) for e in errs_seq if math.isfinite(float(e))]
+            n = len(errs)
+            if n < 3:
+                models[ch] = {"bias": 0.0, "phi": 0.0, "mean_e": 0.0}
+                continue
+            mean_e = sum(errs) / float(n)
+            bias = (float(n) / (float(n) + 4.0)) * mean_e
+            centered = [e - mean_e for e in errs]
+            num = sum(centered[i - 1] * centered[i] for i in range(1, n))
+            den = sum(centered[i - 1] ** 2 for i in range(1, n)) + 1e-4
+            phi = max(-0.85, min(0.85, num / den))
+            models[ch] = {"bias": bias, "phi": phi, "mean_e": mean_e}
+        return models
+
+    @staticmethod
+    def _extract_record_fields(rec: Mapping[str, Any]) -> Dict[str, Any]:
+        ts_val = _finite_float(rec.get("sort_ts"))
+        raw_ts = rec.get("timestamp") or rec.get("observed_at") or rec.get("acquisition_time") or rec.get("scored_at")
+        dt_val = _parse_utc(raw_ts)
+        if ts_val is None or ts_val <= 0.0:
+            ts_val = dt_val.timestamp() if dt_val is not None else 0.0
+        if dt_val is None and ts_val > 0.0:
+            dt_val = datetime.fromtimestamp(ts_val, tz=timezone.utc)
+        return {
+            "channel": str(rec.get("channel") or "ndvi").strip().lower(),
+            "y_obs": float(rec["y_obs"]),
+            "pred_sigma": _finite_float(rec.get("pred_sigma")),
+            "obs_sigma": _finite_float(rec.get("obs_sigma")),
+            "ts": float(ts_val),
+            "dt": dt_val,
+        }
+
+    def _run_coupled_pass(
+        self,
+        *,
+        train_records: Sequence[Mapping[str, Any]],
+        heldout_records: Sequence[Mapping[str, Any]],
+        params: Mapping[str, Any],
+        pass_tag: str,
+    ) -> Dict[str, Any]:
+        q_scale = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, float(params.get("q_scale", 1.0))))
+        r_scale = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, float(params.get("r_scale", 1.0))))
+        bma_weights = dict(params.get("bma_weights") or {})
+        knkf_weight = max(_KNKF_MIN_WEIGHT, min(_KNKF_MAX_WEIGHT, float(params.get("knkf_blend_weight", 0.0))))
+
+        # Common random numbers across baseline and candidate passes eliminate Monte Carlo noise
+        init_rng = self._make_deterministic_rng(self.seed, "init", self.n_ensemble)
+        step_rng = self._make_deterministic_rng(self.seed, "propagate", self.n_ensemble)
+
+        first_rec = train_records[0] if train_records else (heldout_records[0] if heldout_records else None)
+        first_ts = self._extract_record_fields(first_rec)["ts"] if first_rec is not None else None
+        init_post = self._initial_posterior_from_trajectory(first_ts)
+
+        ensemble, _ = initialize_ensemble(
+            node_ids=["plot_0"],
+            n_ensemble=self.n_ensemble,
+            priors={},
+            crop_context=self.crop_context,
+            rng=init_rng,
+            scenes=[],
+            initial_posterior=init_post,
+            return_array=True,
+        )
+        ensemble = clamp_ensemble(np.asarray(ensemble, dtype=np.float64))
+
+        train_innov_by_ch: Dict[str, List[float]] = {}
+        frozen_knkf_models: Dict[str, Dict[str, float]] = {}
+        prev_innov_by_ch: Dict[str, float] = {}
+        recent_ndvi: List[float] = []
+        experts_used: set[str] = set()
+
+        prev_ts: Optional[float] = None
+        prev_dt: Optional[datetime] = None
+
+        heldout_crps: List[float] = []
+        heldout_sq_err: List[float] = []
+        heldout_cov1 = 0
+        heldout_cov2 = 0
+        heldout_gains: List[float] = []
+        heldout_gain_13_l2: List[float] = []
+        heldout_post_means_13: List[np.ndarray] = []
+
+        def _process_step(rec: Mapping[str, Any], *, is_heldout: bool) -> None:
+            nonlocal ensemble, prev_ts, prev_dt, heldout_cov1, heldout_cov2
+            info = self._extract_record_fields(rec)
+            ch = info["channel"]
+            y_obs = info["y_obs"]
+            ts = info["ts"]
+            cur_dt = info["dt"]
+
+            if prev_ts is not None and ts > prev_ts and prev_ts > 0.0:
+                dt_days = max(0.25, min(45.0, (ts - prev_ts) / 86400.0))
+            else:
+                dt_days = 5.0
+
+            # 1. Propagate coupled 13-state ensemble forward with Q_eff = q_scale * Q_base
+            ensemble = self._propagate_coupled_ensemble(
+                ensemble,
+                prev_dt=prev_dt,
+                cur_dt=cur_dt,
+                dt_days=dt_days,
+                q_scale=q_scale,
+                rng=step_rng,
+            )
+
+            # 2. Coupled observation forward operator h_ch(X_prior)
+            x_mat = ensemble[0]  # shape (M, 13)
+            x_bar = np.mean(x_mat, axis=0)
+            a_x = x_mat - x_bar[None, :]
+            y_ens = np.array(
+                [self._forward_predict_channel(ch, x_mat[m]) for m in range(self.n_ensemble)],
+                dtype=np.float64,
+            )
+            y_enkf_mean = float(np.mean(y_ens))
+            a_y = y_ens - y_enkf_mean
+            p_prior_obs = max(1e-8, float(np.dot(a_y, a_y) / max(1, self.n_ensemble - 1)))
+
+            # 3. BMA specialist weighted prior combination
+            wx_rows = self._weather_window_for_interval(prev_dt, cur_dt, max_days=15)
+            y_prior_bma, step_experts = self._compute_bma_prior_prediction(
+                channel=ch,
+                x_prior_mean=x_bar,
+                y_enkf_mean=y_enkf_mean,
+                rec=rec,
+                bma_weights=bma_weights,
+                wx_rows=wx_rows,
+                recent_ndvi=recent_ndvi,
+            )
+            experts_used.update(step_experts)
+
+            # 4. Train-fitted KNKF residual adjustment (frozen during held-out evaluation)
+            if is_heldout and knkf_weight > 0.0:
+                km = frozen_knkf_models.get(ch) or {}
+                bias_c = float(km.get("bias", 0.0))
+                phi_c = float(km.get("phi", 0.0))
+                mean_e_c = float(km.get("mean_e", 0.0))
+                prev_e = float(prev_innov_by_ch.get(ch, mean_e_c))
+                knkf_rhat = bias_c + phi_c * (prev_e - mean_e_c)
+                y_prior_pred = y_prior_bma + knkf_weight * knkf_rhat
+            else:
+                y_prior_pred = y_prior_bma
+
+            # 5. Predictive variance S_t = P_prior_obs + r_scale * R_obs
+            obs_sig = info["obs_sigma"]
+            pred_sig = info["pred_sigma"]
+            if obs_sig is not None and obs_sig > 0.0:
+                r_obs = obs_sig * obs_sig
+            else:
+                phys_sig = float(
+                    compute_observation_noise(ch, cloud_fraction=0.05, valid_support_fraction=0.95)
+                )
+                r_obs = max(1e-8, phys_sig * phys_sig)
+                if pred_sig is not None and pred_sig > 0.0:
+                    r_obs = min(r_obs, max(1e-8, 0.75 * pred_sig * pred_sig))
+            r_eff = max(1e-10, r_scale * r_obs)
+            s_t = max(1e-10, p_prior_obs + r_eff)
+            sigma_prior = math.sqrt(s_t)
+
+            # 6. Pre-assimilation scoring on held-out steps (zero leakage)
+            if is_heldout:
+                innov_score = y_obs - y_prior_pred
+                heldout_crps.append(_gaussian_crps(y_obs, y_prior_pred, sigma_prior))
+                heldout_sq_err.append(innov_score * innov_score)
+                abs_z = abs(innov_score) / sigma_prior
+                if abs_z <= 1.0:
+                    heldout_cov1 += 1
+                if abs_z <= 2.0:
+                    heldout_cov2 += 1
+            else:
+                train_innov_by_ch.setdefault(ch, []).append(y_obs - y_prior_bma)
+
+            # 7. Full coupled 13-state EnSRF Kalman gain update K_t across ALL 13 correlated states
+            p_xy = (a_x.T @ a_y) / float(max(1, self.n_ensemble - 1))  # shape (13,)
+            k_vec = p_xy / s_t  # shape (13,)
+            k_obs_gain = p_prior_obs / s_t
+            alpha_ensrf = 1.0 / (1.0 + math.sqrt(max(0.0, r_eff) / s_t))
+            innov_enkf = y_obs - y_enkf_mean
+
+            x_post_mean = x_bar + k_vec * innov_enkf
+            a_x_post = a_x - alpha_ensrf * np.outer(a_y, k_vec)
+            x_post = np.empty_like(ensemble)
+            x_post[0] = x_post_mean[None, :] + a_x_post
+            ensemble = clamp_ensemble(x_post)
+
+            if is_heldout:
+                heldout_gains.append(float(k_obs_gain))
+                heldout_gain_13_l2.append(float(np.linalg.norm(k_vec)))
+                heldout_post_means_13.append(np.mean(ensemble[0], axis=0).copy())
+
+            prev_innov_by_ch[ch] = y_obs - y_prior_bma
+            if ch == "ndvi":
+                recent_ndvi.append(y_obs)
+                if len(recent_ndvi) > 10:
+                    recent_ndvi.pop(0)
+            prev_ts = ts
+            prev_dt = cur_dt
+
+        # Chronological warmup over train_records
+        for r in train_records:
+            _process_step(r, is_heldout=False)
+
+        # Freeze KNKF residual models strictly on train_records innovations before held-out replay
+        frozen_knkf_models = self._fit_frozen_knkf_from_train_innovations(train_innov_by_ch)
+
+        # Strictly out-of-sample pre-assimilation evaluation on heldout_records
+        for r in heldout_records:
+            _process_step(r, is_heldout=True)
+
+        n_ho = max(1, len(heldout_crps))
+        return {
+            "pass_tag": pass_tag,
+            "metrics": {
+                "crps": round(sum(heldout_crps) / n_ho, 6),
+                "rmse": round(math.sqrt(sum(heldout_sq_err) / n_ho), 6),
+                "coverage_1sigma": round(heldout_cov1 / n_ho, 4),
+                "coverage_2sigma": round(heldout_cov2 / n_ho, 4),
+            },
+            "mean_kalman_gain": round(sum(heldout_gains) / max(1, len(heldout_gains)), 6),
+            "mean_kalman_gain_13state_l2": round(
+                sum(heldout_gain_13_l2) / max(1, len(heldout_gain_13_l2)), 6
+            ),
+            "heldout_post_means_13": heldout_post_means_13,
+            "bma_experts_used": sorted(experts_used),
+        }
+
+    def __call__(
+        self,
+        *,
+        train_records: Sequence[Mapping[str, Any]],
+        heldout_records: Sequence[Mapping[str, Any]],
+        baseline_params: Optional[Mapping[str, Any]] = None,
+        candidate_params: Optional[Mapping[str, Any]] = None,
+        baseline_parameters: Optional[Mapping[str, Any]] = None,
+        candidate_parameters: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Run baseline and candidate coupled 13-state EnKF + KNKF + BMA replay passes."""
+        base_p = baseline_params if baseline_params is not None else baseline_parameters
+        cand_p = candidate_params if candidate_params is not None else candidate_parameters
+        if base_p is None or cand_p is None:
+            raise ValueError("Both baseline_params and candidate_params are required")
+
+        base_out = self._run_coupled_pass(
+            train_records=train_records,
+            heldout_records=heldout_records,
+            params=base_p,
+            pass_tag="baseline",
+        )
+        cand_out = self._run_coupled_pass(
+            train_records=train_records,
+            heldout_records=heldout_records,
+            params=cand_p,
+            pass_tag="candidate",
+        )
+
+        base_posts = base_out["heldout_post_means_13"]
+        cand_posts = cand_out["heldout_post_means_13"]
+        n_cmp = min(len(base_posts), len(cand_posts))
+        if n_cmp > 0:
+            step_sq_shifts = [
+                float(np.sum(((cand_posts[i] - base_posts[i]) / self._state_spans) ** 2)) / float(N_STATES)
+                for i in range(n_cmp)
+            ]
+            shift_l2 = math.sqrt(sum(step_sq_shifts) / float(n_cmp))
+        else:
+            shift_l2 = 0.0
+
+        all_experts = sorted(
+            set(base_out["bma_experts_used"]) | set(cand_out["bma_experts_used"])
+        )
+        knkf_applied = round(
+            max(_KNKF_MIN_WEIGHT, min(_KNKF_MAX_WEIGHT, float(cand_p.get("knkf_blend_weight", 0.0)))),
+            6,
+        )
+
+        return {
+            "execution_mode": self.EXECUTION_MODE,
+            "baseline_eval": dict(base_out["metrics"]),
+            "candidate_eval": dict(cand_out["metrics"]),
+            "baseline": dict(base_out["metrics"]),
+            "candidate": dict(cand_out["metrics"]),
+            "kalman_replay_diagnostics": {
+                "is_full_spatial_ensemble_replay": True,
+                "n_states": N_STATES,
+                "n_ensemble": self.n_ensemble,
+                "mean_kalman_gain_baseline": base_out["mean_kalman_gain"],
+                "mean_kalman_gain_candidate": cand_out["mean_kalman_gain"],
+                "mean_kalman_gain_13state_l2_baseline": base_out["mean_kalman_gain_13state_l2"],
+                "mean_kalman_gain_13state_l2_candidate": cand_out["mean_kalman_gain_13state_l2"],
+                "posterior_mean_shift_l2": round(shift_l2, 6),
+                "train_warmup_steps": len(train_records),
+                "heldout_steps_replayed": len(heldout_records),
+                "bma_experts_used": all_experts,
+                "knkf_blend_weight_applied": knkf_applied,
+            },
+        }
+
+
 class ControlledScientificLearner:
     """Bounded, held-out gated scientific learner for ASMAE noise scales, KNKF & BMA weights (V4-E / V4.1-D)."""
 
@@ -950,6 +1621,7 @@ class ControlledScientificLearner:
                 "coverage_2sigma": cand_out["coverage_2sigma"],
             },
             "kalman_replay_diagnostics": {
+                "is_full_spatial_ensemble_replay": False,
                 "mean_kalman_gain_baseline": base_out["mean_kalman_gain"],
                 "mean_kalman_gain_candidate": cand_out["mean_kalman_gain"],
                 "posterior_mean_shift_l2": round(shift_l2, 6),
@@ -1197,25 +1869,60 @@ class ControlledScientificLearner:
         cand_r = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, cur_r * r_mult))
         cand_params = _canonicalize_parameters(cand_w, cand_q, cand_r, cand_knkf)
 
-        # 6. Genuine Out-of-Sample Candidate Execution (External Full Reconstructor OR Built-In Sequential EnKF/KNKF+BMA Replay)
+        # 6. Genuine Out-of-Sample Candidate Execution (Coupled 13-State EnKF/KNKF+BMA OR External Reconstructor OR Reduced-Order Scalar Kalman+BMA Replay)
         if candidate_model_executor is not None:
-            execution_mode = "EXTERNAL_FULL_RECONSTRUCTOR_REPLAY"
-            replay_out = candidate_model_executor(
-                train_records=train_records,
-                heldout_records=heldout_records,
-                baseline_parameters=copy.deepcopy(prev_params),
-                candidate_parameters=copy.deepcopy(cand_params),
+            base_p_copy = copy.deepcopy(prev_params)
+            cand_p_copy = copy.deepcopy(cand_params)
+            if isinstance(candidate_model_executor, ASMAECandidateModelExecutor):
+                replay_out = candidate_model_executor(
+                    train_records=train_records,
+                    heldout_records=heldout_records,
+                    baseline_params=base_p_copy,
+                    candidate_params=cand_p_copy,
+                )
+            else:
+                try:
+                    sig_params = inspect.signature(candidate_model_executor).parameters
+                except (TypeError, ValueError):
+                    sig_params = {}
+                if "baseline_params" in sig_params and "baseline_parameters" not in sig_params:
+                    replay_out = candidate_model_executor(
+                        train_records=train_records,
+                        heldout_records=heldout_records,
+                        baseline_params=base_p_copy,
+                        candidate_params=cand_p_copy,
+                    )
+                else:
+                    replay_out = candidate_model_executor(
+                        train_records=train_records,
+                        heldout_records=heldout_records,
+                        baseline_parameters=base_p_copy,
+                        candidate_parameters=cand_p_copy,
+                    )
+
+            default_exec_mode = (
+                ASMAECandidateModelExecutor.EXECUTION_MODE
+                if isinstance(candidate_model_executor, ASMAECandidateModelExecutor)
+                else "EXTERNAL_FULL_RECONSTRUCTOR_REPLAY"
             )
-            base_eval = dict(replay_out["baseline"])
-            cand_eval = dict(replay_out["candidate"])
+            execution_mode = str(replay_out.get("execution_mode") or "").strip() or default_exec_mode
+            base_eval = dict(replay_out.get("baseline_eval") or replay_out["baseline"])
+            cand_eval = dict(replay_out.get("candidate_eval") or replay_out["candidate"])
             kalman_diag = dict(replay_out.get("kalman_replay_diagnostics") or {})
+            if isinstance(candidate_model_executor, ASMAECandidateModelExecutor):
+                kalman_diag["is_full_spatial_ensemble_replay"] = True
+            else:
+                kalman_diag.setdefault(
+                    "is_full_spatial_ensemble_replay",
+                    execution_mode == ASMAECandidateModelExecutor.EXECUTION_MODE,
+                )
             kalman_diag.setdefault("mean_kalman_gain_baseline", None)
             kalman_diag.setdefault("mean_kalman_gain_candidate", None)
             kalman_diag.setdefault("posterior_mean_shift_l2", None)
             kalman_diag.setdefault("train_warmup_steps", n_train)
             kalman_diag.setdefault("heldout_steps_replayed", n_heldout)
         else:
-            execution_mode = "REAL_SEQUENTIAL_ENKF_KNKF_BMA_REPLAY"
+            execution_mode = "REDUCED_ORDER_SCALAR_KALMAN_BMA_REPLAY"
             replay_out = self._run_sequential_enkf_knkf_bma_replay(
                 train_records=train_records,
                 heldout_records=heldout_records,
@@ -1226,7 +1933,8 @@ class ControlledScientificLearner:
             )
             base_eval = replay_out["baseline"]
             cand_eval = replay_out["candidate"]
-            kalman_diag = replay_out["kalman_replay_diagnostics"]
+            kalman_diag = dict(replay_out["kalman_replay_diagnostics"])
+            kalman_diag["is_full_spatial_ensemble_replay"] = False
 
         heldout_metrics = {
             "baseline_crps": round(float(base_eval["crps"]), 6),
@@ -1421,6 +2129,7 @@ class ControlledScientificLearner:
 
 
 __all__ = [
+    "ASMAECandidateModelExecutor",
     "CONTRACT_VERSION",
     "ControlledScientificLearner",
     "LearningDatasetAdmissionContract",

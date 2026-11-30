@@ -24,7 +24,7 @@ import json
 import math
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -1429,6 +1429,30 @@ class ProspectiveObservationScoringPipeline:
             "next_cycle_issuances": next_cycle_ids,
         }
 
+    def build_verified_learning_projections(
+        self,
+        *,
+        plot_id: str,
+        tenant_id: str,
+        farm_id: Optional[str] = None,
+        geometry_hash: Optional[str] = None,
+        as_of_time: Optional[str] = None,
+        valid_time_T: Optional[str] = None,
+        knowledge_cutoff_K: Optional[str] = None,
+        crop_season_resolver: Optional[Callable[..., Optional[str]]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Delegate verified score-to-issuance learning projections to the canonical immutable ledger."""
+        return self.ledger.build_verified_learning_projections(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            geometry_hash=geometry_hash,
+            as_of_time=as_of_time,
+            valid_time_T=valid_time_T,
+            knowledge_cutoff_K=knowledge_cutoff_K,
+            crop_season_resolver=crop_season_resolver,
+        )
+
     def evaluate_continuous_qualification(
         self,
         *,
@@ -1609,13 +1633,25 @@ class ProspectiveObservationScoringPipeline:
         horizon_unique_obs: Dict[str, Set[Tuple[str, str]]] = {}
         unique_obs_by_scope: Dict[str, Dict[str, datetime]] = {}
         channel_rows: Dict[str, List[Tuple[str, str, Dict[str, Any]]]] = {}
+        crop_season_ch_h_rows: Dict[str, Dict[str, Dict[str, List[Tuple[str, str, Dict[str, Any]]]]]] = {}
         season_tags: Set[str] = set()
+        verified_crop_season_tags: Set[str] = set()
         distinct_plot_ids: Set[str] = set()
         cov1_hits = 0
         cov2_hits = 0
         spatial_rmses: List[float] = []
         inferred_crop_verified_flags: List[bool] = []
         issuance_crop_confirmed_dts: List[datetime] = []
+
+        param_crop_confirmed_after_cutoff = False
+        if (
+            eff_knowledge_cutoff is not None
+            and crop_confirmed_at is not None
+            and str(crop_confirmed_at).strip() != ""
+        ):
+            cc_param_check_dt = _norm_utc_iso(crop_confirmed_at, field_name="crop_confirmed_at")
+            if cc_param_check_dt > eff_knowledge_cutoff:
+                param_crop_confirmed_after_cutoff = True
 
         for scope_prefix, pid, s, iss_match in qualifying_receipts:
             distinct_plot_ids.add(pid)
@@ -1637,8 +1673,8 @@ class ProspectiveObservationScoringPipeline:
             if obs_key not in scope_obs_map or obs_dt_utc < scope_obs_map[obs_key]:
                 scope_obs_map[obs_key] = obs_dt_utc
 
+            q_num = (obs_dt_utc.month - 1) // 3 + 1
             if obs_dt_parsed is not None:
-                q_num = (obs_dt_utc.month - 1) // 3 + 1
                 season_tags.add(f"{obs_dt_utc.year}-Q{q_num}")
 
             h = int(iss_match.get("horizon_days") or 0)
@@ -1666,12 +1702,43 @@ class ProspectiveObservationScoringPipeline:
                     spatial_rmses.append(rm_v)
 
             crop_post = iss_match.get("crop_posterior") or {}
-            inferred_crop_verified_flags.append(bool(crop_post.get("crop_identity_verified")))
+            iss_crop_verified = bool(crop_post.get("crop_identity_verified"))
+            inferred_crop_verified_flags.append(iss_crop_verified)
             cc_raw = crop_post.get("crop_confirmed_at")
+            iss_crop_after_cutoff = param_crop_confirmed_after_cutoff
             if cc_raw:
                 cc_p = _parse_utc_iso(str(cc_raw))
                 if cc_p is not None:
-                    issuance_crop_confirmed_dts.append(cc_p.astimezone(timezone.utc))
+                    cc_utc = cc_p.astimezone(timezone.utc)
+                    issuance_crop_confirmed_dts.append(cc_utc)
+                    if eff_knowledge_cutoff is not None and cc_utc > eff_knowledge_cutoff:
+                        iss_crop_after_cutoff = True
+
+            # V4.2 Section 9: Track verified crop-season identity independently of calendar quarters
+            crop_code = "unknown"
+            for c_key in ("crop_code", "crop", "crop_type", "resolved_crop_code"):
+                raw_c = str(crop_post.get(c_key) or "").strip()
+                if raw_c:
+                    crop_code = raw_c
+                    break
+            if iss_crop_verified and not iss_crop_after_cutoff:
+                explicit_cs = str(
+                    crop_post.get("crop_season_id")
+                    or crop_post.get("cycle_id")
+                    or ""
+                ).strip()
+                cs_label = explicit_cs if explicit_cs else f"{crop_code}_{obs_dt_utc.year}"
+                verified_crop_season_tags.add(cs_label)
+            else:
+                cs_label = f"unverified_crop_{obs_dt_utc.year}_Q{q_num}"
+
+            (
+                crop_season_ch_h_rows
+                .setdefault(cs_label, {})
+                .setdefault(ch_key, {})
+                .setdefault(bucket, [])
+                .append((scope_prefix, obs_key, s))
+            )
 
         # P1-06: Unique observation events & greedy temporally separated independent observations (>= 5.0 days per plot)
         unique_observation_event_count = sum(len(m) for m in unique_obs_by_scope.values())
@@ -1685,49 +1752,64 @@ class ProspectiveObservationScoringPipeline:
                     effective_independent_observation_count += 1
                     last_kept = dt_o
 
+        def _summarize_score_group(
+            rows_grp: Sequence[Tuple[str, str, Dict[str, Any]]],
+        ) -> Dict[str, Any]:
+            n_g = len(rows_grp)
+            uniq_g = len({(sp, ok) for sp, ok, _ in rows_grp})
+            sq_g = [float(r["squared_error"]) for _, _, r in rows_grp]
+            ae_g = [abs(float(r.get("abs_error") if r.get("abs_error") is not None else r["error"])) for _, _, r in rows_grp]
+            pers_g = [float(r["persistence_squared_error"]) for _, _, r in rows_grp]
+            clim_pairs_g = [
+                (float(r["squared_error"]), float(r["clim_squared_error"]))
+                for _, _, r in rows_grp
+                if r.get("clim_squared_error") is not None
+            ]
+            c1_g = sum(1 for _, _, r in rows_grp if bool(r.get("within_1sigma")))
+            c2_g = sum(1 for _, _, r in rows_grp if bool(r.get("within_2sigma")))
+            crps_g = [float(r["crps"]) for _, _, r in rows_grp if _finite_float_or_none(r.get("crps")) is not None]
+            g_skill_pers = round(1.0 - (sum(sq_g) / max(1e-12, sum(pers_g))), 6)
+            g_skill_clim = (
+                round(1.0 - (sum(p[0] for p in clim_pairs_g) / max(1e-12, sum(p[1] for p in clim_pairs_g))), 6)
+                if clim_pairs_g
+                else None
+            )
+            return {
+                "n": n_g,
+                "unique_observation_events": uniq_g,
+                "rmse": round(math.sqrt(sum(sq_g) / n_g), 6),
+                "mae": round(sum(ae_g) / n_g, 6),
+                "mse_skill_vs_frozen_persistence": g_skill_pers,
+                "mse_skill_vs_frozen_climatology": g_skill_clim,
+                "coverage_1sigma": round(c1_g / n_g, 4),
+                "coverage_2sigma": round(c2_g / n_g, 4),
+                "mean_crps": round(sum(crps_g) / len(crps_g), 6) if crps_g else None,
+            }
+
         # P1-06: Unpooled per-channel skill & error metrics
         by_channel: Dict[str, Dict[str, Any]] = {}
         channel_pers_skills: List[float] = []
         channel_clim_skills: List[float] = []
         failing_channels: List[str] = []
         for ch_key, rows_ch in sorted(channel_rows.items()):
-            n_ch = len(rows_ch)
-            uniq_ch = len({(sp, ok) for sp, ok, _ in rows_ch})
-            sq_ch = [float(r["squared_error"]) for _, _, r in rows_ch]
-            ae_ch = [abs(float(r.get("abs_error") if r.get("abs_error") is not None else r["error"])) for _, _, r in rows_ch]
-            pers_ch = [float(r["persistence_squared_error"]) for _, _, r in rows_ch]
-            clim_pairs_ch = [
-                (float(r["squared_error"]), float(r["clim_squared_error"]))
-                for _, _, r in rows_ch
-                if r.get("clim_squared_error") is not None
-            ]
-            c1_ch = sum(1 for _, _, r in rows_ch if bool(r.get("within_1sigma")))
-            c2_ch = sum(1 for _, _, r in rows_ch if bool(r.get("within_2sigma")))
-            crps_ch = [float(r["crps"]) for _, _, r in rows_ch if _finite_float_or_none(r.get("crps")) is not None]
-
-            ch_skill_pers = round(1.0 - (sum(sq_ch) / max(1e-12, sum(pers_ch))), 6)
-            ch_skill_clim = (
-                round(1.0 - (sum(p[0] for p in clim_pairs_ch) / max(1e-12, sum(p[1] for p in clim_pairs_ch))), 6)
-                if clim_pairs_ch
-                else None
-            )
+            ch_metrics = _summarize_score_group(rows_ch)
+            ch_skill_pers = float(ch_metrics["mse_skill_vs_frozen_persistence"])
+            ch_skill_clim = ch_metrics["mse_skill_vs_frozen_climatology"]
             channel_pers_skills.append(ch_skill_pers)
             if ch_skill_clim is not None:
-                channel_clim_skills.append(ch_skill_clim)
+                channel_clim_skills.append(float(ch_skill_clim))
             if ch_skill_pers <= 0.0:
                 failing_channels.append(f"{ch_key}={ch_skill_pers}")
+            by_channel[ch_key] = ch_metrics
 
-            by_channel[ch_key] = {
-                "n": n_ch,
-                "unique_observation_events": uniq_ch,
-                "rmse": round(math.sqrt(sum(sq_ch) / n_ch), 6),
-                "mae": round(sum(ae_ch) / n_ch, 6),
-                "mse_skill_vs_frozen_persistence": ch_skill_pers,
-                "mse_skill_vs_frozen_climatology": ch_skill_clim,
-                "coverage_1sigma": round(c1_ch / n_ch, 4),
-                "coverage_2sigma": round(c2_ch / n_ch, 4),
-                "mean_crps": round(sum(crps_ch) / len(crps_ch), 6) if crps_ch else None,
-            }
+        by_crop_season_channel_horizon: Dict[str, Dict[str, Dict[str, Dict[str, Any]]]] = {}
+        for cs_key, ch_map in sorted(crop_season_ch_h_rows.items()):
+            by_crop_season_channel_horizon[cs_key] = {}
+            for ch_key, h_map in sorted(ch_map.items()):
+                by_crop_season_channel_horizon[cs_key][ch_key] = {
+                    h_bucket: _summarize_score_group(h_rows)
+                    for h_bucket, h_rows in sorted(h_map.items())
+                }
 
         eff_cycle_count = len(cycle_keys)
         # Never pool heterogeneous physical channels into an unnormalized MSE sum; use conservative min per-channel skill
@@ -1768,7 +1850,9 @@ class ProspectiveObservationScoringPipeline:
             b: len(ev_set) for b, ev_set in sorted(horizon_unique_obs.items())
         }
         deep_horizon_buckets = [b for b, cnt in horizons_with_unique_observations.items() if cnt >= 5]
-        distinct_seasons_evaluated = len(season_tags)
+        distinct_calendar_quarters_evaluated = len(season_tags)
+        distinct_verified_crop_seasons_evaluated = len(verified_crop_season_tags)
+        distinct_seasons_evaluated = distinct_calendar_quarters_evaluated
         distinct_plots_evaluated = len(distinct_plot_ids)
 
         block_reasons: List[str] = []
@@ -1872,6 +1956,11 @@ class ProspectiveObservationScoringPipeline:
             "coverage_2sigma": coverage_2sigma,
             "distinct_seasons_evaluated": distinct_seasons_evaluated,
             "seasons_evaluated": sorted(season_tags),
+            "distinct_calendar_quarters_evaluated": distinct_calendar_quarters_evaluated,
+            "calendar_quarters_evaluated": sorted(season_tags),
+            "distinct_verified_crop_seasons_evaluated": distinct_verified_crop_seasons_evaluated,
+            "verified_crop_seasons_evaluated": sorted(verified_crop_season_tags),
+            "by_crop_season_channel_horizon": by_crop_season_channel_horizon,
             "distinct_plots_evaluated": distinct_plots_evaluated,
             "crop_identity_verified": crop_verified_bool,
             "crop_identity_verified_as_of": crop_verified_bool,

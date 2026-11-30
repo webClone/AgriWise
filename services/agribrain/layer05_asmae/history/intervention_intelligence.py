@@ -39,6 +39,26 @@ EPISTEMIC_TAXONOMY: Tuple[str, ...] = (
     "causally_validated",
 )
 
+COMPETING_HYPOTHESIS_CATALOG: Tuple[str, ...] = (
+    "rainfall_pulse",
+    "irrigation_event",
+    "phenological_transition",
+    "heat_or_drought_stress",
+    "disease_or_pest_pressure",
+    "nutrient_deficiency",
+    "harvest_or_tillage_management",
+)
+
+PHYSICAL_CHANGE_MODALITIES: Tuple[str, ...] = (
+    "spectral",
+    "sar",
+    "thermal",
+    "hydrological",
+    "structural",
+)
+
+EVENT_LIFECYCLE_HORIZONS_DAYS: Tuple[int, ...] = (7, 14, 30)
+
 _CONFIRMED_MGMT_STATUSES: frozenset[str] = frozenset({
     "applied",
     "confirmed",
@@ -378,6 +398,50 @@ class CausalInterventionEvaluator:
                 control_plot_data=control_plot_data,
                 is_rainfall_pulse=False,
             )
+            active_confs = [
+                c for c in ev_res.get("confounders_detected") or []
+                if c not in ("no_untreated_control_plot_counterfactual", "unverified_rct_flag_rejected")
+            ]
+            pre_steps = [pt for pt in filtered_traj if pt["acq_dt"] <= mgmt["event_dt"]]
+            prior_step = pre_steps[-1] if pre_steps else None
+            prev2_step = pre_steps[-2] if len(pre_steps) >= 2 else None
+            ev_primary_var = ev_res.get("primary_channel") or (
+                "canopy_water" if mgmt["intervention_type"] == "irrigation" else "vigor"
+            )
+            ev_delta = 0.0
+            ev_elapsed = 1.0
+            if ev_primary_var in (ev_res.get("observed_delta") or {}):
+                ev_delta = float(ev_res["observed_delta"][ev_primary_var])
+                pre_t = _parse_utc((ev_res.get("pre_event_obs") or {}).get("acquisition_time"))
+                post_t = _parse_utc((ev_res.get("post_event_obs") or {}).get("acquisition_time"))
+                if pre_t is not None and post_t is not None:
+                    ev_elapsed = max(1.0, (post_t - pre_t).total_seconds() / 86400.0)
+            elif prior_step is not None and prev2_step is not None:
+                pv1 = prior_step["obs_channels"].get(ev_primary_var, prior_step["state_means"].get(ev_primary_var))
+                pv0 = prev2_step["obs_channels"].get(ev_primary_var, prev2_step["state_means"].get(ev_primary_var))
+                if pv1 is not None and pv0 is not None:
+                    ev_delta = float(pv1 - pv0)
+                    ev_elapsed = max(1.0, (prior_step["acq_dt"] - prev2_step["acq_dt"]).total_seconds() / 86400.0)
+
+            ev_res["event_lifecycle"] = self._build_structured_event_lifecycle(
+                event_id=ev_res["event_id"],
+                event_type=mgmt["intervention_type"],
+                event_category="confirmed_intervention",
+                event_dt=mgmt["event_dt"],
+                prior_dt=prior_step["acq_dt"] if prior_step is not None else None,
+                variable_or_channel=str(ev_primary_var),
+                delta=ev_delta,
+                prior_scoring_delta=0.0,
+                elapsed_days=ev_elapsed,
+                prior_step=prior_step,
+                event_step=prior_step,
+                filtered_traj=filtered_traj,
+                filtered_weather=filtered_weather,
+                eff_cutoff=eff_cutoff,
+                soil_context=soil_context,
+                confounded=bool(active_confs),
+                confirmed_management_type=mgmt["intervention_type"],
+            )
             evaluated_interventions.append(ev_res)
 
         # 4. Detect unexplained biophysical state anomalies (no confirmed management explanation)
@@ -385,7 +449,20 @@ class CausalInterventionEvaluator:
             filtered_traj=filtered_traj,
             confirmed_mgmt=confirmed_mgmt,
             filtered_weather=filtered_weather,
+            eff_cutoff=eff_cutoff,
+            soil_context=soil_context,
         )
+
+        # 4b. Collect all 6-stage structured event lifecycles & Stage-6 transferable learning signals
+        structured_event_lifecycles: List[Dict[str, Any]] = []
+        transferable_learning_signals: List[Dict[str, Any]] = []
+        for item in evaluated_interventions + detected_anomalies:
+            lc = item.get("event_lifecycle")
+            if isinstance(lc, Mapping):
+                structured_event_lifecycles.append(dict(lc))
+                sig = lc.get("stage_6_transferable_learning_signals")
+                if isinstance(sig, Mapping):
+                    transferable_learning_signals.append(dict(sig))
 
         # 5. Summary counts & 5-level epistemic taxonomy breakdown
         verdict_counts: Dict[str, int] = {}
@@ -428,6 +505,8 @@ class CausalInterventionEvaluator:
             "confounded_interventions_count": confounded_count,
             "meteorological_shocks_count": len(meteo_shocks),
             "unexplained_anomalies_count": len(detected_anomalies),
+            "structured_event_lifecycles_count": len(structured_event_lifecycles),
+            "transferable_learning_signals_count": len(transferable_learning_signals),
             "event_memory_causal_events_count": len(filtered_memory_events),
             "excluded_bitemporal_count": len(excluded_bitemporal_events),
             "excluded_unconfirmed_count": len(unconfirmed_or_inferred_events),
@@ -455,6 +534,8 @@ class CausalInterventionEvaluator:
             "excluded_bitemporal_events": excluded_bitemporal_events,
             "meteorological_shocks": meteo_shocks,
             "detected_anomalies": detected_anomalies,
+            "structured_event_lifecycles": structured_event_lifecycles,
+            "transferable_learning_signals": transferable_learning_signals,
             "summary_counts": summary_counts,
             "epistemic_disclaimer": _EPISTEMIC_DISCLAIMER,
         }
@@ -961,10 +1042,14 @@ class CausalInterventionEvaluator:
         filtered_traj: Sequence[Dict[str, Any]],
         confirmed_mgmt: Sequence[Dict[str, Any]],
         filtered_weather: Mapping[str, Dict[str, Any]],
+        eff_cutoff: Optional[datetime] = None,
+        soil_context: Optional[Mapping[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         anomalies: List[Dict[str, Any]] = []
         if len(filtered_traj) < 2:
             return anomalies
+
+        resolved_cutoff = eff_cutoff if eff_cutoff is not None else filtered_traj[-1]["acq_dt"]
 
         seq = 1
         for idx in range(1, len(filtered_traj)):
@@ -1023,8 +1108,29 @@ class CausalInterventionEvaluator:
                 triggered = (delta >= thresh) if is_positive else (delta <= thresh)
                 if not triggered:
                     continue
+                event_id = f"anom_{anom_type}_{seq:03d}"
+                confounded = bool(window_rain >= self.rain_confounder_mm)
+                lifecycle = self._build_structured_event_lifecycle(
+                    event_id=event_id,
+                    event_type=anom_type,
+                    event_category="unexplained_anomaly",
+                    event_dt=curr_dt,
+                    prior_dt=prev_dt,
+                    variable_or_channel=state_var,
+                    delta=delta,
+                    prior_scoring_delta=delta,
+                    elapsed_days=max(1.0, elapsed_days),
+                    prior_step=prev,
+                    event_step=curr,
+                    filtered_traj=filtered_traj,
+                    filtered_weather=filtered_weather,
+                    eff_cutoff=resolved_cutoff,
+                    soil_context=soil_context,
+                    confounded=confounded,
+                    confirmed_management_type=None,
+                )
                 anomalies.append({
-                    "event_id": f"anom_{anom_type}_{seq:03d}",
+                    "event_id": event_id,
                     "anomaly_type": anom_type,
                     "epistemic_class": "model_hypothesis",
                     "epistemic_classification": "detected",
@@ -1040,6 +1146,7 @@ class CausalInterventionEvaluator:
                     "causal_proof_claimed": False,
                     "consistency_is_not_proof": True,
                     "competing_explanations": explanations,
+                    "event_lifecycle": lifecycle,
                 })
                 seq += 1
 
@@ -1298,9 +1405,685 @@ class CausalInterventionEvaluator:
             "soil_context_present": bool(soil_context),
         }
 
+    # ------------------------------------------------------------------
+    # V4.2-E: 6-Stage Structured Historical Event Lifecycle
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _infer_change_modality(
+        variable_or_channel: str,
+        event_type: str,
+        event_step: Optional[Mapping[str, Any]],
+    ) -> str:
+        var_low = str(variable_or_channel or "").strip().lower()
+        ev_low = str(event_type or "").strip().lower()
+        src_low = str((event_step or {}).get("source") or "").strip().lower()
+        if "sar" in var_low or var_low in ("vv", "vh", "rvi") or src_low == "sentinel1":
+            return "sar"
+        if any(tok in var_low or tok in ev_low for tok in ("thermal", "lst", "heat", "temp")):
+            return "thermal"
+        if any(tok in ev_low for tok in ("harvest", "tillage", "pruning")) or "struct" in var_low:
+            return "structural"
+        if any(tok in var_low or tok in ev_low for tok in ("water", "moisture", "irrig", "rain", "rzw")):
+            return "hydrological"
+        return "spectral"
+
+    @staticmethod
+    def _compute_prior_delta_zscore(
+        variable_or_channel: str,
+        delta: float,
+        event_dt: datetime,
+        filtered_traj: Sequence[Dict[str, Any]],
+    ) -> float:
+        prior_steps = [pt for pt in filtered_traj if pt["acq_dt"] <= event_dt]
+        prior_vals: List[float] = []
+        for pt in prior_steps:
+            val = pt["state_means"].get(variable_or_channel)
+            if val is None:
+                val = pt["obs_channels"].get(variable_or_channel)
+            if val is not None:
+                prior_vals.append(float(val))
+        prior_deltas = [b - a for a, b in zip(prior_vals[:-1], prior_vals[1:])]
+        if len(prior_deltas) >= 3:
+            hist = prior_deltas[:-1]
+            mean_d = sum(hist) / len(hist)
+            var_d = sum((x - mean_d) ** 2 for x in hist) / max(1, len(hist))
+            std_d = math.sqrt(var_d)
+            if std_d > 1e-6:
+                return round(_clamp((delta - mean_d) / std_d, -10.0, 10.0), 4)
+        ref_scale = 0.025 if "root_zone" in variable_or_channel else 0.04
+        return round(_clamp(delta / ref_scale, -10.0, 10.0), 4)
+
+    @staticmethod
+    def _normalize_hypothesis_weights(raw_scores: Mapping[str, float]) -> Dict[str, float]:
+        clipped: Dict[str, float] = {
+            h: max(1e-4, float(raw_scores.get(h, 0.05)))
+            for h in COMPETING_HYPOTHESIS_CATALOG
+        }
+        total = sum(clipped.values())
+        if total <= 0.0:
+            eq = round(1.0 / len(COMPETING_HYPOTHESIS_CATALOG), 6)
+            out = {h: eq for h in COMPETING_HYPOTHESIS_CATALOG}
+            first_h = COMPETING_HYPOTHESIS_CATALOG[0]
+            out[first_h] = round(1.0 - sum(v for k, v in out.items() if k != first_h), 6)
+            return out
+        normed = {h: round(v / total, 6) for h, v in clipped.items()}
+        # Ensure exact sum == 1.0 on the highest-weight hypothesis
+        top_h = max(COMPETING_HYPOTHESIS_CATALOG, key=lambda h: (normed[h], -COMPETING_HYPOTHESIS_CATALOG.index(h)))
+        others_sum = sum(v for k, v in normed.items() if k != top_h)
+        normed[top_h] = round(1.0 - others_sum, 6)
+        return normed
+
+    def _extract_physical_context(
+        self,
+        *,
+        event_dt: datetime,
+        prior_step: Optional[Mapping[str, Any]],
+        filtered_weather: Mapping[str, Dict[str, Any]],
+        eff_cutoff: datetime,
+        soil_context: Optional[Mapping[str, Any]],
+        window_days: int = 10,
+    ) -> Dict[str, Any]:
+        end_day = min(event_dt.date(), eff_cutoff.date())
+        start_day = end_day - timedelta(days=max(1, int(window_days)))
+        precip_sum = 0.0
+        et0_sum = 0.0
+        tmax_vals: List[float] = []
+        days_obs = 0
+
+        cur = start_day
+        while cur <= end_day:
+            w = filtered_weather.get(cur.isoformat())
+            if isinstance(w, Mapping):
+                days_obs += 1
+                p = _extract_weather_precip(w)
+                e = _extract_weather_et0(w)
+                tm = _extract_weather_tmax(w)
+                if p is not None and p > 0.0:
+                    precip_sum += p
+                if e is not None and e > 0.0:
+                    et0_sum += e
+                if tm is not None:
+                    tmax_vals.append(tm)
+            cur += timedelta(days=1)
+
+        tmax_max_c = round(max(tmax_vals), 2) if tmax_vals else None
+        water_balance_mm = round(precip_sum - et0_sum, 2)
+
+        soil_texture = "unknown"
+        if isinstance(soil_context, Mapping):
+            raw_tex = (
+                soil_context.get("soil_texture")
+                or soil_context.get("texture")
+                or soil_context.get("texture_class")
+            )
+            if raw_tex is not None and str(raw_tex).strip():
+                soil_texture = str(raw_tex).strip()
+
+        sm = (prior_step or {}).get("state_means") if isinstance(prior_step, Mapping) else {}
+        if not isinstance(sm, Mapping):
+            sm = {}
+        pre_vigor = _finite_float(sm.get("vigor"))
+        pre_rzw = _finite_float(sm.get("root_zone_water"))
+        pre_cw = _finite_float(sm.get("canopy_water"))
+
+        return {
+            "window_start_date": start_day.isoformat(),
+            "window_end_date": end_day.isoformat(),
+            "weather_days_available": days_obs,
+            "precip_mm": round(precip_sum, 2),
+            "et0_mm": round(et0_sum, 2),
+            "water_balance_mm": water_balance_mm,
+            "tmax_max_c": tmax_max_c,
+            "soil_texture": soil_texture,
+            "soil_context_present": bool(isinstance(soil_context, Mapping) and len(soil_context) > 0),
+            "pre_event_latent_state": {
+                "vigor": round(pre_vigor, 6) if pre_vigor is not None else None,
+                "root_zone_water": round(pre_rzw, 6) if pre_rzw is not None else None,
+                "canopy_water": round(pre_cw, 6) if pre_cw is not None else None,
+                "snapshot_time": (prior_step or {}).get("acquisition_time") if isinstance(prior_step, Mapping) else None,
+            },
+        }
+
+    def _build_competing_hypotheses(
+        self,
+        *,
+        event_type: str,
+        variable_or_channel: str,
+        prior_scoring_delta: float,
+        elapsed_days: float,
+        physical_context: Mapping[str, Any],
+        confirmed_management_type: Optional[str],
+    ) -> List[Dict[str, Any]]:
+        """Rank all 7 competing biophysical/management hypotheses strictly from <= event_dt context."""
+        precip_mm = float(physical_context.get("precip_mm") or 0.0)
+        wb_mm = float(physical_context.get("water_balance_mm") or 0.0)
+        tmax = _finite_float(physical_context.get("tmax_max_c"))
+        rate = prior_scoring_delta / max(1.0, elapsed_days)
+
+        scores: Dict[str, float] = {h: 0.06 for h in COMPETING_HYPOTHESIS_CATALOG}
+        rationales: Dict[str, str] = {}
+
+        is_moisture_var = variable_or_channel in ("canopy_water", "root_zone_water", "ndmi")
+        is_positive_event = prior_scoring_delta > 0.0 or confirmed_management_type in ("irrigation", "fertilization")
+        is_negative_event = prior_scoring_delta < 0.0 or confirmed_management_type in _NEGATIVE_EXPECTED_INTERVENTIONS
+
+        # 1. rainfall_pulse
+        if precip_mm >= self.heavy_rain_mm:
+            scores["rainfall_pulse"] += 0.42 if is_positive_event else 0.10
+            rationales["rainfall_pulse"] = (
+                f"Pre-event cumulative precipitation ({precip_mm:.1f} mm) meets heavy rainfall threshold "
+                f"(>= {self.heavy_rain_mm:.1f} mm), strongly supporting a meteorological moisture pulse."
+            )
+        elif precip_mm >= self.rain_confounder_mm:
+            scores["rainfall_pulse"] += 0.24 if is_positive_event else 0.06
+            rationales["rainfall_pulse"] = (
+                f"Moderate pre-event rainfall ({precip_mm:.1f} mm) provides plausible partial meteorological forcing."
+            )
+        else:
+            scores["rainfall_pulse"] += 0.01
+            rationales["rainfall_pulse"] = (
+                f"Low pre-event rainfall ({precip_mm:.1f} mm) disfavors precipitation as the primary driver."
+            )
+
+        # 2. irrigation_event
+        if confirmed_management_type == "irrigation":
+            scores["irrigation_event"] += 0.45
+            rationales["irrigation_event"] = (
+                "Confirmed irrigation record aligns with hydrological forcing; observational verification remains required."
+            )
+        elif is_positive_event and is_moisture_var and precip_mm < self.rain_confounder_mm:
+            scores["irrigation_event"] += 0.42
+            rationales["irrigation_event"] = (
+                f"Positive moisture shift ({prior_scoring_delta:+.4f}) under dry weather ({precip_mm:.1f} mm rain) "
+                "is physically consistent with an unlogged irrigation application."
+            )
+        elif is_positive_event and is_moisture_var:
+            scores["irrigation_event"] += 0.20
+            rationales["irrigation_event"] = (
+                "Moisture increase may reflect irrigation, though co-occurring rainfall introduces ambiguity."
+            )
+        else:
+            scores["irrigation_event"] += 0.02
+            rationales["irrigation_event"] = (
+                "Non-positive or non-hydrological change signature provides weak prior support for irrigation."
+            )
+
+        # 3. phenological_transition
+        if abs(rate) <= 0.008:
+            scores["phenological_transition"] += 0.18
+            rationales["phenological_transition"] = (
+                f"Moderate rate of change ({rate:+.4f}/day) is compatible with natural seasonal phenological progression."
+            )
+        else:
+            scores["phenological_transition"] += 0.06
+            rationales["phenological_transition"] = (
+                f"Abrupt change rate ({rate:+.4f}/day) exceeds typical smooth seasonal phenology alone."
+            )
+
+        # 4. heat_or_drought_stress
+        heat_or_dry = (tmax is not None and tmax >= self.heatwave_tmax_c - 2.0) or (wb_mm <= -15.0)
+        if is_negative_event and (heat_or_dry or event_type == "root_zone_water_depletion"):
+            scores["heat_or_drought_stress"] += 0.42 if heat_or_dry else 0.30
+            rationales["heat_or_drought_stress"] = (
+                f"Negative canopy/water shift under water deficit ({wb_mm:.1f} mm balance"
+                + (f", peak Tmax {tmax:.1f} C" if tmax is not None else "")
+                + ") strongly supports abiotic heat or drought stress."
+            )
+        elif is_negative_event:
+            scores["heat_or_drought_stress"] += 0.12
+            rationales["heat_or_drought_stress"] = (
+                "Declining biophysical state could reflect incipient moisture/thermal stress despite moderate weather."
+            )
+        else:
+            scores["heat_or_drought_stress"] += 0.01
+            rationales["heat_or_drought_stress"] = (
+                "Positive moisture/canopy response runs counter to acute heat or drought stress."
+            )
+
+        # 5. disease_or_pest_pressure
+        if is_negative_event and variable_or_channel in ("vigor", "ndvi"):
+            scores["disease_or_pest_pressure"] += 0.24 if not heat_or_dry else 0.12
+            rationales["disease_or_pest_pressure"] = (
+                "Vigor/spectral decline without full meteorological explanation is compatible with biotic pest or disease pressure."
+            )
+        else:
+            scores["disease_or_pest_pressure"] += 0.02
+            rationales["disease_or_pest_pressure"] = (
+                "Observed state change is not a classic foliar biotic decline signature."
+            )
+
+        # 6. nutrient_deficiency
+        if confirmed_management_type == "fertilization":
+            scores["nutrient_deficiency"] += 0.18
+            rationales["nutrient_deficiency"] = (
+                "Confirmed fertilization context elevates prior plausibility of nutrient-mediated canopy dynamics."
+            )
+        elif is_negative_event and variable_or_channel in ("vigor", "ndvi") and abs(rate) < 0.015:
+            scores["nutrient_deficiency"] += 0.18
+            rationales["nutrient_deficiency"] = (
+                "Progressive vigor decline without severe moisture shock may reflect sub-acute nutrient limitation."
+            )
+        else:
+            scores["nutrient_deficiency"] += 0.03
+            rationales["nutrient_deficiency"] = (
+                "Change rate or hydrological signature is less characteristic of nutrient deficiency alone."
+            )
+
+        # 7. harvest_or_tillage_management
+        if confirmed_management_type in _NEGATIVE_EXPECTED_INTERVENTIONS:
+            scores["harvest_or_tillage_management"] += 0.48
+            rationales["harvest_or_tillage_management"] = (
+                f"Confirmed {confirmed_management_type} record strongly supports abrupt structural biomass removal."
+            )
+        elif is_negative_event and variable_or_channel in ("vigor", "ndvi") and (abs(prior_scoring_delta) >= 0.08 or rate <= -0.01):
+            scores["harvest_or_tillage_management"] += 0.34
+            rationales["harvest_or_tillage_management"] = (
+                f"Abrupt vigor drop ({prior_scoring_delta:+.4f} over {elapsed_days:.1f}d) is a strong candidate "
+                "for unlogged harvest, pruning, or tillage disturbance."
+            )
+        else:
+            scores["harvest_or_tillage_management"] += 0.02
+            rationales["harvest_or_tillage_management"] = (
+                "Lack of abrupt structural biomass removal disfavors harvest or tillage as primary cause."
+            )
+
+        normed = self._normalize_hypothesis_weights(scores)
+        ordered = sorted(
+            COMPETING_HYPOTHESIS_CATALOG,
+            key=lambda h: (-normed[h], h),
+        )
+        return [
+            {
+                "rank": rank,
+                "hypothesis": h,
+                "prior_plausibility": normed[h],
+                "physical_rationale": rationales[h],
+            }
+            for rank, h in enumerate(ordered, start=1)
+        ]
+
+    def _collect_subsequent_observations(
+        self,
+        *,
+        event_dt: datetime,
+        baseline_step: Optional[Mapping[str, Any]],
+        filtered_traj: Sequence[Dict[str, Any]],
+        filtered_weather: Mapping[str, Dict[str, Any]],
+        eff_cutoff: datetime,
+    ) -> Dict[str, Any]:
+        """Collect strictly bitemporal (<= eff_cutoff) post-event observations at +7d, +14d, +30d."""
+        base_ch = (baseline_step or {}).get("obs_channels") if isinstance(baseline_step, Mapping) else {}
+        base_sm = (baseline_step or {}).get("state_means") if isinstance(baseline_step, Mapping) else {}
+        if not isinstance(base_ch, Mapping):
+            base_ch = {}
+        if not isinstance(base_sm, Mapping):
+            base_sm = {}
+
+        horizon_windows: Dict[int, Tuple[int, int]] = {
+            7: (2, 11),
+            14: (10, 21),
+            30: (21, 40),
+        }
+
+        horizons: Dict[str, Dict[str, Any]] = {}
+        observed_count = 0
+        pending_count = 0
+
+        for h_days in EVENT_LIFECYCLE_HORIZONS_DAYS:
+            h_key = f"+{h_days}d"
+            target_dt = event_dt + timedelta(days=h_days)
+            if target_dt > eff_cutoff:
+                pending_count += 1
+                horizons[h_key] = {
+                    "horizon_days": h_days,
+                    "target_time": target_dt.isoformat(),
+                    "status": "pending_after_cutoff",
+                    "observation_time": None,
+                    "scene_id": None,
+                    "delta_ndvi": None,
+                    "delta_ndmi": None,
+                    "delta_sar_vv": None,
+                    "delta_vigor": None,
+                    "delta_root_zone_water": None,
+                    "delta_canopy_water": None,
+                    "post_window_precip_mm": None,
+                }
+                continue
+
+            lo_d, hi_d = horizon_windows.get(h_days, (max(1, h_days - 5), h_days + 5))
+            win_start = event_dt + timedelta(days=lo_d)
+            win_end = min(event_dt + timedelta(days=hi_d), eff_cutoff)
+            candidates = [
+                pt for pt in filtered_traj
+                if pt["acq_dt"] > event_dt and win_start <= pt["acq_dt"] <= win_end
+            ]
+            if not candidates:
+                horizons[h_key] = {
+                    "horizon_days": h_days,
+                    "target_time": target_dt.isoformat(),
+                    "status": "no_observation_in_window",
+                    "observation_time": None,
+                    "scene_id": None,
+                    "delta_ndvi": None,
+                    "delta_ndmi": None,
+                    "delta_sar_vv": None,
+                    "delta_vigor": None,
+                    "delta_root_zone_water": None,
+                    "delta_canopy_water": None,
+                    "post_window_precip_mm": round(
+                        self._sum_rainfall(
+                            filtered_weather,
+                            start_day=(event_dt + timedelta(days=1)).date(),
+                            end_day=min(target_dt, eff_cutoff).date(),
+                        ),
+                        2,
+                    ),
+                }
+                continue
+
+            best_pt = min(
+                candidates,
+                key=lambda pt: (abs((pt["acq_dt"] - target_dt).total_seconds()), pt["acq_dt"]),
+            )
+            observed_count += 1
+
+            def _delta_of(src_map: Mapping[str, Any], b_map: Mapping[str, Any], key: str) -> Optional[float]:
+                v_now = _finite_float(src_map.get(key))
+                v_base = _finite_float(b_map.get(key))
+                if v_now is None or v_base is None:
+                    return None
+                return round(v_now - v_base, 6)
+
+            post_rain = self._sum_rainfall(
+                filtered_weather,
+                start_day=(event_dt + timedelta(days=1)).date(),
+                end_day=best_pt["acq_dt"].date(),
+            )
+            horizons[h_key] = {
+                "horizon_days": h_days,
+                "target_time": target_dt.isoformat(),
+                "status": "observed",
+                "observation_time": best_pt["acquisition_time"],
+                "scene_id": best_pt.get("scene_id") or None,
+                "delta_ndvi": _delta_of(best_pt["obs_channels"], base_ch, "ndvi"),
+                "delta_ndmi": _delta_of(best_pt["obs_channels"], base_ch, "ndmi"),
+                "delta_sar_vv": _delta_of(best_pt["obs_channels"], base_ch, "sar_vv"),
+                "delta_vigor": _delta_of(best_pt["state_means"], base_sm, "vigor"),
+                "delta_root_zone_water": _delta_of(best_pt["state_means"], base_sm, "root_zone_water"),
+                "delta_canopy_water": _delta_of(best_pt["state_means"], base_sm, "canopy_water"),
+                "post_window_precip_mm": round(post_rain, 2),
+            }
+
+        return {
+            "as_of_cutoff": eff_cutoff.isoformat(),
+            "horizons": horizons,
+            "observed_horizons_count": observed_count,
+            "pending_horizons_count": pending_count,
+        }
+
+    def _revise_hypotheses_append_only(
+        self,
+        *,
+        prior_hypotheses: Sequence[Mapping[str, Any]],
+        subsequent_observations: Mapping[str, Any],
+        physical_context: Mapping[str, Any],
+        eff_cutoff: datetime,
+    ) -> Dict[str, Any]:
+        """Append-only hypothesis revision driven strictly by post-event observations <= eff_cutoff."""
+        prior_map: Dict[str, float] = {
+            str(item["hypothesis"]): float(item["prior_plausibility"])
+            for item in prior_hypotheses
+        }
+        cur_weights: Dict[str, float] = dict(prior_map)
+        revision_log: List[Dict[str, Any]] = []
+
+        pre_precip = float(physical_context.get("precip_mm") or 0.0)
+        pre_tmax = _finite_float(physical_context.get("tmax_max_c"))
+        horizons = subsequent_observations.get("horizons") or {}
+
+        step_idx = 0
+        for h_days in EVENT_LIFECYCLE_HORIZONS_DAYS:
+            h_key = f"+{h_days}d"
+            h_obs = horizons.get(h_key)
+            if not isinstance(h_obs, Mapping) or h_obs.get("status") != "observed":
+                continue
+
+            step_idx += 1
+            d_ndvi = _finite_float(h_obs.get("delta_ndvi"))
+            d_ndmi = _finite_float(h_obs.get("delta_ndmi"))
+            d_vigor = _finite_float(h_obs.get("delta_vigor"))
+            d_rzw = _finite_float(h_obs.get("delta_root_zone_water"))
+            d_cw = _finite_float(h_obs.get("delta_canopy_water"))
+            post_rain = float(h_obs.get("post_window_precip_mm") or 0.0)
+            total_rain = pre_precip + post_rain
+
+            multipliers: Dict[str, float] = {h: 1.0 for h in COMPETING_HYPOTHESIS_CATALOG}
+            reasons: List[str] = []
+
+            moisture_rebound = (
+                (d_ndmi is not None and d_ndmi >= 0.03)
+                or (d_cw is not None and d_cw >= 0.03)
+                or (d_rzw is not None and d_rzw >= 0.025)
+            )
+            vigor_rebound = (d_ndvi is not None and d_ndvi >= 0.03) or (d_vigor is not None and d_vigor >= 0.03)
+            sustained_vigor_loss = (d_ndvi is not None and d_ndvi <= -0.04) or (d_vigor is not None and d_vigor <= -0.04)
+            moisture_loss = (
+                (d_ndmi is not None and d_ndmi <= -0.03)
+                or (d_rzw is not None and d_rzw <= -0.025)
+                or (d_cw is not None and d_cw <= -0.03)
+            )
+
+            if moisture_rebound or vigor_rebound:
+                if total_rain >= self.rain_confounder_mm:
+                    multipliers["rainfall_pulse"] *= 1.55
+                    multipliers["irrigation_event"] *= 1.05
+                    multipliers["heat_or_drought_stress"] *= 0.65
+                    multipliers["harvest_or_tillage_management"] *= 0.55
+                    multipliers["disease_or_pest_pressure"] *= 0.65
+                    reasons.append(f"post-event rebound with rainfall ({total_rain:.1f} mm) supports rainfall_pulse")
+                else:
+                    multipliers["irrigation_event"] *= 1.75
+                    multipliers["rainfall_pulse"] *= 0.55
+                    multipliers["heat_or_drought_stress"] *= 0.65
+                    multipliers["harvest_or_tillage_management"] *= 0.50
+                    multipliers["disease_or_pest_pressure"] *= 0.65
+                    reasons.append(f"dry-period rebound ({total_rain:.1f} mm rain) strengthens irrigation_event")
+
+            if sustained_vigor_loss:
+                multipliers["rainfall_pulse"] *= 0.55
+                multipliers["irrigation_event"] *= 0.55
+                if moisture_loss or (pre_tmax is not None and pre_tmax >= self.heatwave_tmax_c - 2.0):
+                    multipliers["heat_or_drought_stress"] *= 1.60
+                    reasons.append("sustained vigor and moisture loss strengthens heat_or_drought_stress")
+                else:
+                    multipliers["disease_or_pest_pressure"] *= 1.50
+                    multipliers["nutrient_deficiency"] *= 1.30
+                    reasons.append("persistent vigor decline without moisture loss strengthens biotic/nutrient stress")
+                if (d_ndvi is not None and d_ndvi <= -0.08) or (d_vigor is not None and d_vigor <= -0.08):
+                    multipliers["harvest_or_tillage_management"] *= 1.55
+                    reasons.append("deep unrecovered canopy drop strengthens harvest_or_tillage_management")
+
+            if not (moisture_rebound or vigor_rebound or sustained_vigor_loss):
+                if moisture_loss:
+                    multipliers["heat_or_drought_stress"] *= 1.35
+                    multipliers["irrigation_event"] *= 0.70
+                    reasons.append("continued post-event drying supports heat_or_drought_stress")
+                else:
+                    multipliers["phenological_transition"] *= 1.30
+                    reasons.append("gradual post-event trajectory stability supports phenological_transition")
+
+            weights_before = dict(cur_weights)
+            updated_raw = {h: cur_weights[h] * multipliers[h] for h in COMPETING_HYPOTHESIS_CATALOG}
+            weights_after = self._normalize_hypothesis_weights(updated_raw)
+            cur_weights = weights_after
+
+            gained = [h for h in COMPETING_HYPOTHESIS_CATALOG if weights_after[h] - weights_before[h] > 1e-4]
+            lost = [h for h in COMPETING_HYPOTHESIS_CATALOG if weights_after[h] - weights_before[h] < -1e-4]
+
+            revision_log.append({
+                "revision_step": step_idx,
+                "horizon_key": h_key,
+                "observation_time": h_obs.get("observation_time"),
+                "recorded_as_of_cutoff": eff_cutoff.isoformat(),
+                "rewrites_historical_knowledge": False,
+                "evidence_summary": "; ".join(reasons) if reasons else "neutral follow-up observation",
+                "weights_before": weights_before,
+                "weights_after": weights_after,
+                "gained_support": gained,
+                "lost_support": lost,
+            })
+
+        ordered_revised = sorted(
+            COMPETING_HYPOTHESIS_CATALOG,
+            key=lambda h: (-cur_weights[h], h),
+        )
+        revised_hypotheses: List[Dict[str, Any]] = []
+        for rank, h in enumerate(ordered_revised, start=1):
+            p_w = prior_map[h]
+            r_w = cur_weights[h]
+            diff = round(r_w - p_w, 6)
+            direction = "gained" if diff > 1e-4 else ("lost" if diff < -1e-4 else "unchanged")
+            revised_hypotheses.append({
+                "rank": rank,
+                "hypothesis": h,
+                "prior_plausibility": p_w,
+                "revised_plausibility": r_w,
+                "plausibility_delta": diff,
+                "support_direction": direction,
+            })
+
+        return {
+            "rewrites_historical_knowledge": False,
+            "as_of_cutoff": eff_cutoff.isoformat(),
+            "revision_applied": len(revision_log) > 0,
+            "prior_hypotheses": [dict(item) for item in prior_hypotheses],
+            "revised_hypotheses": revised_hypotheses,
+            "revision_log": revision_log,
+        }
+
+    def _build_structured_event_lifecycle(
+        self,
+        *,
+        event_id: str,
+        event_type: str,
+        event_category: str,
+        event_dt: datetime,
+        prior_dt: Optional[datetime],
+        variable_or_channel: str,
+        delta: float,
+        prior_scoring_delta: float,
+        elapsed_days: float,
+        prior_step: Optional[Mapping[str, Any]],
+        event_step: Optional[Mapping[str, Any]],
+        filtered_traj: Sequence[Dict[str, Any]],
+        filtered_weather: Mapping[str, Dict[str, Any]],
+        eff_cutoff: datetime,
+        soil_context: Optional[Mapping[str, Any]],
+        confounded: bool,
+        confirmed_management_type: Optional[str],
+    ) -> Dict[str, Any]:
+        """Build the complete 6-stage bitemporal structured historical event lifecycle (V4.2-E)."""
+        # Stage 1: Physical Change Detection
+        modality = self._infer_change_modality(variable_or_channel, event_type, event_step)
+        z_score = self._compute_prior_delta_zscore(variable_or_channel, delta, event_dt, filtered_traj)
+        rate_per_day = round(delta / max(1.0, elapsed_days), 6)
+        stage_1 = {
+            "variable_or_channel": variable_or_channel,
+            "delta": round(float(delta), 6),
+            "magnitude": round(abs(float(delta)), 6),
+            "direction": "positive" if delta > 0 else ("negative" if delta < 0 else "neutral"),
+            "z_score": z_score,
+            "rate_per_day": rate_per_day,
+            "elapsed_days": round(float(elapsed_days), 2),
+            "timestamp": event_dt.isoformat(),
+            "prior_timestamp": prior_dt.isoformat() if prior_dt is not None else None,
+            "modality": modality,
+        }
+
+        # Stage 3: Pre-event Physical Context (strictly <= event_dt <= eff_cutoff)
+        stage_3 = self._extract_physical_context(
+            event_dt=event_dt,
+            prior_step=prior_step,
+            filtered_weather=filtered_weather,
+            eff_cutoff=eff_cutoff,
+            soil_context=soil_context,
+        )
+
+        # Stage 2: Ranked Competing Hypotheses (strictly from <= event_dt, summing to 1.0)
+        stage_2 = self._build_competing_hypotheses(
+            event_type=event_type,
+            variable_or_channel=variable_or_channel,
+            prior_scoring_delta=prior_scoring_delta,
+            elapsed_days=elapsed_days,
+            physical_context=stage_3,
+            confirmed_management_type=confirmed_management_type,
+        )
+
+        # Stage 4: Subsequent Observations (strictly <= eff_cutoff at +7d, +14d, +30d)
+        stage_4 = self._collect_subsequent_observations(
+            event_dt=event_dt,
+            baseline_step=event_step if event_step is not None else prior_step,
+            filtered_traj=filtered_traj,
+            filtered_weather=filtered_weather,
+            eff_cutoff=eff_cutoff,
+        )
+
+        # Stage 5: Append-Only Hypothesis Revision (strictly from Stage 4 <= eff_cutoff)
+        stage_5 = self._revise_hypotheses_append_only(
+            prior_hypotheses=stage_2,
+            subsequent_observations=stage_4,
+            physical_context=stage_3,
+            eff_cutoff=eff_cutoff,
+        )
+
+        # Stage 6: Non-Circular Transferable Learning Signals (causal_proof_claimed ALWAYS False)
+        post_delta_ndvi: Optional[float] = None
+        post_delta_ndmi: Optional[float] = None
+        horizons = stage_4["horizons"]
+        for h_days in EVENT_LIFECYCLE_HORIZONS_DAYS:
+            h_obs = horizons.get(f"+{h_days}d")
+            if isinstance(h_obs, Mapping) and h_obs.get("status") == "observed":
+                if h_obs.get("delta_ndvi") is not None:
+                    post_delta_ndvi = float(h_obs["delta_ndvi"])
+                if h_obs.get("delta_ndmi") is not None:
+                    post_delta_ndmi = float(h_obs["delta_ndmi"])
+
+        top_revised = stage_5["revised_hypotheses"][0]
+        stage_6 = {
+            "event_id": event_id,
+            "event_type": event_type,
+            "event_category": event_category,
+            "timestamp": event_dt.isoformat(),
+            "as_of_cutoff": eff_cutoff.isoformat(),
+            "pre_water_balance_mm": stage_3["water_balance_mm"],
+            "pre_vigor": stage_3["pre_event_latent_state"]["vigor"],
+            "post_delta_ndvi": post_delta_ndvi,
+            "post_delta_ndmi": post_delta_ndmi,
+            "top_hypothesis": top_revised["hypothesis"],
+            "revised_confidence": top_revised["revised_plausibility"],
+            "confounded": bool(confounded),
+            "causal_proof_claimed": False,
+        }
+
+        return {
+            "event_id": event_id,
+            "event_type": event_type,
+            "event_category": event_category,
+            "stage_1_physical_change": stage_1,
+            "stage_2_competing_hypotheses": stage_2,
+            "stage_3_physical_context": stage_3,
+            "stage_4_subsequent_observations": stage_4,
+            "stage_5_hypothesis_revision": stage_5,
+            "stage_6_transferable_learning_signals": stage_6,
+        }
+
 
 __all__ = [
     "CONTRACT_VERSION",
     "EPISTEMIC_TAXONOMY",
+    "COMPETING_HYPOTHESIS_CATALOG",
+    "PHYSICAL_CHANGE_MODALITIES",
+    "EVENT_LIFECYCLE_HORIZONS_DAYS",
     "CausalInterventionEvaluator",
 ]
