@@ -2435,6 +2435,7 @@ class HistoricalStateReconstructor:
         domain_chronology: Optional[Any] = None,
         enforce_weather_publication_lag: bool = True,
         strict_weather_availability: bool = False,
+        fencing_guard: Optional[Callable[[], Any]] = None,
     ) -> Dict[str, Any]:
         """Reconstruct 13-state posterior history incrementally or via non-destructive late-arrival replay."""
         now_utc = datetime.now(timezone.utc).isoformat()
@@ -3076,6 +3077,8 @@ class HistoricalStateReconstructor:
                     if (has_spatial_obs and canonical_grid is not None and spatial_delta is not None and spatial_var is not None and spatial_obs_count is not None)
                     else None
                 )
+                if fencing_guard is not None:
+                    fencing_guard()
                 self._save_checkpoint(cp_obj, spatial_arrays=sp_arrays)
                 new_checkpoints.append(cp_obj)
                 segment_buffer.clear()
@@ -3323,6 +3326,8 @@ class HistoricalStateReconstructor:
                 observation_or_valid_time=tail_checkpoint.cutoff_valid_time,
                 parent_event_ids=parents,
             )
+            if fencing_guard is not None:
+                fencing_guard()
             committed = self.worldline.commit_proposal(
                 plot_id=plot_id,
                 proposal=proposal,
@@ -3332,6 +3337,8 @@ class HistoricalStateReconstructor:
             )
             emitted_event_id = committed.get("event_id")
 
+        if fencing_guard is not None:
+            fencing_guard()
         self._save_checkpoint_index(
             plot_id,
             tenant_id,

@@ -36,7 +36,11 @@ from services.agribrain.world_model.canonical_worldline import (
     _parse_utc_iso,
 )
 
-from .controlled_learning import ASMAECandidateModelExecutor, ControlledScientificLearner
+from .controlled_learning import (
+    ASMAECandidateModelExecutor,
+    ASMAESpatialCandidateModelExecutor,
+    ControlledScientificLearner,
+)
 from .historical_state_reconstructor import HistoricalStateReconstructor
 from .intervention_intelligence import CausalInterventionEvaluator
 from .prospective_forecast_ledger import (
@@ -75,6 +79,17 @@ def _strip_sha256_prefix(digest: str) -> str:
     if clean.startswith("sha256:"):
         return clean[len("sha256:") :]
     return clean
+
+
+def _supports_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg_name:
+            return True
+    return False
 
 
 def _resolve_plot_scene_dir(scene_store: Any, plot_id: str) -> Optional[Path]:
@@ -355,6 +370,7 @@ class AutonomousWorldModelLifecycle:
         polygon_geojson: Optional[Dict[str, Any]] = None,
         namespace: str = "default",
         scene_store: Any = None,
+        fencing_guard: Optional[Callable[[], Any]] = None,
     ) -> Dict[str, Any]:
         """Validate on-disk scenes & commit OBSERVATION_QUALIFIED events via the single canonical admission pipeline."""
         eff_store = scene_store if scene_store is not None else self.scene_store
@@ -368,6 +384,9 @@ class AutonomousWorldModelLifecycle:
         admitted_events: List[Dict[str, Any]] = []
         already_committed: List[Dict[str, Any]] = []
         rejected_scenes: List[Dict[str, Any]] = []
+
+        admit_fn = self.scoring_pipeline.admit_verified_scene_to_worldline
+        admit_accepts_fence = _supports_kwarg(admit_fn, "fencing_guard")
 
         for item in discovered_scenes or ():
             scene_id = str(item.get("scene_id") or "").strip()
@@ -385,15 +404,22 @@ class AutonomousWorldModelLifecycle:
                 if item.get("acquisition_time"):
                     qual_scene_req["acquisition_time"] = str(item.get("acquisition_time"))
 
-                res = self.scoring_pipeline.admit_verified_scene_to_worldline(
-                    plot_id=p_id,
-                    tenant_id=t_id,
-                    geometry_hash=g_hash,
-                    qualified_scene=qual_scene_req,
-                    polygon_geojson=polygon_geojson,
-                    namespace=namespace,
-                    scene_store=eff_store,
-                )
+                admit_kwargs: Dict[str, Any] = {
+                    "plot_id": p_id,
+                    "tenant_id": t_id,
+                    "geometry_hash": g_hash,
+                    "qualified_scene": qual_scene_req,
+                    "polygon_geojson": polygon_geojson,
+                    "namespace": namespace,
+                    "scene_store": eff_store,
+                }
+                if fencing_guard is not None:
+                    if admit_accepts_fence:
+                        admit_kwargs["fencing_guard"] = fencing_guard
+                    else:
+                        fencing_guard()
+
+                res = admit_fn(**admit_kwargs)
                 if res["already_committed"]:
                     already_committed.append({
                         "event_id": res["event_id"],
@@ -411,6 +437,8 @@ class AutonomousWorldModelLifecycle:
                         "extracted_channels": res["extracted_channels"],
                     })
             except Exception as exc:
+                if exc.__class__.__name__ == "LeaseLostError":
+                    raise
                 rejected_scenes.append({
                     "scene_id": scene_id or scene_dir.name,
                     "scene_dir": str(scene_dir),
@@ -641,6 +669,10 @@ class AutonomousWorldModelLifecycle:
         previously_used_validation_obs_ids: Sequence[str] = (),
         candidate_model_executor: Optional[Any] = None,
         stage_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+        fencing_guard: Optional[Callable[[], Any]] = None,
+        fencing_generation: Optional[int] = None,
+        prior_event_history: Sequence[Mapping[str, Any]] = (),
+        refresh_weather: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Execute all 6 autonomous world-model lifecycle stages in strict causal order."""
         t_id = str(tenant_id or "").strip()
@@ -669,6 +701,9 @@ class AutonomousWorldModelLifecycle:
 
         eff_store = scene_store if scene_store is not None else self.scene_store
         eff_adapter = acquisition_adapter if acquisition_adapter is not None else self.acquisition_adapter
+        eff_daily_weather: Optional[Dict[str, Dict[str, Any]]] = (
+            dict(daily_weather) if isinstance(daily_weather, Mapping) else daily_weather
+        )
         executed_dt = datetime.now(timezone.utc)
         executed_iso = executed_dt.isoformat()
 
@@ -676,15 +711,59 @@ class AutonomousWorldModelLifecycle:
         discovery_skipped_reason: Optional[str] = None
         acquisition_mode = str(getattr(eff_adapter, "acquisition_mode", "local_scene_store_scan"))
         external_download_performed = bool(getattr(eff_adapter, "external_satellite_download_performed", False))
+        weather_refreshed = False
         if discover_from_scene_store:
-            discovered = self.discover_uncommitted_scenes(
+            committed_keys = self._load_committed_scene_keys(
                 plot_id=p_id,
                 tenant_id=t_id,
-                geometry_hash=g_hash,
                 namespace=namespace,
-                scene_store=eff_store,
-                acquisition_adapter=eff_adapter,
             )
+            acq_fn = eff_adapter.acquire_uncommitted_scenes
+            acq_kwargs: Dict[str, Any] = {
+                "plot_id": p_id,
+                "tenant_id": t_id,
+                "geometry_hash": g_hash,
+                "namespace": namespace,
+                "scene_store": eff_store,
+                "committed_keys": committed_keys,
+            }
+            if polygon_geojson is not None and _supports_kwarg(acq_fn, "polygon_geojson"):
+                acq_kwargs["polygon_geojson"] = polygon_geojson
+            if refresh_weather is not None and _supports_kwarg(acq_fn, "refresh_weather"):
+                acq_kwargs["refresh_weather"] = bool(refresh_weather)
+
+            acq_res = acq_fn(**acq_kwargs)
+            if isinstance(acq_res, Mapping):
+                discovered = list(acq_res.get("scenes") or [])
+                if acq_res.get("acquisition_mode"):
+                    acquisition_mode = str(acq_res["acquisition_mode"])
+                if "external_satellite_download_performed" in acq_res:
+                    external_download_performed = bool(acq_res["external_satellite_download_performed"])
+                if "weather_refreshed" in acq_res:
+                    weather_refreshed = bool(acq_res["weather_refreshed"])
+                refreshed_wx = (
+                    acq_res.get("refreshed_weather")
+                    if isinstance(acq_res.get("refreshed_weather"), Mapping)
+                    else (
+                        acq_res.get("daily_weather")
+                        if isinstance(acq_res.get("daily_weather"), Mapping)
+                        else (
+                            (acq_res.get("weather_refresh_result") or {}).get("daily_weather")
+                            if isinstance(acq_res.get("weather_refresh_result"), Mapping)
+                            and isinstance((acq_res.get("weather_refresh_result") or {}).get("daily_weather"), Mapping)
+                            else None
+                        )
+                    )
+                )
+                if isinstance(refreshed_wx, Mapping) and refreshed_wx:
+                    merged_wx = dict(eff_daily_weather or {})
+                    for k_day, v_row in refreshed_wx.items():
+                        if isinstance(v_row, Mapping):
+                            merged_wx[str(k_day)[:10]] = dict(v_row)
+                    eff_daily_weather = merged_wx
+                    weather_refreshed = True
+            else:
+                discovered = []
         else:
             discovered = []
             discovery_skipped_reason = "discover_from_scene_store_disabled"
@@ -697,6 +776,7 @@ class AutonomousWorldModelLifecycle:
             "discovery_skipped_reason": discovery_skipped_reason,
             "acquisition_mode": acquisition_mode,
             "external_satellite_download_performed": external_download_performed,
+            "weather_refreshed": weather_refreshed,
         }
         if stage_callback is not None:
             stage_callback("discover", dict(stage1_discover))
@@ -711,6 +791,7 @@ class AutonomousWorldModelLifecycle:
                 polygon_geojson=polygon_geojson,
                 namespace=namespace,
                 scene_store=eff_store,
+                fencing_guard=fencing_guard,
             )
         else:
             admit_out = {
@@ -808,24 +889,31 @@ class AutonomousWorldModelLifecycle:
             stage_callback("pre_assimilation_scoring", dict(stage3_scoring))
 
         # ---------------- Stage 4: Incremental Causal Assimilation ----------------
-        recon_out = self.reconstructor.reconstruct(
-            plot_id=p_id,
-            geometry_hash=g_hash,
-            tenant_id=t_id,
-            namespace=namespace,
-            valid_time_T=eff_as_of_iso,
-            knowledge_cutoff_K=eff_as_of_iso,
-            daily_weather=daily_weather,
-            crop_context=crop_context,
-            soil_context=soil_context,
-            management_events=management_events,
-            polygon_geojson=polygon_geojson,
-            emit_worldline_posterior=emit_worldline_posterior,
-            crop_fusion=crop_fusion,
-            domain_chronology=domain_chronology,
-            enforce_weather_publication_lag=enforce_weather_publication_lag,
-            strict_weather_availability=strict_weather_availability,
-        )
+        recon_fn = self.reconstructor.reconstruct
+        recon_kwargs: Dict[str, Any] = {
+            "plot_id": p_id,
+            "geometry_hash": g_hash,
+            "tenant_id": t_id,
+            "namespace": namespace,
+            "valid_time_T": eff_as_of_iso,
+            "knowledge_cutoff_K": eff_as_of_iso,
+            "daily_weather": eff_daily_weather,
+            "crop_context": crop_context,
+            "soil_context": soil_context,
+            "management_events": management_events,
+            "polygon_geojson": polygon_geojson,
+            "emit_worldline_posterior": emit_worldline_posterior,
+            "crop_fusion": crop_fusion,
+            "domain_chronology": domain_chronology,
+            "enforce_weather_publication_lag": enforce_weather_publication_lag,
+            "strict_weather_availability": strict_weather_availability,
+        }
+        if fencing_guard is not None:
+            if _supports_kwarg(recon_fn, "fencing_guard"):
+                recon_kwargs["fencing_guard"] = fencing_guard
+            else:
+                fencing_guard()
+        recon_out = recon_fn(**recon_kwargs)
         post_assimilation_checkpoint_id = (
             str(recon_out.get("tail_checkpoint_id"))
             if recon_out.get("tail_checkpoint_id")
@@ -843,6 +931,7 @@ class AutonomousWorldModelLifecycle:
                 and post_assimilation_checkpoint_id != pre_assimilation_checkpoint_id
             ),
             "strict_weather_availability": bool(strict_weather_availability),
+            "fencing_generation": fencing_generation,
             "state_means": dict(recon_out.get("state_means") or {}),
             "state_stds": dict(recon_out.get("state_stds") or {}),
         }
@@ -861,26 +950,33 @@ class AutonomousWorldModelLifecycle:
             if int(recon_out.get("observation_count") or 0) <= 0:
                 issuance_skipped_reason = "no_qualified_observations_assimilated"
             else:
-                issue_out = self.scoring_pipeline.issue_canonical_prospective_forecasts(
-                    tenant_id=t_id,
-                    farm_id=f_id,
-                    plot_id=p_id,
-                    geometry_hash=g_hash,
-                    namespace=namespace,
-                    forecast_horizons_days=forecast_horizons_days,
-                    polygon_geojson=polygon_geojson,
-                    daily_weather=daily_weather,
-                    crop_context=crop_context,
-                    soil_context=soil_context,
-                    management_events=management_events,
-                    crop_fusion=crop_fusion,
-                    domain_chronology=domain_chronology,
-                    reconstructor=self.reconstructor,
-                    strict_weather_availability=strict_weather_availability,
-                    enforce_weather_publication_lag=enforce_weather_publication_lag,
-                    forecast_id_prefix="auto",
-                    skip_reconstruct_if_fresh=True,
-                )
+                issue_fn = self.scoring_pipeline.issue_canonical_prospective_forecasts
+                issue_kwargs: Dict[str, Any] = {
+                    "tenant_id": t_id,
+                    "farm_id": f_id,
+                    "plot_id": p_id,
+                    "geometry_hash": g_hash,
+                    "namespace": namespace,
+                    "forecast_horizons_days": forecast_horizons_days,
+                    "polygon_geojson": polygon_geojson,
+                    "daily_weather": eff_daily_weather,
+                    "crop_context": crop_context,
+                    "soil_context": soil_context,
+                    "management_events": management_events,
+                    "crop_fusion": crop_fusion,
+                    "domain_chronology": domain_chronology,
+                    "reconstructor": self.reconstructor,
+                    "strict_weather_availability": strict_weather_availability,
+                    "enforce_weather_publication_lag": enforce_weather_publication_lag,
+                    "forecast_id_prefix": "auto",
+                    "skip_reconstruct_if_fresh": True,
+                }
+                if fencing_guard is not None:
+                    if _supports_kwarg(issue_fn, "fencing_guard"):
+                        issue_kwargs["fencing_guard"] = fencing_guard
+                    else:
+                        fencing_guard()
+                issue_out = issue_fn(**issue_kwargs)
                 next_cycle_issued_at = issue_out.get("issued_at")
                 next_cycle_cycle_id = issue_out.get("issuance_cycle_id")
                 next_cycle_ids = list(issue_out.get("issued_forecast_ids") or [])
@@ -908,15 +1004,19 @@ class AutonomousWorldModelLifecycle:
 
         # ---------------- Stage 6: Intervention Intelligence, Learning & Qualification ----------------
         recon_trajectory = list(recon_out.get("trajectory") or [])
-        intervention_report = self.intervention_evaluator.evaluate_interventions_and_events(
-            trajectory=recon_trajectory,
-            daily_weather=daily_weather,
-            management_events=management_events,
-            valid_time_T=eff_as_of_iso,
-            knowledge_cutoff_K=eff_as_of_iso,
-            event_memory=recon_out.get("event_memory") or None,
-            soil_context=soil_context,
-        )
+        eval_fn = self.intervention_evaluator.evaluate_interventions_and_events
+        eval_kwargs: Dict[str, Any] = {
+            "trajectory": recon_trajectory,
+            "daily_weather": eff_daily_weather,
+            "management_events": management_events,
+            "valid_time_T": eff_as_of_iso,
+            "knowledge_cutoff_K": eff_as_of_iso,
+            "event_memory": recon_out.get("event_memory") or None,
+            "soil_context": soil_context,
+        }
+        if _supports_kwarg(eval_fn, "prior_event_history"):
+            eval_kwargs["prior_event_history"] = prior_event_history
+        intervention_report = eval_fn(**eval_kwargs)
 
         qualification = self.scoring_pipeline.evaluate_continuous_qualification(
             plot_id=p_id,
@@ -943,30 +1043,36 @@ class AutonomousWorldModelLifecycle:
         )
 
         if candidate_model_executor is None and recon_trajectory:
-            eff_candidate_executor: Optional[Any] = ASMAECandidateModelExecutor(
+            eff_candidate_executor: Optional[Any] = ASMAESpatialCandidateModelExecutor(
                 trajectory=recon_trajectory,
-                daily_weather=daily_weather,
+                daily_weather=eff_daily_weather,
                 crop_context=crop_context,
                 soil_context=soil_context,
+                management_events=management_events,
+                polygon_geojson=polygon_geojson,
             )
         else:
             eff_candidate_executor = candidate_model_executor
 
-        learning_proposal = self.scientific_learner.propose_controlled_update(
-            current_bma_weights=bma_w,
-            current_q_scale=current_q_scale,
-            current_r_scale=current_r_scale,
-            prospective_score_receipts=projected_learning_scores,
-            historical_walkforward_residuals=historical_walkforward_residuals,
-            min_verified_samples=min_verified_samples,
-            max_relative_step=max_relative_step,
-            heldout_validation_fraction=heldout_validation_fraction,
-            plot_qualified=bool(qualification.get("qualification_passed")),
-            as_of_time=eff_as_of_iso,
-            knowledge_cutoff_K=eff_as_of_iso,
-            previously_used_validation_obs_ids=previously_used_validation_obs_ids,
-            candidate_model_executor=eff_candidate_executor,
-        )
+        learn_fn = self.scientific_learner.propose_controlled_update
+        learn_kwargs: Dict[str, Any] = {
+            "current_bma_weights": bma_w,
+            "current_q_scale": current_q_scale,
+            "current_r_scale": current_r_scale,
+            "prospective_score_receipts": projected_learning_scores,
+            "historical_walkforward_residuals": historical_walkforward_residuals,
+            "min_verified_samples": min_verified_samples,
+            "max_relative_step": max_relative_step,
+            "heldout_validation_fraction": heldout_validation_fraction,
+            "plot_qualified": bool(qualification.get("qualification_passed")),
+            "as_of_time": eff_as_of_iso,
+            "knowledge_cutoff_K": eff_as_of_iso,
+            "previously_used_validation_obs_ids": previously_used_validation_obs_ids,
+            "candidate_model_executor": eff_candidate_executor,
+        }
+        if _supports_kwarg(learn_fn, "require_tier3_spatial_qualification"):
+            learn_kwargs["require_tier3_spatial_qualification"] = True
+        learning_proposal = learn_fn(**learn_kwargs)
 
         learning_projection_count = len(projected_learning_scores)
         learning_execution_mode = str(learning_proposal.get("execution_mode") or "WITHHELD_NOT_EXECUTED")
@@ -974,8 +1080,10 @@ class AutonomousWorldModelLifecycle:
             "intervention_contract_version": intervention_report.get("contract_version"),
             "learning_status": learning_proposal.get("status"),
             "learning_execution_mode": learning_execution_mode,
+            "learning_tier": int(learning_proposal.get("learning_tier") or 0),
             "learning_projection_count": learning_projection_count,
             "execution_authority_mode": eff_authority_mode,
+            "fencing_generation": fencing_generation,
             "qualification_status": qualification.get("qualification_status"),
             "qualification_passed": bool(qualification.get("qualification_passed")),
         }

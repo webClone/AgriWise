@@ -35,7 +35,9 @@ from services.agribrain.layer05_asmae.history.archive_completeness import (
     CopernicusCDSECatalogueClient,
     OpenMeteoERA5RefreshClient,
     SatelliteCatalogueAcquisitionAdapter,
+    load_catalogue_manifest,
     reconcile_historical_archive_completeness,
+    save_catalogue_manifest,
 )
 from services.agribrain.layer05_asmae.history.autonomous_lifecycle import (
     ObservationAcquisitionAdapter,
@@ -922,3 +924,248 @@ def test_v42e_evaluated_intervention_lifecycle_and_v4_p1_05_invariants_preserved
     assert lc["stage_6_transferable_learning_signals"]["causal_proof_claimed"] is False
     assert res["summary_counts"]["structured_event_lifecycles_count"] >= 1
     assert res["summary_counts"]["transferable_learning_signals_count"] >= 1
+
+
+# ===========================================================================
+# 4. V4.3 Tests: Truncated Catalogue Safety, Exhaustive Partitioned Manifests,
+#    & Weather-Enabled External Acquisition Adapter (V42-P1-01 / V42-P1-02)
+# ===========================================================================
+
+def test_v43_p1_01_truncated_catalog_never_claims_unavailable_from_provider_and_partitioned_search_completes(tmp_path: Path):
+    """V42-P1-01: Truncated catalog marks unexamined gaps unknown_availability; partitioned search bisects to completion."""
+    gh = "gh_v43_trunc"
+    # Synthetic archive across 2020-01-01..2021-12-31:
+    # - 2020 has 6 scenes spread across Q1..Q3 (so full-year query with page_limit=1 & max_pages=3 TRUNCATES!)
+    # - 2021 has 0 scenes in Q1-Q2 (genuine provider absence) and 2 scenes in Q4
+    synthetic_archive = [
+        {"id": "S2A_20200110", "collection": "sentinel-2-l2a", "dt": "2020-01-10T10:30:00Z"},
+        {"id": "S1A_20200215", "collection": "sentinel-1-grd", "dt": "2020-02-15T06:00:00Z"},
+        {"id": "S2A_20200320", "collection": "sentinel-2-l2a", "dt": "2020-03-20T10:30:00Z"},
+        {"id": "S2A_20200505", "collection": "sentinel-2-l2a", "dt": "2020-05-05T10:30:00Z"},
+        {"id": "S1A_20200712", "collection": "sentinel-1-grd", "dt": "2020-07-12T06:00:00Z"},
+        {"id": "S2A_20200918", "collection": "sentinel-2-l2a", "dt": "2020-09-18T10:30:00Z"},
+        {"id": "S2A_20211015", "collection": "sentinel-2-l2a", "dt": "2021-10-15T10:30:00Z"},
+        {"id": "S1A_20211120", "collection": "sentinel-1-grd", "dt": "2021-11-20T06:00:00Z"},
+    ]
+
+    def _mock_stac_post(url: str, payload: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+        dt_range = str(payload["datetime"])
+        lo_str, hi_str = dt_range.split("/", 1)
+        lo_d = lo_str[:10]
+        hi_d = hi_str[:10]
+        limit = int(payload.get("limit") or 1)
+        page = int(payload.get("page") or 1)
+
+        matched = [it for it in synthetic_archive if lo_d <= it["dt"][:10] <= hi_d]
+        start_idx = (page - 1) * limit
+        page_items = matched[start_idx : start_idx + limit]
+        has_more = (start_idx + limit) < len(matched)
+
+        features = [
+            {
+                "id": it["id"],
+                "collection": it["collection"],
+                "properties": {
+                    "datetime": it["dt"],
+                    "productIdentifier": f"{it['id']}.SAFE",
+                },
+            }
+            for it in page_items
+        ]
+        links = (
+            [{"rel": "next", "href": f"{url}?page={page + 1}", "body": {"page": page + 1}, "merge": True}]
+            if has_more
+            else []
+        )
+        return {"type": "FeatureCollection", "features": features, "links": links}
+
+    # Case A: Single unpartitioned search capped at max_pages=3, page_limit=1 -> TRUNCATES after 3 items!
+    client = CopernicusCDSECatalogueClient(http_post_fn=_mock_stac_post, max_pages=3, page_limit=1)
+    trunc_res = client.search_plot_archive(
+        _test_polygon(),
+        start_date="2020-01-01",
+        end_date="2021-12-31",
+        max_pages=3,
+        page_limit=1,
+    )
+    assert trunc_res["query_succeeded"] is True
+    assert trunc_res["truncated_by_max_pages"] is True
+    assert len(trunc_res["items"]) == 3  # Only got Jan/Feb/Mar 2020; rest unexamined!
+
+    # Worldline has anchors at 2020-01-10 and 2021-12-20; retrieved Feb/Mar scenes confirm backlog in early gap,
+    # while unexamined 2021 gap (between 2020-09-18 anchor and 2021-12-20 anchor) has 0 retrieved items!
+    wl_events = [
+        _wl_obs_event("S2A_20200110", "2020-01-10T10:30:00Z", geometry_hash=gh),
+        _wl_obs_event("S2A_20200918", "2020-09-18T10:30:00Z", geometry_hash=gh),
+        _wl_obs_event("S2A_20211220", "2021-12-20T10:30:00Z", geometry_hash=gh),
+    ]
+    rep_trunc = reconcile_historical_archive_completeness(
+        plot_id="plot_trunc",
+        geometry_hash=gh,
+        worldline_events=wl_events,
+        provider_catalog_result=trunc_res,
+        target_start_date="2020-01-01",
+        target_end_date="2021-12-31",
+        gap_threshold_days=20,
+    )
+    assert rep_trunc["catalog_truncated"] is True
+    assert rep_trunc["pagination_complete"] is False
+    # Truncated catalog MUST NEVER claim unavailable_from_provider!
+    assert rep_trunc["status_counts"][ARCHIVE_STATUS_UNAVAILABLE_FROM_PROVIDER] == 0
+    assert rep_trunc["status_counts"][ARCHIVE_STATUS_UNKNOWN_AVAILABILITY] >= 1
+    gap_map_trunc = {(g["gap_start_date"], g["gap_end_date"]): g for g in rep_trunc["gap_diagnostics"]}
+    # First gap has retrieved catalog items -> acquisition_backlog
+    assert gap_map_trunc[("2020-01-10", "2020-09-18")]["classification"] == GAP_CLASS_ACQUISITION_BACKLOG
+    # Second gap has 0 retrieved items under truncated search -> MUST be unknown_availability with catalog_truncated=True!
+    assert gap_map_trunc[("2020-09-18", "2021-12-20")]["classification"] == GAP_CLASS_UNKNOWN_AVAILABILITY
+    assert gap_map_trunc[("2020-09-18", "2021-12-20")]["archive_status"] == ARCHIVE_STATUS_UNKNOWN_AVAILABILITY
+    assert gap_map_trunc[("2020-09-18", "2021-12-20")]["catalog_truncated"] is True
+    assert gap_map_trunc[("2020-09-18", "2021-12-20")]["provider_catalog_verified"] is False
+
+    # Case B: Exhaustive partitioned search automatically bisects truncated 2020 partition until pagination_complete=True!
+    manifest = client.search_plot_archive_exhaustive_partitioned(
+        _test_polygon(),
+        start_date="2020-01-01",
+        end_date="2021-12-31",
+        partition_days=365,
+        min_subdivision_days=30,
+        max_pages_per_partition=2,
+        page_limit=1,
+    )
+    assert manifest["queried"] is True
+    assert manifest["query_succeeded"] is True
+    assert manifest["truncated_by_max_pages"] is False
+    assert manifest["pagination_complete"] is True
+    assert manifest["incomplete_windows"] == []
+    assert len(manifest["verified_covered_windows"]) >= 3  # 2020 had to be bisected!
+    assert manifest["unique_item_count"] == len(synthetic_archive)
+    assert len(manifest["items"]) == len(synthetic_archive)
+    assert manifest["by_sensor_by_year"]["2020"]["sentinel2"] == 4
+    assert manifest["by_sensor_by_year"]["2020"]["sentinel1"] == 2
+    assert manifest["by_sensor_by_year"]["2021"]["sentinel2"] == 1
+    assert manifest["by_sensor_by_year"]["2021"]["sentinel1"] == 1
+    assert isinstance(manifest["manifest_sha256"], str) and len(manifest["manifest_sha256"]) == 64
+
+    # Persist and reload manifest atomically
+    manifest_path = tmp_path / "manifests" / "plot_trunc_manifest.json"
+    saved_path = save_catalogue_manifest(manifest_path, manifest)
+    assert saved_path == manifest_path and manifest_path.is_file()
+    reloaded = load_catalogue_manifest(manifest_path)
+    assert reloaded == manifest
+
+    # Reconcile using complete partitioned manifest:
+    # Gap 2020-09-18 -> 2021-09-01 is truly empty across verified_covered_windows -> unavailable_from_provider!
+    wl_with_empty_2021 = [
+        _wl_obs_event("S2A_20200110", "2020-01-10T10:30:00Z", geometry_hash=gh),
+        _wl_obs_event("S2A_20200918", "2020-09-18T10:30:00Z", geometry_hash=gh),
+        _wl_obs_event("S2A_20210901", "2021-09-01T10:30:00Z", geometry_hash=gh),
+        _wl_obs_event("S2A_20211220", "2021-12-20T10:30:00Z", geometry_hash=gh),
+    ]
+    rep_complete = reconcile_historical_archive_completeness(
+        plot_id="plot_trunc",
+        geometry_hash=gh,
+        worldline_events=wl_with_empty_2021,
+        provider_catalog_result=reloaded,
+        target_start_date="2020-01-01",
+        target_end_date="2021-12-31",
+        gap_threshold_days=20,
+    )
+    assert rep_complete["catalog_truncated"] is False
+    assert rep_complete["pagination_complete"] is True
+    assert rep_complete["status_counts"][ARCHIVE_STATUS_UNAVAILABLE_FROM_PROVIDER] == 1
+    assert rep_complete["status_counts"][ARCHIVE_STATUS_UNKNOWN_AVAILABILITY] == 0
+    gap_map_ok = {(g["gap_start_date"], g["gap_end_date"]): g for g in rep_complete["gap_diagnostics"]}
+    assert gap_map_ok[("2020-09-18", "2021-09-01")]["classification"] == GAP_CLASS_UNAVAILABLE_FROM_PROVIDER
+    assert gap_map_ok[("2020-09-18", "2021-09-01")]["provider_catalog_verified"] is True
+    assert gap_map_ok[("2021-09-01", "2021-12-20")]["classification"] == GAP_CLASS_ACQUISITION_BACKLOG
+    assert rep_complete["by_sensor_by_year"]["2020"]["sentinel2"]["assimilated"] == 2
+    assert rep_complete["by_sensor_by_year"]["2020"]["sentinel2"]["provider_backlog"] == 2
+    assert rep_complete["by_sensor_by_year"]["2020"]["sentinel1"]["provider_backlog"] == 2
+
+
+def test_v43_p1_02_external_acquisition_adapter_refreshes_weather_when_enabled(tmp_path: Path):
+    """V42-P1-02: acquire_uncommitted_scenes refreshes Open-Meteo ERA5 with +5d available_at and degrades gracefully on error."""
+    plot_id = "plot_wx_adapt"
+    gh = "gh_wx_adapt"
+    store = _DummySceneStore(tmp_path / "scenes" / plot_id)
+    _write_local_scene(Path(store.base_dir), scene_id="S2A_LOCAL_WX_1", acq_iso="2026-06-10T10:30:00Z")
+
+    def _mock_stac(url: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "features": [
+                {
+                    "id": "S2A_LOCAL_WX_1",
+                    "collection": "sentinel-2-l2a",
+                    "properties": {"datetime": "2026-06-10T10:30:00Z", "eo:cloud_cover": 2.0},
+                }
+            ],
+            "links": [],
+        }
+
+    def _mock_era5(url: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "daily": {
+                "time": ["2026-06-01", "2026-06-05"],
+                "temperature_2m_max": [30.0, 32.5],
+                "temperature_2m_min": [17.0, 19.0],
+                "precipitation_sum": [0.0, 6.5],
+                "et0_fao_evapotranspiration": [4.4, 4.9],
+            }
+        }
+
+    wx_cache = tmp_path / "weather" / "era5_cache.json"
+    adapter = SatelliteCatalogueAcquisitionAdapter(
+        catalogue_client=CopernicusCDSECatalogueClient(http_post_fn=_mock_stac),
+        weather_client=OpenMeteoERA5RefreshClient(http_get_fn=_mock_era5),
+        default_polygon_geojson=_test_polygon(),
+        query_external_catalog=True,
+        start_date="2026-06-01",
+        end_date="2026-06-15",
+        default_refresh_weather=True,
+        weather_cache_path=wx_cache,
+    )
+
+    out = adapter.acquire_uncommitted_scenes(
+        plot_id=plot_id,
+        tenant_id="t_wx",
+        geometry_hash=gh,
+        scene_store=store,
+        committed_keys=set(),
+    )
+    assert out["external_catalogue_queried"] is True
+    assert out["external_catalogue_succeeded"] is True
+    assert out["weather_refreshed"] is True
+    assert out["weather_refresh_error"] is None
+    assert len(out["scenes"]) == 1
+    assert wx_cache.is_file()
+    saved_wx = json.loads(wx_cache.read_text(encoding="utf-8"))
+    # Strict +5d ERA5 causal available_at stamping verified!
+    assert saved_wx["daily_weather"]["2026-06-01"]["available_at"] == "2026-06-06T00:00:00Z"
+    assert saved_wx["daily_weather"]["2026-06-05"]["available_at"] == "2026-06-10T00:00:00Z"
+
+    # Graceful error handling: weather API failure MUST NOT fail scene discovery!
+    def _failing_era5(url: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        raise RuntimeError("open_meteo_timeout")
+
+    err_adapter = SatelliteCatalogueAcquisitionAdapter(
+        catalogue_client=CopernicusCDSECatalogueClient(http_post_fn=_mock_stac),
+        weather_client=OpenMeteoERA5RefreshClient(http_get_fn=_failing_era5),
+        default_polygon_geojson=_test_polygon(),
+        query_external_catalog=True,
+        start_date="2026-06-01",
+        end_date="2026-06-15",
+        default_refresh_weather=True,
+        weather_cache_path=tmp_path / "weather" / "should_not_exist.json",
+    )
+    err_out = err_adapter.acquire_uncommitted_scenes(
+        plot_id=plot_id,
+        tenant_id="t_wx",
+        geometry_hash=gh,
+        scene_store=store,
+        committed_keys=set(),
+    )
+    assert err_out["external_catalogue_succeeded"] is True
+    assert len(err_out["scenes"]) == 1
+    assert err_out["weather_refreshed"] is False
+    assert "open_meteo_timeout" in str(err_out["weather_refresh_error"])
+

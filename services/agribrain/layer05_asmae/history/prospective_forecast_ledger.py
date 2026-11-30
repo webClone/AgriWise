@@ -1713,6 +1713,7 @@ class ProspectiveForecastLedger:
         max_clock_skew_seconds: float = 300.0,
         server_now_override: Optional[datetime] = None,
         enforce_server_clock: Optional[bool] = None,
+        fencing_guard: Optional[Callable[[], Any]] = None,
     ) -> ProspectiveForecastIssuance:
         """Atomically persist an immutable V4 prospective forecast inside SQLite + JSONL + external anchor."""
         fid = str(forecast_id or "").strip()
@@ -1889,6 +1890,10 @@ class ProspectiveForecastLedger:
                     rec_sha = _sha256_payload(body)
                     issuance = ProspectiveForecastIssuance(**body, record_sha256=rec_sha)
                     canon = _canonical_json(issuance.to_dict())
+
+                    # V42-P1-03: Commit-boundary fencing guard inside BEGIN IMMEDIATE prior to INSERT
+                    if fencing_guard is not None:
+                        fencing_guard()
 
                     try:
                         conn.execute(
@@ -3503,14 +3508,23 @@ def project_score_with_issuance(
 
     explicit_cs = str(crop_season_id or "").strip()
     post_cs = str(crop_post.get("crop_season_id") or crop_post.get("cycle_id") or "").strip()
+
+    def _is_auth_cs_label(raw_label: str) -> bool:
+        clean = str(raw_label or "").strip()
+        if not clean:
+            return False
+        low = clean.lower()
+        return not (low.startswith("unverified") or low.startswith("unknown"))
+
     if explicit_cs:
         resolved_crop_season_id = explicit_cs
+        crop_season_authoritative = _is_auth_cs_label(explicit_cs)
     elif post_cs:
         resolved_crop_season_id = post_cs
-    elif crop_identity_verified:
-        resolved_crop_season_id = f"{crop_code}_{observed_year}"
+        crop_season_authoritative = bool(crop_identity_verified) and _is_auth_cs_label(post_cs)
     else:
         resolved_crop_season_id = f"unverified_crop_{observed_year}_Q{quarter_num}"
+        crop_season_authoritative = False
 
     bma_weights = dict(iss_dict.get("bma_weights") or {})
     channel = str(score_dict.get("channel") or "").strip()
@@ -3589,6 +3603,7 @@ def project_score_with_issuance(
         "crop_identity_verified": crop_identity_verified,
         "crop_code": crop_code,
         "crop_season_id": resolved_crop_season_id,
+        "crop_season_authoritative": crop_season_authoritative,
         "bma_weights": bma_weights,
         "raw_mean": raw_mean,
         "raw_sigma": raw_sigma,

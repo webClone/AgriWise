@@ -211,6 +211,26 @@ def _ensure_scheduler_schema(conn: sqlite3.Connection) -> None:
 
         CREATE INDEX IF NOT EXISTS idx_learning_lineage_scope_created
             ON learning_candidate_lineage(scope_hash, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS event_hypothesis_revisions (
+            scope_hash TEXT NOT NULL,
+            event_key TEXT NOT NULL,
+            cycle_id TEXT NOT NULL,
+            as_of_cutoff TEXT NOT NULL,
+            event_type TEXT,
+            epistemic_classification TEXT,
+            prior_top_hypothesis TEXT,
+            revised_top_hypothesis TEXT,
+            prior_confidence REAL,
+            revised_confidence REAL,
+            rewrites_historical_knowledge INTEGER NOT NULL DEFAULT 0,
+            recorded_at TEXT NOT NULL,
+            revision_json TEXT NOT NULL,
+            PRIMARY KEY (scope_hash, event_key, cycle_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_event_hyp_rev_scope_recorded
+            ON event_hypothesis_revisions(scope_hash, recorded_at DESC);
         """
     )
 
@@ -1017,6 +1037,229 @@ class AutonomousLifecycleScheduler:
         return results
 
     # ------------------------------------------------------------------
+    # Persistent event & hypothesis revision history (V4.3-G)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _coerce_float_or_none(val: Any) -> Optional[float]:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            f = float(val)
+            return f if f == f and abs(f) != float("inf") else None
+        except (TypeError, ValueError):
+            return None
+
+    def _persist_event_hypothesis_revisions_unlocked(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        scope_hash: str,
+        cycle_id: str,
+        intervention_report: Mapping[str, Any],
+        now_iso: str,
+    ) -> Dict[str, Any]:
+        raw_lifecycles = intervention_report.get("structured_event_lifecycles")
+        if not isinstance(raw_lifecycles, list):
+            raw_lifecycles = list(raw_lifecycles) if isinstance(raw_lifecycles, tuple) else []
+
+        recorded_keys: List[str] = []
+        default_cutoff = str(
+            intervention_report.get("effective_cutoff")
+            or intervention_report.get("knowledge_cutoff_K")
+            or now_iso
+        ).strip() or now_iso
+
+        for idx, lc in enumerate(raw_lifecycles):
+            if not isinstance(lc, Mapping):
+                continue
+            lc_dict = dict(lc)
+            s1 = lc_dict.get("stage_1_physical_change") if isinstance(lc_dict.get("stage_1_physical_change"), Mapping) else {}
+            s2 = lc_dict.get("stage_2_competing_hypotheses") if isinstance(lc_dict.get("stage_2_competing_hypotheses"), (list, tuple)) else ()
+            s5 = lc_dict.get("stage_5_hypothesis_revision") if isinstance(lc_dict.get("stage_5_hypothesis_revision"), Mapping) else {}
+            s6 = lc_dict.get("stage_6_transferable_learning_signals") if isinstance(lc_dict.get("stage_6_transferable_learning_signals"), Mapping) else {}
+
+            event_type = str(lc_dict.get("event_type") or s6.get("event_type") or "").strip() or None
+            event_ts = str(s1.get("timestamp") or s6.get("timestamp") or lc_dict.get("detected_at") or "").strip()
+            event_key = str(
+                lc_dict.get("event_key")
+                or lc_dict.get("event_id")
+                or s6.get("event_id")
+                or (f"{event_type or 'event'}:{event_ts}" if event_ts else f"event_{idx}")
+            ).strip()
+            if not event_key:
+                continue
+
+            as_of_cutoff = str(
+                s5.get("as_of_cutoff")
+                or s6.get("as_of_cutoff")
+                or lc_dict.get("as_of_cutoff")
+                or default_cutoff
+            ).strip() or default_cutoff
+
+            epistemic_cls = str(
+                lc_dict.get("epistemic_classification")
+                or lc_dict.get("event_category")
+                or s6.get("event_category")
+                or ""
+            ).strip() or None
+
+            prior_top_hyp: Optional[str] = None
+            prior_conf: Optional[float] = None
+            prior_list = s2 if s2 else (
+                s5.get("prior_hypotheses") if isinstance(s5.get("prior_hypotheses"), (list, tuple)) else ()
+            )
+            if prior_list and isinstance(prior_list[0], Mapping):
+                prior_top_hyp = str(prior_list[0].get("hypothesis") or "").strip() or None
+                prior_conf = self._coerce_float_or_none(prior_list[0].get("prior_plausibility"))
+            if prior_top_hyp is None and lc_dict.get("prior_top_hypothesis"):
+                prior_top_hyp = str(lc_dict.get("prior_top_hypothesis")).strip() or None
+            if prior_conf is None:
+                prior_conf = self._coerce_float_or_none(lc_dict.get("prior_confidence"))
+
+            revised_top_hyp: Optional[str] = None
+            revised_conf: Optional[float] = None
+            rev_list = s5.get("revised_hypotheses") if isinstance(s5.get("revised_hypotheses"), (list, tuple)) else ()
+            if rev_list and isinstance(rev_list[0], Mapping):
+                revised_top_hyp = str(rev_list[0].get("hypothesis") or "").strip() or None
+                revised_conf = self._coerce_float_or_none(rev_list[0].get("revised_plausibility"))
+            if revised_top_hyp is None:
+                revised_top_hyp = str(
+                    s6.get("top_hypothesis") or lc_dict.get("revised_top_hypothesis") or ""
+                ).strip() or None
+            if revised_conf is None:
+                revised_conf = self._coerce_float_or_none(
+                    s6.get("revised_confidence")
+                    if s6.get("revised_confidence") is not None
+                    else lc_dict.get("revised_confidence")
+                )
+
+            rewrites_flag = 1 if bool(
+                s5.get("rewrites_historical_knowledge", lc_dict.get("rewrites_historical_knowledge", False))
+            ) else 0
+
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO event_hypothesis_revisions (
+                    scope_hash, event_key, cycle_id, as_of_cutoff, event_type,
+                    epistemic_classification, prior_top_hypothesis, revised_top_hypothesis,
+                    prior_confidence, revised_confidence, rewrites_historical_knowledge,
+                    recorded_at, revision_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    scope_hash,
+                    event_key,
+                    cycle_id,
+                    as_of_cutoff,
+                    event_type,
+                    epistemic_cls,
+                    prior_top_hyp,
+                    revised_top_hyp,
+                    prior_conf,
+                    revised_conf,
+                    rewrites_flag,
+                    now_iso,
+                    _canonical_json(lc_dict),
+                ),
+            )
+            recorded_keys.append(event_key)
+
+        return {
+            "scope_hash": scope_hash,
+            "cycle_id": cycle_id,
+            "revisions_recorded": len(recorded_keys),
+            "event_keys": recorded_keys,
+        }
+
+    def get_event_hypothesis_history(
+        self,
+        scope_hash: str,
+        *,
+        event_key: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        """Return persisted append-only event/hypothesis revision history for a plot scope (V4.3-G)."""
+        with contextlib.closing(_open_scheduler_sqlite(self.db_path)) as conn:
+            _ensure_scheduler_schema(conn)
+            if event_key is not None and str(event_key).strip():
+                rows = conn.execute(
+                    """
+                    SELECT * FROM event_hypothesis_revisions
+                    WHERE scope_hash = ? AND event_key = ?
+                    ORDER BY recorded_at ASC, as_of_cutoff ASC, cycle_id ASC
+                    LIMIT ?
+                    """,
+                    (str(scope_hash).strip(), str(event_key).strip(), max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM event_hypothesis_revisions
+                    WHERE scope_hash = ?
+                    ORDER BY recorded_at ASC, as_of_cutoff ASC, event_key ASC, cycle_id ASC
+                    LIMIT ?
+                    """,
+                    (str(scope_hash).strip(), max(1, int(limit))),
+                ).fetchall()
+
+        results: List[Dict[str, Any]] = []
+        for row in rows:
+            revision_obj: Optional[Dict[str, Any]] = None
+            with contextlib.suppress(Exception):
+                parsed = json.loads(row["revision_json"] or "{}")
+                if isinstance(parsed, dict):
+                    revision_obj = parsed
+            results.append({
+                "scope_hash": row["scope_hash"],
+                "event_key": row["event_key"],
+                "cycle_id": row["cycle_id"],
+                "as_of_cutoff": row["as_of_cutoff"],
+                "event_type": row["event_type"],
+                "epistemic_classification": row["epistemic_classification"],
+                "prior_top_hypothesis": row["prior_top_hypothesis"],
+                "revised_top_hypothesis": row["revised_top_hypothesis"],
+                "prior_confidence": row["prior_confidence"],
+                "revised_confidence": row["revised_confidence"],
+                "rewrites_historical_knowledge": bool(row["rewrites_historical_knowledge"]),
+                "recorded_at": row["recorded_at"],
+                "revision": revision_obj,
+            })
+        return results
+
+    def record_event_hypothesis_revisions(
+        self,
+        *,
+        scope_hash: str,
+        cycle_id: str,
+        intervention_report: Mapping[str, Any],
+        lease: Optional[PlotLeaseHandle] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Atomically persist structured event/hypothesis revisions (fenced inside BEGIN IMMEDIATE if lease supplied)."""
+        now_dt = lease._effective_now(now_utc) if lease is not None else _utc_now(now_utc)
+        now_iso = now_dt.isoformat()
+        if lease is not None:
+            lease.assert_lease_valid(now_utc=now_dt)
+        with contextlib.closing(_open_scheduler_sqlite(self.db_path)) as conn:
+            _ensure_scheduler_schema(conn)
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                if lease is not None:
+                    self._verify_lease_row_unlocked(conn, lease, now_dt=now_dt)
+                res = self._persist_event_hypothesis_revisions_unlocked(
+                    conn,
+                    scope_hash=str(scope_hash),
+                    cycle_id=str(cycle_id),
+                    intervention_report=intervention_report,
+                    now_iso=now_iso,
+                )
+                conn.commit()
+                return res
+            except Exception:
+                conn.rollback()
+                raise
+
+    # ------------------------------------------------------------------
     # Crash recovery for interrupted RUNNING rows
     # ------------------------------------------------------------------
     def recover_interrupted_cycles(
@@ -1341,6 +1584,21 @@ class AutonomousLifecycleScheduler:
             ):
                 call_kwargs["previously_used_validation_obs_ids"] = self.get_consumed_validation_obs_ids(scope_hash)
 
+            fencing_guard = lease.assert_lease_valid
+            if "fencing_guard" not in call_kwargs and self._callable_accepts_kwarg(
+                run_cycle_fn, "fencing_guard"
+            ):
+                call_kwargs["fencing_guard"] = fencing_guard
+            if "fencing_generation" not in call_kwargs and self._callable_accepts_kwarg(
+                run_cycle_fn, "fencing_generation"
+            ):
+                call_kwargs["fencing_generation"] = fencing_gen
+
+            if "prior_event_history" not in call_kwargs and self._callable_accepts_kwarg(
+                run_cycle_fn, "prior_event_history"
+            ):
+                call_kwargs["prior_event_history"] = self.get_event_hypothesis_history(scope_hash)
+
             # Background lease renewal heartbeat daemon while lifecycle.run_cycle executes
             hb_stop = threading.Event()
             hb_renewals = 0
@@ -1391,6 +1649,7 @@ class AutonomousLifecycleScheduler:
                 receipt_json = _canonical_json(receipt)
 
                 learning_persist_meta: Optional[Dict[str, Any]] = None
+                event_persist_meta: Optional[Dict[str, Any]] = None
                 with contextlib.closing(_open_scheduler_sqlite(self.db_path)) as conn:
                     _ensure_scheduler_schema(conn)
                     conn.execute("BEGIN IMMEDIATE;")
@@ -1449,6 +1708,21 @@ class AutonomousLifecycleScheduler:
                                 learning_proposal=lp_raw,
                                 now_iso=finished_iso,
                             )
+                        ii_raw = receipt.get("intervention_intelligence")
+                        if not isinstance(ii_raw, Mapping) and isinstance(stages_map, Mapping):
+                            il_stage = stages_map.get("intelligence_and_learning")
+                            if isinstance(il_stage, Mapping) and isinstance(
+                                il_stage.get("intervention_intelligence"), Mapping
+                            ):
+                                ii_raw = il_stage.get("intervention_intelligence")
+                        if isinstance(ii_raw, Mapping) and ii_raw.get("structured_event_lifecycles"):
+                            event_persist_meta = self._persist_event_hypothesis_revisions_unlocked(
+                                conn,
+                                scope_hash=scope_hash,
+                                cycle_id=sched_cycle_id,
+                                intervention_report=ii_raw,
+                                now_iso=finished_iso,
+                            )
                         conn.commit()
                     except Exception:
                         conn.rollback()
@@ -1470,6 +1744,7 @@ class AutonomousLifecycleScheduler:
                     "consecutive_failures": 0,
                     "lock_stale_recovered": bool(lease.get("stale_recovered")),
                     "learning_persistence": learning_persist_meta,
+                    "event_hypothesis_persistence": event_persist_meta,
                     "receipt": receipt,
                 }
             except LeaseLostError:
@@ -1720,6 +1995,7 @@ class AutonomousLifecycleScheduler:
             lease_rows = conn.execute("SELECT * FROM plot_leases ORDER BY scope_hash ASC").fetchall()
             val_rows = conn.execute("SELECT scope_hash, COUNT(*) AS cnt FROM learning_validation_consumption GROUP BY scope_hash").fetchall()
             lin_rows = conn.execute("SELECT scope_hash, COUNT(*) AS cnt FROM learning_candidate_lineage GROUP BY scope_hash").fetchall()
+            ev_rev_rows = conn.execute("SELECT scope_hash, COUNT(*) AS cnt FROM event_hypothesis_revisions GROUP BY scope_hash").fetchall()
 
         filter_active = bool(plot_where)
         leases_info: List[Dict[str, Any]] = []
@@ -1760,6 +2036,11 @@ class AutonomousLifecycleScheduler:
             for r in lin_rows
             if not filter_active or str(r["scope_hash"]) in matched_scopes
         )
+        event_hypothesis_revision_count = sum(
+            int(r["cnt"])
+            for r in ev_rev_rows
+            if not filter_active or str(r["scope_hash"]) in matched_scopes
+        )
 
         active_locks: List[Dict[str, Any]] = []
         stale_locks: List[Dict[str, Any]] = []
@@ -1794,6 +2075,7 @@ class AutonomousLifecycleScheduler:
             "leases": leases_info,
             "consumed_validation_observation_count": consumed_val_count,
             "learning_lineage_count": lineage_count,
+            "event_hypothesis_revision_count": event_hypothesis_revision_count,
             "cycle_status_counts": status_counts,
             "running_count": status_counts["RUNNING"],
             "completed_count": status_counts["COMPLETED"],

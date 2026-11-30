@@ -499,12 +499,18 @@ def load_canonical_plot_domain_context(
                         or (active_cycle or {}).get("declared_at")
                         or getattr(domain_chronology.identity, "crop_declared_at", None)
                     )
+                    active_cycle_id = str(
+                        (active_cycle or {}).get("cycle_id")
+                        or (active_cycle or {}).get("crop_season_id")
+                        or ""
+                    ).strip()
                     crop_context = {
                         **base_crop,
                         "crop": verified_crop,
                         "crop_type": verified_crop,
                         "crop_identity_verified": True,
                         "crop_confirmed_at": crop_confirmed_at,
+                        **({"crop_season_id": active_cycle_id} if active_cycle_id else {}),
                     }
                 for m_rec in getattr(domain_chronology, "management_records", ()) or ():
                     m_dict = m_rec.to_dict() if hasattr(m_rec, "to_dict") else dict(m_rec)
@@ -598,6 +604,7 @@ class CanonicalForecastIssuanceService:
         enforce_weather_publication_lag: bool = True,
         forecast_id_prefix: str = "canon",
         skip_reconstruct_if_fresh: bool = False,
+        fencing_guard: Optional[Callable[[], Any]] = None,
     ) -> Dict[str, Any]:
         """Load canonical scoped context, run strict-causal reconstruction, and record V4 issuances."""
         p_id = str(plot_id or "").strip()
@@ -679,6 +686,10 @@ class CanonicalForecastIssuanceService:
         crop_post_payload = dict(q_out.get("crop_context_as_of") or {})
         if canon_ctx.get("crop_confirmed_at") and not crop_post_payload.get("crop_confirmed_at"):
             crop_post_payload["crop_confirmed_at"] = canon_ctx["crop_confirmed_at"]
+        if isinstance(eff_crop, Mapping):
+            eff_cs_id = str(eff_crop.get("crop_season_id") or eff_crop.get("cycle_id") or "").strip()
+            if eff_cs_id and not crop_post_payload.get("crop_season_id"):
+                crop_post_payload["crop_season_id"] = eff_cs_id
 
         for fc_entry in q_out.get("causal_forecasts") or []:
             h_days = int(fc_entry.get("horizon_days") or 0)
@@ -724,6 +735,7 @@ class CanonicalForecastIssuanceService:
                     allow_historical_backtest=False,
                     enforce_server_clock=True,
                     server_now_override=issue_dt,
+                    fencing_guard=fencing_guard,
                 )
                 issued_ids.append(fid)
             except ImmutableIssuanceError:
@@ -868,6 +880,7 @@ class ProspectiveObservationScoringPipeline:
         polygon_geojson: Optional[Dict[str, Any]] = None,
         namespace: str = "default",
         scene_store: Any = None,
+        fencing_guard: Optional[Callable[[], Any]] = None,
     ) -> Dict[str, Any]:
         """Single canonical physical observation qualification, atomic raster binding, and worldline commit (V4-P1-02)."""
         forbidden_caller_keys = {"y_obs", "forged_y_obs", "obs_committed_at", "committed_at"}
@@ -1068,6 +1081,9 @@ class ProspectiveObservationScoringPipeline:
                 state_schema_version="observation_qualified_v1",
                 observation_or_valid_time=acq_iso,
             )
+            # V42-P1-03: Commit-boundary fencing guard immediately before worldline commit
+            if fencing_guard is not None:
+                fencing_guard()
             committed_event = self.worldline.commit_proposal(
                 plot_id=p_id,
                 proposal=proposal,
@@ -1099,6 +1115,7 @@ class ProspectiveObservationScoringPipeline:
         polygon_geojson: Optional[Dict[str, Any]] = None,
         namespace: str = "default",
         scene_store: Any = None,
+        fencing_guard: Optional[Callable[[], Any]] = None,
     ) -> Dict[str, Any]:
         """Delegate verified observation admission to the single canonical admit_verified_scene_to_worldline path."""
         return self.admit_verified_scene_to_worldline(
@@ -1109,6 +1126,7 @@ class ProspectiveObservationScoringPipeline:
             polygon_geojson=polygon_geojson,
             namespace=namespace,
             scene_store=scene_store,
+            fencing_guard=fencing_guard,
         )
 
     def ingest_and_score_observation(
@@ -1138,6 +1156,7 @@ class ProspectiveObservationScoringPipeline:
         crop_confirmed_at: Optional[str] = None,
         strict_weather_availability: bool = True,
         enforce_weather_publication_lag: bool = True,
+        fencing_guard: Optional[Callable[[], Any]] = None,
         **extra_kwargs: Any,
     ) -> Dict[str, Any]:
         """Authoritatively ingest/verify a physical observation, score matching forecasts, and update qualification."""
@@ -1189,6 +1208,7 @@ class ProspectiveObservationScoringPipeline:
                 polygon_geojson=polygon_geojson,
                 namespace=namespace,
                 scene_store=eff_scene_store,
+                fencing_guard=fencing_guard,
             )
             already_committed = bool(admitted["already_committed"])
             committed_event = admitted["committed_event"]
@@ -1268,6 +1288,7 @@ class ProspectiveObservationScoringPipeline:
             forecast_horizons_days=forecast_horizons_days,
             strict_weather_availability=strict_weather_availability,
             enforce_weather_publication_lag=enforce_weather_publication_lag,
+            fencing_guard=fencing_guard,
         )
 
         qualification = self.evaluate_continuous_qualification(
@@ -1317,6 +1338,7 @@ class ProspectiveObservationScoringPipeline:
         enforce_weather_publication_lag: bool = True,
         forecast_id_prefix: str = "canon",
         skip_reconstruct_if_fresh: bool = False,
+        fencing_guard: Optional[Callable[[], Any]] = None,
     ) -> Dict[str, Any]:
         """Delegate live prospective forecast issuance to CanonicalForecastIssuanceService (P2-02 / V4-P1-03)."""
         eff_recon = reconstructor or self.reconstructor
@@ -1348,6 +1370,7 @@ class ProspectiveObservationScoringPipeline:
             enforce_weather_publication_lag=enforce_weather_publication_lag,
             forecast_id_prefix=forecast_id_prefix,
             skip_reconstruct_if_fresh=skip_reconstruct_if_fresh,
+            fencing_guard=fencing_guard,
         )
 
     def reconcile_plot_prospective_scores(
@@ -1373,6 +1396,7 @@ class ProspectiveObservationScoringPipeline:
         forecast_horizons_days: Sequence[int] = (7, 14, 30),
         strict_weather_availability: bool = True,
         enforce_weather_publication_lag: bool = True,
+        fencing_guard: Optional[Callable[[], Any]] = None,
     ) -> Dict[str, Any]:
         """Idempotently match & score pending forecasts in the 4-part scope, optionally issuing the next cycle."""
         p_id = str(plot_id or "").strip()
@@ -1421,6 +1445,7 @@ class ProspectiveObservationScoringPipeline:
                 reconstructor=reconstructor,
                 strict_weather_availability=strict_weather_availability,
                 enforce_weather_publication_lag=enforce_weather_publication_lag,
+                fencing_guard=fencing_guard,
             )
             next_cycle_ids = list(issue_out.get("issued_forecast_ids") or [])
 
@@ -1714,20 +1739,25 @@ class ProspectiveObservationScoringPipeline:
                     if eff_knowledge_cutoff is not None and cc_utc > eff_knowledge_cutoff:
                         iss_crop_after_cutoff = True
 
-            # V4.2 Section 9: Track verified crop-season identity independently of calendar quarters
-            crop_code = "unknown"
-            for c_key in ("crop_code", "crop", "crop_type", "resolved_crop_code"):
-                raw_c = str(crop_post.get(c_key) or "").strip()
-                if raw_c:
-                    crop_code = raw_c
-                    break
-            if iss_crop_verified and not iss_crop_after_cutoff:
-                explicit_cs = str(
-                    crop_post.get("crop_season_id")
-                    or crop_post.get("cycle_id")
-                    or ""
-                ).strip()
-                cs_label = explicit_cs if explicit_cs else f"{crop_code}_{obs_dt_utc.year}"
+            # V42-P1-06: Track ONLY explicit authoritative verified crop-cycle IDs (NEVER fabricate crop_code_year!)
+            explicit_cs = str(
+                crop_post.get("crop_season_id")
+                or crop_post.get("cycle_id")
+                or ""
+            ).strip()
+            explicit_cs_low = explicit_cs.lower()
+            is_authoritative_cs = bool(
+                explicit_cs
+                and not explicit_cs_low.startswith("unverified")
+                and not explicit_cs_low.startswith("unknown")
+            )
+            eff_iss_crop_verified = (
+                bool(crop_identity_verified)
+                if crop_identity_verified is not None
+                else iss_crop_verified
+            )
+            if eff_iss_crop_verified and not iss_crop_after_cutoff and is_authoritative_cs:
+                cs_label = explicit_cs
                 verified_crop_season_tags.add(cs_label)
             else:
                 cs_label = f"unverified_crop_{obs_dt_utc.year}_Q{q_num}"
@@ -1852,7 +1882,7 @@ class ProspectiveObservationScoringPipeline:
         deep_horizon_buckets = [b for b, cnt in horizons_with_unique_observations.items() if cnt >= 5]
         distinct_calendar_quarters_evaluated = len(season_tags)
         distinct_verified_crop_seasons_evaluated = len(verified_crop_season_tags)
-        distinct_seasons_evaluated = distinct_calendar_quarters_evaluated
+        distinct_seasons_evaluated = distinct_verified_crop_seasons_evaluated
         distinct_plots_evaluated = len(distinct_plot_ids)
 
         block_reasons: List[str] = []
@@ -1883,9 +1913,9 @@ class ProspectiveObservationScoringPipeline:
             block_reasons.append(f"coverage_1sigma_outside_0.50_0.90:{coverage_1sigma}")
         if coverage_2sigma is None or coverage_2sigma < 0.80:
             block_reasons.append(f"coverage_2sigma_below_0.80:{coverage_2sigma}")
-        if distinct_seasons_evaluated < 2:
+        if distinct_verified_crop_seasons_evaluated < 2:
             block_reasons.append(
-                f"insufficient_seasonal_diversity:{distinct_seasons_evaluated}<2_seasons"
+                f"insufficient_verified_crop_seasons:{distinct_verified_crop_seasons_evaluated}<2_verified_crop_cycles"
             )
         if not crop_verified_bool:
             if crop_confirmed_after_cutoff:
@@ -1912,10 +1942,10 @@ class ProspectiveObservationScoringPipeline:
             or coverage_2sigma < 0.80
         ):
             qualification_status = "HOLD_MISCALIBRATED_UNCERTAINTY"
-        elif distinct_seasons_evaluated < 2:
-            qualification_status = "HOLD_INSUFFICIENT_SEASONAL_DIVERSITY"
         elif not crop_verified_bool:
             qualification_status = "HOLD_UNVERIFIED_CROP_IDENTITY"
+        elif distinct_verified_crop_seasons_evaluated < 2:
+            qualification_status = "HOLD_INSUFFICIENT_SEASONAL_DIVERSITY"
         else:
             qualification_status = "HOLD_QUALIFICATION_GATES_UNMET"
 
@@ -1955,7 +1985,8 @@ class ProspectiveObservationScoringPipeline:
             "coverage_1sigma": coverage_1sigma,
             "coverage_2sigma": coverage_2sigma,
             "distinct_seasons_evaluated": distinct_seasons_evaluated,
-            "seasons_evaluated": sorted(season_tags),
+            "seasons_evaluated": sorted(verified_crop_season_tags),
+            "seasonal_qualification_basis": "verified_crop_cycles_only",
             "distinct_calendar_quarters_evaluated": distinct_calendar_quarters_evaluated,
             "calendar_quarters_evaluated": sorted(season_tags),
             "distinct_verified_crop_seasons_evaluated": distinct_verified_crop_seasons_evaluated,

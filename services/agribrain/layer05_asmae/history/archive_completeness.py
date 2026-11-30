@@ -21,10 +21,14 @@ Provides:
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import inspect
 import json
 import math
+import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -555,6 +559,268 @@ class CopernicusCDSECatalogueClient:
                 "error": f"{type(exc).__name__}: {exc}",
             }
 
+    def search_plot_archive_exhaustive_partitioned(
+        self,
+        polygon_geojson: Any,
+        *,
+        start_date: str = DEFAULT_ARCHIVE_START_DATE,
+        end_date: Optional[str] = None,
+        collections: Optional[Sequence[str]] = None,
+        partition_days: int = 365,
+        min_subdivision_days: int = 30,
+        max_pages_per_partition: int = 10,
+        page_limit: int = 100,
+    ) -> Dict[str, Any]:
+        """Exhaustively query CDSE STAC across contiguous temporal partitions, bisecting truncated windows (V42-P1-01)."""
+        start_d = _parse_iso_date(start_date) or date.fromisoformat(DEFAULT_ARCHIVE_START_DATE)
+        end_d = _parse_iso_date(end_date) if end_date is not None else datetime.now(timezone.utc).date()
+        if end_d is None:
+            end_d = datetime.now(timezone.utc).date()
+        start_str = start_d.isoformat()
+        end_str = end_d.isoformat()
+        eff_collections = tuple(collections) if collections is not None else self.collections
+        eff_partition_days = max(1, int(partition_days))
+        eff_min_sub = max(1, int(min_subdivision_days))
+        eff_max_pages = max(1, int(max_pages_per_partition))
+        eff_page_limit = max(1, int(page_limit))
+
+        bbox: Optional[List[float]] = None
+        try:
+            bbox = extract_geojson_bbox(polygon_geojson)
+            if end_d < start_d:
+                raise ValueError(f"end_date ({end_str}) precedes start_date ({start_str})")
+        except Exception as exc:
+            err_payload: Dict[str, Any] = {
+                "queried": True,
+                "query_succeeded": False,
+                "provider": self.provider,
+                "start_date": start_str,
+                "end_date": end_str,
+                "bbox": bbox,
+                "collections": list(eff_collections),
+                "partition_days": eff_partition_days,
+                "min_subdivision_days": eff_min_sub,
+                "max_pages_per_partition": eff_max_pages,
+                "page_limit": eff_page_limit,
+                "partitions_queried": 0,
+                "pages_fetched": 0,
+                "truncated_by_max_pages": False,
+                "pagination_complete": False,
+                "verified_covered_windows": [],
+                "incomplete_windows": [{"start_date": start_str, "end_date": end_str, "reason": "invalid_query"}],
+                "items": [],
+                "unique_item_count": 0,
+                "by_sensor_by_year": {},
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            err_payload["manifest_sha256"] = _manifest_sha256(err_payload)
+            return err_payload
+
+        items_by_pair: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        seen_scene_ids: Set[str] = set()
+        verified_covered_windows: List[Dict[str, Any]] = []
+        incomplete_windows: List[Dict[str, Any]] = []
+        partition_errors: List[str] = []
+        total_pages_fetched = 0
+        partitions_queried = 0
+
+        def _register_item(item: Mapping[str, Any]) -> None:
+            k_sid = _canonical_scene_key(item.get("scene_id"))
+            k_pid = _canonical_scene_key(item.get("provider_product_id"))
+            if not k_sid and not k_pid:
+                return
+            pair = (k_sid, k_pid)
+            if pair in items_by_pair or (k_sid and k_sid in seen_scene_ids):
+                return
+            items_by_pair[pair] = dict(item)
+            if k_sid:
+                seen_scene_ids.add(k_sid)
+
+        def _query_window(w_start: date, w_end: date) -> None:
+            nonlocal total_pages_fetched, partitions_queried
+            res = self.search_plot_archive(
+                polygon_geojson,
+                start_date=w_start.isoformat(),
+                end_date=w_end.isoformat(),
+                collections=eff_collections,
+                max_pages=eff_max_pages,
+                page_limit=eff_page_limit,
+            )
+            partitions_queried += 1
+            total_pages_fetched += int(res.get("pages_fetched") or 0)
+
+            for it in res.get("items") or ():
+                if isinstance(it, Mapping):
+                    _register_item(it)
+
+            if not bool(res.get("query_succeeded", False)):
+                err_txt = str(res.get("error") or "partition_query_failed")
+                partition_errors.append(f"[{w_start.isoformat()}..{w_end.isoformat()}] {err_txt}")
+                incomplete_windows.append({
+                    "start_date": w_start.isoformat(),
+                    "end_date": w_end.isoformat(),
+                    "reason": "query_failed",
+                    "error": err_txt,
+                    "pages_fetched": int(res.get("pages_fetched") or 0),
+                })
+                return
+
+            if not bool(res.get("truncated_by_max_pages", False)):
+                verified_covered_windows.append({
+                    "start_date": w_start.isoformat(),
+                    "end_date": w_end.isoformat(),
+                    "pages_fetched": int(res.get("pages_fetched") or 0),
+                    "item_count": len(res.get("items") or ()),
+                })
+                return
+
+            span_days = (w_end - w_start).days + 1
+            if span_days > eff_min_sub and w_start < w_end:
+                mid = w_start + timedelta(days=(w_end - w_start).days // 2)
+                _query_window(w_start, mid)
+                _query_window(mid + timedelta(days=1), w_end)
+            else:
+                incomplete_windows.append({
+                    "start_date": w_start.isoformat(),
+                    "end_date": w_end.isoformat(),
+                    "reason": "truncated_at_min_subdivision_days",
+                    "pages_fetched": int(res.get("pages_fetched") or 0),
+                })
+
+        cur = start_d
+        while cur <= end_d:
+            part_end = min(end_d, cur + timedelta(days=eff_partition_days - 1))
+            _query_window(cur, part_end)
+            cur = part_end + timedelta(days=1)
+
+        items = sorted(
+            items_by_pair.values(),
+            key=lambda rec: (
+                str(rec.get("acquisition_datetime") or ""),
+                str(rec.get("scene_id") or ""),
+                str(rec.get("provider_product_id") or ""),
+            ),
+        )
+        verified_covered_windows.sort(key=lambda w: (w["start_date"], w["end_date"]))
+        incomplete_windows.sort(key=lambda w: (w["start_date"], w["end_date"]))
+
+        by_sensor_by_year: Dict[str, Dict[str, int]] = {
+            str(yr): {"sentinel2": 0, "sentinel1": 0, "total": 0}
+            for yr in range(start_d.year, end_d.year + 1)
+        }
+        for it in items:
+            d_acq = _parse_iso_date(it.get("acquisition_datetime"))
+            if d_acq is None:
+                continue
+            yk = str(d_acq.year)
+            bucket = by_sensor_by_year.setdefault(yk, {"sentinel2": 0, "sentinel1": 0, "total": 0})
+            sens = str(it.get("sensor") or "unknown")
+            bucket[sens] = int(bucket.get(sens, 0)) + 1
+            bucket["total"] = int(bucket.get("total", 0)) + 1
+
+        query_succeeded = len(partition_errors) == 0
+        truncated = len(incomplete_windows) > 0
+        pagination_complete = (len(incomplete_windows) == 0) and query_succeeded
+
+        manifest: Dict[str, Any] = {
+            "queried": True,
+            "query_succeeded": query_succeeded,
+            "provider": self.provider,
+            "start_date": start_str,
+            "end_date": end_str,
+            "bbox": bbox,
+            "collections": list(eff_collections),
+            "partition_days": eff_partition_days,
+            "min_subdivision_days": eff_min_sub,
+            "max_pages_per_partition": eff_max_pages,
+            "page_limit": eff_page_limit,
+            "partitions_queried": partitions_queried,
+            "pages_fetched": total_pages_fetched,
+            "truncated_by_max_pages": truncated,
+            "pagination_complete": pagination_complete,
+            "verified_covered_windows": verified_covered_windows,
+            "incomplete_windows": incomplete_windows,
+            "items": items,
+            "unique_item_count": len(items),
+            "by_sensor_by_year": by_sensor_by_year,
+            "error": "; ".join(partition_errors) if partition_errors else None,
+        }
+        manifest["manifest_sha256"] = _manifest_sha256(manifest)
+        return manifest
+
+
+def _manifest_sha256(payload: Mapping[str, Any]) -> str:
+    body = {k: v for k, v in payload.items() if k != "manifest_sha256"}
+    canon = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str, ensure_ascii=True)
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
+
+
+def _union_intervals_cover(windows: Sequence[Mapping[str, Any]], lo_d: date, hi_d: date) -> bool:
+    """Return True iff [lo_d, hi_d] is completely covered by the merged union of date windows."""
+    intervals: List[Tuple[date, date]] = []
+    for w in windows or ():
+        if isinstance(w, Mapping):
+            ws = _parse_iso_date(w.get("start_date"))
+            we = _parse_iso_date(w.get("end_date"))
+        elif isinstance(w, (list, tuple)) and len(w) >= 2:
+            ws = _parse_iso_date(w[0])
+            we = _parse_iso_date(w[1])
+        else:
+            continue
+        if ws is not None and we is not None and ws <= we:
+            intervals.append((ws, we))
+    if not intervals:
+        return False
+    intervals.sort(key=lambda pair: (pair[0], pair[1]))
+    merged: List[Tuple[date, date]] = [intervals[0]]
+    for ws, we in intervals[1:]:
+        cur_s, cur_e = merged[-1]
+        if ws <= cur_e + timedelta(days=1):
+            merged[-1] = (cur_s, max(cur_e, we))
+        else:
+            merged.append((ws, we))
+    return any(ms <= lo_d and me >= hi_d for ms, me in merged)
+
+
+def save_catalogue_manifest(manifest_path: Path, payload: Mapping[str, Any]) -> Path:
+    """Atomically persist a verified catalogue manifest JSON file with deterministic SHA-256 digest."""
+    out_path = Path(manifest_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    to_write = dict(payload)
+    if not to_write.get("manifest_sha256"):
+        to_write["manifest_sha256"] = _manifest_sha256(to_write)
+    text = json.dumps(to_write, indent=2, sort_keys=True, default=str, ensure_ascii=True) + "\n"
+    tmp = out_path.with_name(f".{out_path.name}.tmp.{os.getpid()}.{time.time_ns()}")
+    with tmp.open("w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    last_exc: Optional[Exception] = None
+    for attempt in range(12):
+        try:
+            os.replace(tmp, out_path)
+            return out_path
+        except PermissionError as exc:
+            last_exc = exc
+            time.sleep(0.01 * (attempt + 1))
+    with contextlib.suppress(OSError):
+        tmp.unlink(missing_ok=True)
+    if last_exc is not None:
+        raise last_exc
+    return out_path
+
+
+def load_catalogue_manifest(manifest_path: Path) -> Optional[Dict[str, Any]]:
+    """Load a persisted catalogue manifest JSON file, returning None if absent or malformed."""
+    path = Path(manifest_path)
+    if not path.is_file():
+        return None
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
 
 # ---------------------------------------------------------------------------
 # 2. Open-Meteo ERA5 Daily Weather Refresh Client (Strict +5d Causal Lag)
@@ -964,14 +1230,17 @@ def reconcile_historical_archive_completeness(
     # Catalog metadata
     catalog_queried = False
     catalog_succeeded = False
+    catalog_truncated = False
     catalog_error: Optional[str] = None
     catalog_start_d: Optional[date] = None
     catalog_end_d: Optional[date] = None
     catalog_items: List[Mapping[str, Any]] = []
+    verified_covered_windows: List[Dict[str, str]] = []
 
     if isinstance(provider_catalog_result, Mapping):
         catalog_queried = bool(provider_catalog_result.get("queried", False))
         catalog_succeeded = bool(provider_catalog_result.get("query_succeeded", False))
+        catalog_truncated = bool(provider_catalog_result.get("truncated_by_max_pages", False))
         err_val = provider_catalog_result.get("error")
         catalog_error = str(err_val) if err_val is not None else None
         catalog_start_d = _parse_iso_date(provider_catalog_result.get("start_date"))
@@ -979,6 +1248,25 @@ def reconcile_historical_archive_completeness(
         raw_items = provider_catalog_result.get("items") or []
         if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes)):
             catalog_items = [it for it in raw_items if isinstance(it, Mapping)]
+        raw_vcw = provider_catalog_result.get("verified_covered_windows") or []
+        if isinstance(raw_vcw, Sequence) and not isinstance(raw_vcw, (str, bytes)):
+            for w in raw_vcw:
+                if isinstance(w, Mapping):
+                    ws = _parse_iso_date(w.get("start_date"))
+                    we = _parse_iso_date(w.get("end_date"))
+                    if ws is not None and we is not None and ws <= we:
+                        verified_covered_windows.append({
+                            "start_date": ws.isoformat(),
+                            "end_date": we.isoformat(),
+                        })
+                elif isinstance(w, (list, tuple)) and len(w) >= 2:
+                    ws = _parse_iso_date(w[0])
+                    we = _parse_iso_date(w[1])
+                    if ws is not None and we is not None and ws <= we:
+                        verified_covered_windows.append({
+                            "start_date": ws.isoformat(),
+                            "end_date": we.isoformat(),
+                        })
 
     # 1. Deduplicate and classify every scene by precedence:
     #    available_and_assimilated > available_but_rejected > downloaded_but_not_processed > available_but_not_downloaded
@@ -1100,6 +1388,10 @@ def reconcile_historical_archive_completeness(
     def _catalog_covers_interval(lo_d: date, hi_d: date) -> bool:
         if not (catalog_queried and catalog_succeeded):
             return False
+        if verified_covered_windows:
+            return _union_intervals_cover(verified_covered_windows, lo_d, hi_d)
+        if catalog_truncated:
+            return False
         if catalog_start_d is not None and catalog_start_d > lo_d:
             return False
         if catalog_end_d is not None and catalog_end_d < hi_d:
@@ -1147,6 +1439,7 @@ def reconcile_historical_archive_completeness(
             "classification": classification,
             "archive_status": archive_status,
             "provider_catalog_verified": cat_verified,
+            "catalog_truncated": bool(catalog_truncated),
             "counts_in_gap": {
                 ARCHIVE_STATUS_DOWNLOADED_BUT_NOT_PROCESSED: n_not_processed,
                 ARCHIVE_STATUS_AVAILABLE_BUT_NOT_DOWNLOADED: n_not_downloaded,
@@ -1168,10 +1461,11 @@ def reconcile_historical_archive_completeness(
         + status_counts[ARCHIVE_STATUS_DOWNLOADED_BUT_NOT_PROCESSED]
     )
 
-    # 4. Per-year coverage matrix from 2015 through target_end_year
+    # 4. Per-year coverage matrix & sensor-by-year breakdown from 2015 through target_end_year
     first_year = min(2015, start_d.year)
     last_year = max(first_year, end_d.year)
     annual_coverage: Dict[str, Dict[str, Any]] = {}
+    by_sensor_by_year: Dict[str, Dict[str, Dict[str, int]]] = {}
 
     for yr in range(first_year, last_year + 1):
         yr_start = date(yr, 1, 1)
@@ -1186,6 +1480,46 @@ def reconcile_historical_archive_completeness(
             if date.fromisoformat(g["gap_start_date"]) <= yr_end
             and date.fromisoformat(g["gap_end_date"]) >= yr_start
         ]
+        sensor_counts: Dict[str, Dict[str, int]] = {
+            "sentinel2": {
+                "assimilated": 0,
+                "provider_backlog": 0,
+                "downloaded_not_processed": 0,
+                "rejected": 0,
+                "total": 0,
+            },
+            "sentinel1": {
+                "assimilated": 0,
+                "provider_backlog": 0,
+                "downloaded_not_processed": 0,
+                "rejected": 0,
+                "total": 0,
+            },
+        }
+        for r in yr_obs:
+            sens = str(r.get("sensor") or "unknown")
+            bucket = sensor_counts.setdefault(
+                sens,
+                {
+                    "assimilated": 0,
+                    "provider_backlog": 0,
+                    "downloaded_not_processed": 0,
+                    "rejected": 0,
+                    "total": 0,
+                },
+            )
+            st = r["status"]
+            if st == ARCHIVE_STATUS_AVAILABLE_AND_ASSIMILATED:
+                bucket["assimilated"] += 1
+            elif st == ARCHIVE_STATUS_AVAILABLE_BUT_NOT_DOWNLOADED:
+                bucket["provider_backlog"] += 1
+            elif st == ARCHIVE_STATUS_DOWNLOADED_BUT_NOT_PROCESSED:
+                bucket["downloaded_not_processed"] += 1
+            elif st == ARCHIVE_STATUS_AVAILABLE_BUT_REJECTED:
+                bucket["rejected"] += 1
+            bucket["total"] += 1
+        by_sensor_by_year[str(yr)] = sensor_counts
+
         annual_coverage[str(yr)] = {
             "year": yr,
             "assimilated_count": len(yr_assim),
@@ -1217,10 +1551,14 @@ def reconcile_historical_archive_completeness(
         "provider_catalog_queried": catalog_queried,
         "provider_catalog_succeeded": catalog_succeeded,
         "provider_catalog_error": catalog_error,
+        "catalog_truncated": bool(catalog_truncated),
+        "pagination_complete": bool(catalog_queried and catalog_succeeded and not catalog_truncated),
+        "verified_covered_windows": verified_covered_windows,
         "status_counts": status_counts,
         "gap_diagnostics": gap_diagnostics,
         "longest_observation_gap_days": int(longest_gap_days),
         "annual_coverage": annual_coverage,
+        "by_sensor_by_year": by_sensor_by_year,
         "earliest_assimilated_date": earliest_assimilated_date,
         "latest_assimilated_date": latest_assimilated_date,
         "covers_2015_baseline": covers_2015_baseline,
@@ -1357,6 +1695,8 @@ class SatelliteCatalogueAcquisitionAdapter:
         download_fn: Optional[Callable[[Mapping[str, Any], Path], Any]] = None,
         start_date: str = DEFAULT_ARCHIVE_START_DATE,
         end_date: Optional[str] = None,
+        default_refresh_weather: bool = True,
+        weather_cache_path: Optional[Path] = None,
     ) -> None:
         self.catalogue_client = catalogue_client or CopernicusCDSECatalogueClient()
         self.weather_client = weather_client or OpenMeteoERA5RefreshClient()
@@ -1365,6 +1705,8 @@ class SatelliteCatalogueAcquisitionAdapter:
         self.download_fn = download_fn
         self.default_start_date = start_date
         self.default_end_date = end_date
+        self._default_refresh_weather = bool(default_refresh_weather)
+        self.weather_cache_path: Optional[Path] = Path(weather_cache_path) if weather_cache_path is not None else None
 
         # Protocol-required truthful operational state flags
         self.acquisition_mode: str = "local_scene_store_scan"
@@ -1372,6 +1714,7 @@ class SatelliteCatalogueAcquisitionAdapter:
         self.external_catalogue_succeeded: bool = False
         self.external_satellite_download_performed: bool = False
         self.weather_refreshed: bool = False
+        self.weather_refresh_error: Optional[str] = None
 
     def acquire_uncommitted_scenes(
         self,
@@ -1407,7 +1750,8 @@ class SatelliteCatalogueAcquisitionAdapter:
                 end_date=self.default_end_date,
                 query_external_catalog=True,
                 download_fn=self.download_fn,
-                refresh_weather=False,
+                refresh_weather=self._default_refresh_weather,
+                weather_cache_path=self.weather_cache_path,
             )
             return {
                 "acquisition_mode": res["acquisition_mode"],
@@ -1415,6 +1759,8 @@ class SatelliteCatalogueAcquisitionAdapter:
                 "external_catalogue_succeeded": res["external_catalogue_succeeded"],
                 "external_satellite_download_performed": res["external_satellite_download_performed"],
                 "weather_refreshed": res["weather_refreshed"],
+                "weather_refresh_error": res.get("weather_refresh_error"),
+                "weather_refresh_result": res.get("weather_refresh_result"),
                 "scanned_dir": res["scanned_dir"],
                 "scenes": res["scenes"],
                 "archive_completeness": res["archive_completeness"],
@@ -1431,12 +1777,14 @@ class SatelliteCatalogueAcquisitionAdapter:
         self.external_catalogue_succeeded = False
         self.external_satellite_download_performed = False
         self.weather_refreshed = False
+        self.weather_refresh_error = None
         return {
             "acquisition_mode": self.acquisition_mode,
             "external_catalogue_queried": False,
             "external_catalogue_succeeded": False,
             "external_satellite_download_performed": False,
             "weather_refreshed": False,
+            "weather_refresh_error": None,
             "scanned_dir": str(plot_dir) if plot_dir is not None else None,
             "scenes": discoverable,
         }
@@ -1572,24 +1920,43 @@ class SatelliteCatalogueAcquisitionAdapter:
                     committed_keys=committed_keys,
                 )
 
-        # 3. Optional Open-Meteo ERA5 weather refresh with +5d causal available_at
+        # 3. Optional Open-Meteo ERA5 weather refresh with +5d causal available_at (non-fatal on error)
         weather_refresh_result: Optional[Dict[str, Any]] = None
         weather_refreshed = False
+        weather_refresh_error: Optional[str] = None
         if refresh_weather:
-            if weather_cache_path is not None:
-                weather_refresh_result = self.weather_client.refresh_weather_cache(
-                    polygon_geojson,
-                    weather_cache_path,
-                    start_date=start_date,
-                    end_date=end_date,
+            try:
+                eff_wx_cache = weather_cache_path if weather_cache_path is not None else self.weather_cache_path
+                if eff_wx_cache is not None:
+                    weather_refresh_result = self.weather_client.refresh_weather_cache(
+                        polygon_geojson,
+                        eff_wx_cache,
+                        start_date=start_date,
+                        end_date=end_date,
+                    )
+                else:
+                    weather_refresh_result = self.weather_client.fetch_for_polygon(
+                        polygon_geojson,
+                        start_date=start_date,
+                        end_date=end_date,
+                    )
+                weather_refreshed = bool(
+                    isinstance(weather_refresh_result, Mapping)
+                    and weather_refresh_result.get("query_succeeded", False)
                 )
-            else:
-                weather_refresh_result = self.weather_client.fetch_for_polygon(
-                    polygon_geojson,
-                    start_date=start_date,
-                    end_date=end_date,
-                )
-            weather_refreshed = bool(weather_refresh_result.get("query_succeeded", False))
+                if not weather_refreshed and isinstance(weather_refresh_result, Mapping):
+                    err_val = weather_refresh_result.get("error")
+                    weather_refresh_error = str(err_val) if err_val is not None else "weather_refresh_failed"
+            except Exception as exc:
+                weather_refreshed = False
+                weather_refresh_error = f"{type(exc).__name__}: {exc}"
+                weather_refresh_result = {
+                    "queried": True,
+                    "query_succeeded": False,
+                    "error": weather_refresh_error,
+                    "days_fetched": 0,
+                    "daily_weather": {},
+                }
 
         # 4. Final 6-state completeness reconciliation
         completeness_report = reconcile_historical_archive_completeness(
@@ -1619,6 +1986,7 @@ class SatelliteCatalogueAcquisitionAdapter:
         self.external_catalogue_succeeded = external_catalogue_succeeded
         self.external_satellite_download_performed = external_satellite_download_performed
         self.weather_refreshed = weather_refreshed
+        self.weather_refresh_error = weather_refresh_error
 
         return {
             "plot_id": str(plot_id),
@@ -1631,6 +1999,7 @@ class SatelliteCatalogueAcquisitionAdapter:
             "downloaded_scene_count": len(downloaded_scene_ids),
             "download_errors": download_errors,
             "weather_refreshed": weather_refreshed,
+            "weather_refresh_error": weather_refresh_error,
             "weather_refresh_result": weather_refresh_result,
             "scanned_dir": str(plot_dir) if plot_dir is not None else None,
             "scenes": discoverable,
@@ -1665,6 +2034,8 @@ __all__ = [
     "extract_geojson_centroid",
     "CopernicusCDSECatalogueClient",
     "OpenMeteoERA5RefreshClient",
+    "save_catalogue_manifest",
+    "load_catalogue_manifest",
     "reconcile_historical_archive_completeness",
     "SatelliteCatalogueAcquisitionAdapter",
 ]

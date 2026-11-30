@@ -2191,8 +2191,39 @@ async def api_v2_ingest_and_score_prospective_observation(
     return ingest_res
 
 
+def _build_external_acquisition_adapter(
+    ctx: Mapping[str, Any],
+    *,
+    plot_id: str,
+    tenant_id: str,
+    farm_id: str,
+    query_external_catalog: bool,
+    refresh_weather: bool,
+):
+    """Build SatelliteCatalogueAcquisitionAdapter wired to real CDSE STAC + Open-Meteo ERA5."""
+    from services.agribrain.layer05_asmae.history.archive_completeness import (
+        SatelliteCatalogueAcquisitionAdapter,
+    )
+
+    artifacts_dir = Path(ctx["artifacts_dir"])
+    weather_cache_path = (
+        artifacts_dir
+        / "archive_pilot_reports"
+        / tenant_id
+        / farm_id
+        / plot_id
+        / "historical_weather_cache.json"
+    )
+    return SatelliteCatalogueAcquisitionAdapter(
+        default_polygon_geojson=ctx.get("polygon_geojson"),
+        query_external_catalog=bool(query_external_catalog),
+        default_refresh_weather=bool(refresh_weather),
+        weather_cache_path=weather_cache_path,
+    )
+
+
 def _build_autonomous_lifecycle_for_registered_plot(plot_rec: Mapping[str, Any]):
-    """Build AutonomousWorldModelLifecycle for a scheduler-registered 4-part plot scope."""
+    """Build AutonomousWorldModelLifecycle with real external SatelliteCatalogueAcquisitionAdapter (V42-P1-02)."""
     from services.agribrain.layer05_asmae.history.autonomous_lifecycle import (
         AutonomousWorldModelLifecycle,
     )
@@ -2202,12 +2233,26 @@ def _build_autonomous_lifecycle_for_registered_plot(plot_rec: Mapping[str, Any])
     p_id = str(plot_rec.get("plot_id") or "").strip()
     ns = PlotNamespace(tenant_id=t_id, farm_id=f_id, plot_id=p_id)
     ctx = _resolve_plot_world_model_runtime(p_id, ns)
+    offline_env = os.getenv("AGRIBRAIN_OFFLINE", "0").strip().lower() in {"1", "true", "yes"}
+    ext_enabled = (
+        not offline_env
+        and os.getenv("ASMAE_EXTERNAL_ACQUISITION_ENABLED", "1").strip().lower() not in {"0", "false", "no"}
+    )
+    acq_adapter = _build_external_acquisition_adapter(
+        ctx,
+        plot_id=p_id,
+        tenant_id=t_id,
+        farm_id=f_id,
+        query_external_catalog=ext_enabled,
+        refresh_weather=ext_enabled,
+    )
     return AutonomousWorldModelLifecycle(
         worldline=ctx["worldline"],
         reconstructor=ctx["reconstructor"],
         ledger=ctx["ledger"],
         scene_store=ctx["scene_store"],
         pipeline=ctx["pipeline"],
+        acquisition_adapter=acq_adapter,
     )
 
 
@@ -2291,12 +2336,22 @@ async def api_v2_run_autonomous_world_model_cycle(
 
     ctx = _resolve_plot_world_model_runtime(plot_id, namespace)
     dom_ctx = ctx.get("canonical_domain_ctx") or {}
+    query_ext_default = os.getenv("ASMAE_EXTERNAL_ACQUISITION_ENABLED", "0").strip().lower() in {"1", "true", "yes"}
+    acq_adapter = _build_external_acquisition_adapter(
+        ctx,
+        plot_id=plot_id,
+        tenant_id=namespace.tenant_id,
+        farm_id=namespace.farm_id,
+        query_external_catalog=bool(body_dict.get("query_external_catalog", query_ext_default)),
+        refresh_weather=bool(body_dict.get("refresh_weather", query_ext_default)),
+    )
     lifecycle = AutonomousWorldModelLifecycle(
         worldline=ctx["worldline"],
         reconstructor=ctx["reconstructor"],
         ledger=ctx["ledger"],
         scene_store=ctx["scene_store"],
         pipeline=ctx["pipeline"],
+        acquisition_adapter=acq_adapter,
     )
     scheduler = AutonomousLifecycleScheduler(
         state_dir=ctx["artifacts_dir"] / "autonomous_scheduler",
@@ -2407,6 +2462,40 @@ async def api_v2_asmae_scheduler_run_due(
         run_cycle_kwargs_factory=_build_autonomous_run_kwargs_for_registered_plot,
         tenant_id=namespace.tenant_id,
     )
+
+
+@app.get("/v2/plots/{plot_id}/event-history")
+def api_v2_plot_event_hypothesis_history(
+    plot_id: str,
+    event_key: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    namespace: PlotNamespace = Depends(require_internal_service_request),
+):
+    """Retrieve durably persisted cross-cycle event hypotheses and append-only confidence revisions (V4.3-G)."""
+    from services.agribrain.layer05_asmae.history.autonomous_scheduler import (
+        AutonomousLifecycleScheduler,
+        compute_plot_scope_hash,
+    )
+
+    ctx = _resolve_plot_world_model_runtime(plot_id, namespace)
+    scheduler = AutonomousLifecycleScheduler(state_dir=ctx["artifacts_dir"] / "autonomous_scheduler")
+    scope_hash = compute_plot_scope_hash(
+        namespace.tenant_id,
+        namespace.farm_id,
+        plot_id,
+        ctx["geometry_hash"],
+        ctx["ns_name"],
+    )
+    revisions = scheduler.get_event_hypothesis_history(scope_hash, event_key=event_key, limit=limit)
+    return {
+        "plot_id": plot_id,
+        "tenant_id": namespace.tenant_id,
+        "farm_id": namespace.farm_id,
+        "geometry_hash": ctx["geometry_hash"],
+        "scope_hash": scope_hash,
+        "revision_count": len(revisions),
+        "event_hypothesis_revisions": revisions,
+    }
 
 
 _SENSITIVE_BENCHMARK_KEYS = {

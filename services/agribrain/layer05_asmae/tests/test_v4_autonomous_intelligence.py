@@ -1514,11 +1514,13 @@ def test_v42_p1_01_p1_02_e2e_real_ledger_scores_flow_to_13state_replay_and_persi
     assert m1["fencing_generation"] == 1
     assert len(m1["checkpointed_stages"]) == 6
     lp1 = m1["receipt"]["learning_proposal"]
-    # REAL ledger scores were admitted (NOT rejected for missing model_version!)
+    # REAL ledger scores were admitted (NOT rejected for missing model_version!) and evaluated via Tier-3 spatial replay!
     assert lp1["eligible_sample_count"] >= 16
-    assert lp1["execution_mode"] == "FULL_COUPLED_13STATE_ENKF_KNKF_BMA_REPLAY"
+    assert lp1["execution_mode"] == "TIER3_FULL_SPATIAL_ASMAE_ENKF_KNKF_BMA_REPLAY"
+    assert lp1["learning_tier"] == 3
     assert lp1["kalman_replay_diagnostics"]["is_full_spatial_ensemble_replay"] is True
     assert lp1["kalman_replay_diagnostics"]["n_states"] == 13
+    assert lp1["kalman_replay_diagnostics"]["n_spatial_nodes"] >= 4
     assert len(lp1["validation_observation_ids"]) >= 2
 
     # Second cycle MUST automatically receive persisted previously_used_validation_obs_ids from SQLite WAL!
@@ -1639,3 +1641,220 @@ def test_v42_p1_04_fastapi_forbids_relaxed_weather_on_live_cycle_and_supports_ru
     )
     assert r_st.status_code == 200
     assert "worker_status" in r_st.json()
+
+
+# ===========================================================================
+# 6. V4.3 Operational Proof Tests (V42-P1-02..05, 3-Tier Spatial Replay & Event History)
+# ===========================================================================
+
+def test_v43_p1_02_unattended_worker_factory_uses_external_satellite_acquisition_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """V42-P1-02: Unattended worker lifecycle factory wires SatelliteCatalogueAcquisitionAdapter with weather refresh enabled."""
+    from services.agribrain.app import main as main_mod
+    from services.agribrain.layer0.archive.raster_store import RasterStore
+    from services.agribrain.layer0.asmae_scene_products import scene_product_store as sps_mod
+    from services.agribrain.layer05_asmae.history.archive_completeness import (
+        SatelliteCatalogueAcquisitionAdapter,
+    )
+
+    artifacts_dir = tmp_path / "artifacts_v43_worker"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("AGRIBRAIN_ARTIFACTS_DIR", str(artifacts_dir))
+    monkeypatch.setenv("AGRIBRAIN_OFFLINE", "0")
+    monkeypatch.setenv("ASMAE_EXTERNAL_ACQUISITION_ENABLED", "1")
+
+    class _IsoStore:
+        def __init__(self, pid: str, run_id: str | None = None, provider_product_id: str | None = None):
+            self.base_dir = str(artifacts_dir / "real_scenes" / pid)
+            Path(self.base_dir).mkdir(parents=True, exist_ok=True)
+            self.raster_store = RasterStore()
+
+    monkeypatch.setattr(sps_mod, "SceneProductStore", _IsoStore)
+    poly = _make_test_polygon()
+    gh = compute_geometry_hash(poly)
+    rpt_dir = artifacts_dir / "archive_pilot_reports" / "t_w" / "f_w" / "p_w"
+    rpt_dir.mkdir(parents=True, exist_ok=True)
+    (rpt_dir / "historical_state_intelligence_summary.json").write_text(
+        json.dumps({"tenant_id": "t_w", "farm_id": "f_w", "plot_id": "p_w", "geometry_hash": gh, "polygon_geojson": poly}),
+        encoding="utf-8",
+    )
+
+    lc = main_mod._build_autonomous_lifecycle_for_registered_plot({
+        "tenant_id": "t_w",
+        "farm_id": "f_w",
+        "plot_id": "p_w",
+        "geometry_hash": gh,
+    })
+    assert isinstance(lc.acquisition_adapter, SatelliteCatalogueAcquisitionAdapter)
+    assert lc.acquisition_adapter._default_query_external_catalog is True
+    assert lc.acquisition_adapter._default_refresh_weather is True
+    assert lc.acquisition_adapter.weather_cache_path is not None
+
+
+def test_v43_p1_04_p1_05_causal_init_simultaneous_multichannel_zero_dt_and_event_split() -> None:
+    """V42-P1-04 & V42-P1-05: Strictly prior (< first_ts) init, causal weather available_at, zero-dt simultaneous channels, and event-level train/val splits."""
+    from services.agribrain.layer05_asmae.history.controlled_learning import (
+        ASMAESpatialCandidateModelExecutor,
+    )
+
+    learner = ControlledScientificLearner()
+    init_weights = {"asmae_causal_calibrated": 0.40, "water_balance": 0.30, "phenology_memory": 0.30}
+
+    # Build 12 acquisition events, EACH with 2 simultaneous channels (ndvi + ndmi) at the EXACT SAME timestamp -> 24 channel records!
+    records: List[Dict[str, Any]] = []
+    for ev_i in range(12):
+        ts_dt = datetime(2026, 3, 1, 10, 30, tzinfo=timezone.utc) + timedelta(days=ev_i * 6)
+        obs_id = f"obs_simul_{ev_i:02d}"
+        for ch, base_y in [("ndvi", 0.58), ("ndmi", 0.18)]:
+            rec = _make_verified_score(
+                ev_i * 2 + (0 if ch == "ndvi" else 1),
+                y_obs=base_y,
+                y_pred=base_y + 0.035,
+                pred_sigma=0.025,
+                channel=ch,
+                observation_event_id=obs_id,
+                expert_errors={
+                    "asmae_causal_calibrated": 0.015,
+                    "water_balance": 0.045,
+                    "phenology_memory": 0.050,
+                },
+            )
+            rec["observed_at"] = ts_dt.isoformat()
+            rec["obs_committed_at"] = (ts_dt + timedelta(hours=2)).isoformat()
+            rec["scored_at"] = (ts_dt + timedelta(hours=3)).isoformat()
+            records.append(rec)
+
+    # Trajectory with ONLY a step AT first_ts (2026-03-01T10:30:00Z) -> MUST NOT initialize from it (must use uninformative prior!)
+    traj_same_ts = [{
+        "acquisition_time": "2026-03-01T10:30:00+00:00",
+        "committed_at": "2026-03-01T12:00:00+00:00",
+        "posterior_state_means": {"vigor": 0.99},
+    }]
+    # Weather with 1 day missing available_at -> MUST be excluded!
+    wx = _build_weather("2026-02-20", 90)
+    wx["2026-03-07"] = {"tmin_c": 10.0, "tmax_c": 25.0, "precip_mm": 40.0, "et0_mm": 3.0}
+
+    spatial_exec = ASMAESpatialCandidateModelExecutor(
+        trajectory=traj_same_ts,
+        daily_weather=wx,
+        polygon_geojson=_make_test_polygon(),
+    )
+    res = learner.propose_controlled_update(
+        current_bma_weights=init_weights,
+        prospective_score_receipts=records,
+        min_verified_samples=15,
+        candidate_model_executor=spatial_exec,
+        require_tier3_spatial_qualification=True,
+        plot_qualified=False,
+    )
+    assert res["execution_mode"] == "TIER3_FULL_SPATIAL_ASMAE_ENKF_KNKF_BMA_REPLAY"
+    assert res["learning_tier"] == 3
+    diag = res["kalman_replay_diagnostics"]
+    assert diag["is_full_spatial_ensemble_replay"] is True
+    assert diag["n_spatial_nodes"] >= 4
+    assert diag["causal_initialization_mode"] == "uninformative_physical_prior_no_prior_step"
+    assert diag["weather_days_excluded_causal_availability"] >= 1
+    # Simultaneous multi-channel proof: 12 events -> <= 11 physical propagations for 24 channel updates!
+    assert diag["channel_updates_executed"] == 24
+    assert diag["propagation_steps_executed"] < diag["channel_updates_executed"]
+    assert res["dataset_admission_audit"]["event_level_split_enforced"] is True
+    assert res["dataset_admission_audit"]["train_event_count"] + res["dataset_admission_audit"]["heldout_event_count"] == 12
+
+
+def test_v43_p1_03_p1_07_fenced_reconstructor_and_persistent_event_history_http(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """V42-P1-03 + V4.3-G: Reconstructor fencing guard blocks checkpoint write on LeaseLostError; HTTP /event-history returns persisted revisions."""
+    from fastapi.testclient import TestClient
+    from services.agribrain.app import main as main_mod
+    from services.agribrain.layer0.archive.raster_store import RasterStore
+    from services.agribrain.layer0.asmae_scene_products import scene_product_store as sps_mod
+    from services.agribrain.layer05_asmae.history.autonomous_scheduler import (
+        AutonomousLifecycleScheduler,
+        LeaseLostError,
+        compute_plot_scope_hash,
+    )
+
+    artifacts_dir = tmp_path / "artifacts_v43_fence"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("AGRIBRAIN_ARTIFACTS_DIR", str(artifacts_dir))
+
+    wl = CanonicalWorldlineService(root=artifacts_dir / "historical_intelligence_worldlines", require_durable_anchor=False)
+    scene_store = _LocalSceneStore(artifacts_dir / "real_scenes" / "plot_fence")
+    recon = HistoricalStateReconstructor(
+        worldline=wl, checkpoint_root=artifacts_dir / "historical_intelligence_checkpoints", scene_store=scene_store,
+    )
+    poly = _make_test_polygon()
+    gh = compute_geometry_hash(poly)
+    _write_s2_scene(scene_store, scene_id="S2_FENCE_01", acq_iso="2026-11-01T10:30:00+00:00", base_ndvi=0.55)
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        ProspectiveObservationScoringPipeline,
+    )
+    pipe = ProspectiveObservationScoringPipeline(worldline=wl, ledger=ProspectiveForecastLedger(artifacts_dir / "ledger", require_worldline_proof=True), scene_store=scene_store, reconstructor=recon)
+    pipe.admit_verified_scene_to_worldline(
+        plot_id="plot_fence", tenant_id="t_fence", geometry_hash=gh,
+        qualified_scene={"scene_id": "S2_FENCE_01", "source": "sentinel2"},
+        polygon_geojson=poly, scene_store=scene_store,
+    )
+
+    def _expired_guard() -> None:
+        raise LeaseLostError("simulated_stale_worker_lease_lost")
+
+    with pytest.raises(LeaseLostError):
+        recon.reconstruct(
+            plot_id="plot_fence",
+            geometry_hash=gh,
+            tenant_id="t_fence",
+            daily_weather=_build_weather("2026-10-20", 30),
+            polygon_geojson=poly,
+            fencing_guard=_expired_guard,
+        )
+    # Zero checkpoints written after LeaseLostError!
+    assert len(recon.load_checkpoint_index("plot_fence", "t_fence", "default").get("active_chain") or []) == 0
+
+    # Verify HTTP GET /v2/plots/{plot_id}/event-history returns persisted SQLite WAL event revisions
+    class _IsoStore:
+        def __init__(self, pid: str, run_id: str | None = None, provider_product_id: str | None = None):
+            self.base_dir = str(artifacts_dir / "real_scenes" / pid)
+            Path(self.base_dir).mkdir(parents=True, exist_ok=True)
+            self.raster_store = RasterStore()
+
+    monkeypatch.setattr(sps_mod, "SceneProductStore", _IsoStore)
+    rpt_dir = artifacts_dir / "archive_pilot_reports" / "t_fence" / "f_fence" / "plot_fence"
+    rpt_dir.mkdir(parents=True, exist_ok=True)
+    (rpt_dir / "historical_state_intelligence_summary.json").write_text(
+        json.dumps({"tenant_id": "t_fence", "farm_id": "f_fence", "plot_id": "plot_fence", "geometry_hash": gh, "polygon_geojson": poly}),
+        encoding="utf-8",
+    )
+    sched = AutonomousLifecycleScheduler(state_dir=artifacts_dir / "autonomous_scheduler")
+    sc_hash = compute_plot_scope_hash("t_fence", "f_fence", "plot_fence", gh, "default")
+    sched.record_event_hypothesis_revisions(
+        scope_hash=sc_hash,
+        cycle_id="cyc_ev_01",
+        intervention_report={
+            "effective_cutoff": "2026-11-10T00:00:00+00:00",
+            "structured_event_lifecycles": [{
+                "event_key": "rapid_vigor_drop:2026-11-05",
+                "event_type": "rapid_vigor_drop",
+                "epistemic_classification": "inferred",
+                "stage_5_hypothesis_revision": {
+                    "prior_top_hypothesis": "heat_or_drought_stress",
+                    "revised_top_hypothesis": "heat_or_drought_stress",
+                    "prior_confidence": 0.45,
+                    "revised_confidence": 0.62,
+                    "rewrites_historical_knowledge": False,
+                },
+            }],
+        },
+    )
+    client = TestClient(main_mod.app)
+    path_ev = "/v2/plots/plot_fence/event-history"
+    r_ev = client.get(
+        path_ev,
+        headers=_signed_v41_headers("GET", path_ev, "plot_fence", "t_fence", "f_fence"),
+    )
+    assert r_ev.status_code == 200, r_ev.text
+    ev_body = r_ev.json()
+    assert ev_body["revision_count"] == 1
+    assert ev_body["event_hypothesis_revisions"][0]["event_key"] == "rapid_vigor_drop:2026-11-05"

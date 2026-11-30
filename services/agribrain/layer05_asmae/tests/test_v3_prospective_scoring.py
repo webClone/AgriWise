@@ -1460,7 +1460,11 @@ def test_v31_continuous_qualification_gates_progression(tmp_path: Path):
             )
             kw["farm_id"] = farm_id
             kw["issuance_cycle_id"] = f"cycle_{cyc:02d}"
-            kw["crop_posterior"] = {"crop": "citrus", "crop_identity_verified": False}
+            kw["crop_posterior"] = {
+                "crop": "citrus",
+                "crop_identity_verified": False,
+                "crop_season_id": "citrus_cycle_2025" if cyc < 6 else "citrus_cycle_2026",
+            }
             # True obs will be 0.62 -> model mean 0.61 (err=0.01, |z|=0.2) beats frozen y_pers=0.52 (err=0.10)!
             kw["predicted_channels"]["ndvi"] = {
                 "mean": 0.61 if cyc < 10 else 0.68,  # 10/12 within 1sigma (~0.833), 12/12 within 2sigma (1.0)
@@ -2099,6 +2103,7 @@ def test_v4_p1_05_bitemporal_qualification_cutoff_excludes_future_scores_and_cro
                 "crop": "citrus",
                 "crop_identity_verified": True,
                 "crop_confirmed_at": crop_conf_iso,
+                "crop_season_id": "citrus_cycle_2025" if cyc < 6 else "citrus_cycle_2026",
             }
             kw["predicted_channels"]["ndvi"] = {
                 "mean": 0.61 if cyc < 10 else 0.68,
@@ -2303,7 +2308,11 @@ def test_v4_p1_06_independent_observations_unpooled_channels_and_multi_season_ga
         )
         kw["farm_id"] = "f_q1"
         kw["issuance_cycle_id"] = f"q1_cyc_{idx:02d}"
-        kw["crop_posterior"] = {"crop": "citrus", "crop_identity_verified": True}
+        kw["crop_posterior"] = {
+            "crop": "citrus",
+            "crop_identity_verified": True,
+            "crop_season_id": "citrus_cycle_2025",
+        }
         kw["predicted_channels"]["ndvi"] = {
             "mean": 0.61 if idx < 10 else 0.68, "raw_mean": 0.61, "bma_mean": 0.61,
             "sigma": 0.05, "raw_sigma": 0.05, "bma_sigma": 0.05,
@@ -2327,9 +2336,11 @@ def test_v4_p1_06_independent_observations_unpooled_channels_and_multi_season_ga
     )
     assert q_season["effective_independent_observation_count"] == 12
     assert q_season["distinct_seasons_evaluated"] == 1
+    assert q_season["distinct_verified_crop_seasons_evaluated"] == 1
+    assert q_season["seasonal_qualification_basis"] == "verified_crop_cycles_only"
     assert q_season["qualification_passed"] is False
     assert q_season["qualification_status"] == "HOLD_INSUFFICIENT_SEASONAL_DIVERSITY"
-    assert any("insufficient_seasonal_diversity:1<2_seasons" in r for r in q_season["block_reasons"])
+    assert any("insufficient_verified_crop_seasons:1<2_verified_crop_cycles" in r for r in q_season["block_reasons"])
 
 
 def test_v4_p2_01_geographical_grid_identity_withholds_crs_transform_extent_and_geom_mismatches():
@@ -2763,7 +2774,12 @@ def test_v41_bitemporal_qualification_and_ledger_summarize_separates_T_and_K(tmp
             )
             kw["farm_id"] = fid
             kw["issuance_cycle_id"] = f"early_cyc_{cyc:02d}"
-            kw["crop_posterior"] = {"crop": "citrus", "crop_identity_verified": True, "crop_confirmed_at": crop_conf_iso}
+            kw["crop_posterior"] = {
+                "crop": "citrus",
+                "crop_identity_verified": True,
+                "crop_confirmed_at": crop_conf_iso,
+                "crop_season_id": "citrus_cycle_2025" if cyc < 6 else "citrus_cycle_2026",
+            }
             kw["predicted_channels"]["ndvi"] = {
                 "mean": 0.61 if cyc < 10 else 0.68, "raw_mean": 0.60, "bma_mean": 0.61,
                 "sigma": 0.05, "raw_sigma": 0.06, "bma_sigma": 0.05,
@@ -2794,7 +2810,12 @@ def test_v41_bitemporal_qualification_and_ledger_summarize_separates_T_and_K(tmp
     )
     kw_late["farm_id"] = fid
     kw_late["issuance_cycle_id"] = "late_commit_cyc"
-    kw_late["crop_posterior"] = {"crop": "citrus", "crop_identity_verified": True, "crop_confirmed_at": crop_conf_iso}
+    kw_late["crop_posterior"] = {
+        "crop": "citrus",
+        "crop_identity_verified": True,
+        "crop_confirmed_at": crop_conf_iso,
+        "crop_season_id": "citrus_cycle_2026",
+    }
     kw_late["predicted_channels"]["ndvi"] = {
         "mean": 0.61, "raw_mean": 0.60, "bma_mean": 0.61,
         "sigma": 0.05, "raw_sigma": 0.06, "bma_sigma": 0.05,
@@ -2826,7 +2847,12 @@ def test_v41_bitemporal_qualification_and_ledger_summarize_separates_T_and_K(tmp
     )
     kw_post["farm_id"] = fid
     kw_post["issuance_cycle_id"] = "post_k_cyc"
-    kw_post["crop_posterior"] = {"crop": "citrus", "crop_identity_verified": True, "crop_confirmed_at": crop_conf_iso}
+    kw_post["crop_posterior"] = {
+        "crop": "citrus",
+        "crop_identity_verified": True,
+        "crop_confirmed_at": crop_conf_iso,
+        "crop_season_id": "citrus_cycle_2026",
+    }
     kw_post["predicted_channels"]["ndvi"] = {
         "mean": 0.61, "raw_mean": 0.60, "bma_mean": 0.61,
         "sigma": 0.05, "raw_sigma": 0.06, "bma_sigma": 0.05,
@@ -3674,4 +3700,415 @@ def test_v42_p1_03_renewable_lease_heartbeat_fencing_generation_and_stage_checkp
     with sqlite3.connect(str(migrated_sched.db_path)) as conn:
         col_names = {r[1] for r in conn.execute("PRAGMA table_info(cycle_runs)").fetchall()}
         assert "fencing_generation" in col_names
+
+
+def test_v43_p1_06_verified_crop_cycles_govern_qualification_not_calendar_quarters(tmp_path: Path):
+    """V42-P1-06: Verified crop cycles govern qualification; calendar quarters or missing crop_season_id MUST fail."""
+    from unittest.mock import patch
+
+    from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import (
+        project_score_with_issuance,
+    )
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        ProspectiveObservationScoringPipeline,
+    )
+
+    def _run_cohort(sub_name: str, season_fn):
+        wl = CanonicalWorldlineService(root=tmp_path / f"wl_{sub_name}", require_durable_anchor=False)
+        ledger = ProspectiveForecastLedger(tmp_path / f"ledger_{sub_name}", require_worldline_proof=True)
+        pipeline = ProspectiveObservationScoringPipeline(worldline=wl, ledger=ledger)
+        pid, tid, fid, geom = f"p_{sub_name}", f"t_{sub_name}", f"f_{sub_name}", f"g_{sub_name}"
+        base_dt = datetime(2025, 1, 15, 12, 0, tzinfo=timezone.utc)
+        last_iss = None
+        last_score = None
+        # 12 cycles spaced 15 days apart across Q1 + Q2 + Q3 of 2025 (3 distinct calendar quarters!)
+        for cyc in range(12):
+            iss_dt = base_dt + timedelta(days=cyc * 15)
+            for h_days in (7, 14):
+                target_dt = iss_dt + timedelta(days=h_days)
+                kw = _make_base_issuance_kwargs(
+                    forecast_id=f"fc_{sub_name}_{cyc}_h{h_days}",
+                    plot_id=pid,
+                    tenant_id=tid,
+                    geometry_hash=geom,
+                    issued_at=iss_dt.isoformat(),
+                    target_valid_time=target_dt.isoformat(),
+                    horizon_days=h_days,
+                )
+                kw["farm_id"] = fid
+                kw["issuance_cycle_id"] = f"{sub_name}_cyc_{cyc:02d}"
+                crop_post = {"crop": "citrus", "crop_identity_verified": True}
+                cs_val = season_fn(cyc)
+                if cs_val is not None:
+                    crop_post["crop_season_id"] = cs_val
+                kw["crop_posterior"] = crop_post
+                kw["predicted_channels"]["ndvi"] = {
+                    "mean": 0.61 if cyc < 10 else 0.68,
+                    "raw_mean": 0.60,
+                    "bma_mean": 0.61,
+                    "sigma": 0.05,
+                    "raw_sigma": 0.06,
+                    "bma_sigma": 0.05,
+                    "y_pers": 0.50,
+                    "y_pers_observed_at": (iss_dt - timedelta(days=2)).isoformat(),
+                    "y_clim": 0.53,
+                }
+                last_iss = ledger.record_forecast_issuance(**kw, server_now_override=iss_dt)
+                ev = _commit_obs_event(
+                    wl,
+                    plot_id=pid,
+                    tenant_id=tid,
+                    geometry_hash=geom,
+                    scene_id=f"S2_{sub_name}_{cyc}_{h_days}",
+                    source="sentinel2",
+                    acquired_at=target_dt.isoformat(),
+                    committed_at=(target_dt + timedelta(hours=3)).isoformat(),
+                    metrics={"ndvi_mean": 0.62},
+                )
+                with patch(
+                    "services.agribrain.layer05_asmae.history.prospective_scoring_pipeline.datetime"
+                ) as mock_dt:
+                    mock_dt.now.return_value = target_dt + timedelta(hours=4)
+                    mock_dt.side_effect = lambda *a, **k: datetime(*a, **k)
+                    ing = pipeline.ingest_and_score_observation(
+                        plot_id=pid,
+                        tenant_id=tid,
+                        farm_id=fid,
+                        geometry_hash=geom,
+                        observation_event_id=ev["event_id"],
+                        as_of_time=(target_dt + timedelta(hours=4)).isoformat(),
+                    )
+                    if ing["scored_receipts"]:
+                        last_score = ing["scored_receipts"][-1]
+        qual = pipeline.evaluate_continuous_qualification(
+            plot_id=pid,
+            tenant_id=tid,
+            farm_id=fid,
+            geometry_hash=geom,
+            crop_identity_verified=True,
+        )
+        return qual, last_score, last_iss
+
+    # Case 1: 3 calendar quarters within 1 single verified crop cycle -> MUST FAIL!
+    q_one_cycle, _, _ = _run_cohort("one_cycle", lambda _cyc: "citrus_cycle_2025")
+    assert q_one_cycle["distinct_calendar_quarters_evaluated"] >= 2
+    assert q_one_cycle["distinct_verified_crop_seasons_evaluated"] == 1
+    assert q_one_cycle["distinct_seasons_evaluated"] == 1
+    assert q_one_cycle["seasonal_qualification_basis"] == "verified_crop_cycles_only"
+    assert q_one_cycle["qualification_passed"] is False
+    assert q_one_cycle["qualification_status"] == "HOLD_INSUFFICIENT_SEASONAL_DIVERSITY"
+    assert any(
+        "insufficient_verified_crop_seasons:1<2_verified_crop_cycles" in r
+        for r in q_one_cycle["block_reasons"]
+    )
+
+    # Case 2: Missing crop_season_id (even with crop_identity_verified=True across 3 calendar quarters) -> MUST FAIL & NEVER fabricate!
+    q_missing_cs, score_missing, iss_missing = _run_cohort("missing_cs", lambda _cyc: None)
+    assert q_missing_cs["distinct_calendar_quarters_evaluated"] >= 2
+    assert q_missing_cs["distinct_verified_crop_seasons_evaluated"] == 0
+    assert q_missing_cs["distinct_seasons_evaluated"] == 0
+    assert q_missing_cs["verified_crop_seasons_evaluated"] == []
+    assert q_missing_cs["qualification_passed"] is False
+    assert any(
+        "insufficient_verified_crop_seasons:0<2_verified_crop_cycles" in r
+        for r in q_missing_cs["block_reasons"]
+    )
+    assert score_missing is not None and iss_missing is not None
+    proj_missing = project_score_with_issuance(score_missing, iss_missing.to_dict())
+    assert proj_missing["crop_season_id"].startswith("unverified_crop_")
+    assert proj_missing["crop_season_authoritative"] is False
+
+    # Case 3: 2 explicit authoritative verified crop cycles -> PASSES!
+    q_two_cycles, score_ok, iss_ok = _run_cohort(
+        "two_cycles",
+        lambda cyc: "citrus_cycle_2025" if cyc < 6 else "citrus_cycle_2026",
+    )
+    assert q_two_cycles["distinct_verified_crop_seasons_evaluated"] == 2
+    assert q_two_cycles["distinct_seasons_evaluated"] == 2
+    assert q_two_cycles["verified_crop_seasons_evaluated"] == ["citrus_cycle_2025", "citrus_cycle_2026"]
+    assert q_two_cycles["seasonal_qualification_basis"] == "verified_crop_cycles_only"
+    assert q_two_cycles["qualification_passed"] is True
+    assert q_two_cycles["qualification_status"] == "QUALIFIED_PROSPECTIVE_WORLD_MODEL"
+    assert q_two_cycles["block_reasons"] == []
+    assert score_ok is not None and iss_ok is not None
+    proj_ok = project_score_with_issuance(score_ok, iss_ok.to_dict())
+    assert proj_ok["crop_season_id"] == "citrus_cycle_2026"
+    assert proj_ok["crop_season_authoritative"] is True
+
+
+def test_v43_p1_03_commit_boundary_fencing_blocks_stale_worker_worldline_and_ledger_writes(tmp_path: Path):
+    """V42-P1-03: Expired/superseded fencing_guard aborts worldline admission & ledger issuance with ZERO bytes written."""
+    import sqlite3
+    import numpy as np
+
+    from services.agribrain.geometry_contract import compute_geometry_hash
+    from services.agribrain.layer0.archive.raster_store import RasterStore
+    from services.agribrain.layer05_asmae.history.autonomous_scheduler import (
+        AutonomousLifecycleScheduler,
+        LeaseLostError,
+    )
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        ProspectiveObservationScoringPipeline,
+    )
+
+    poly = {
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[2.655, 36.507], [2.660, 36.507], [2.660, 36.512], [2.655, 36.512], [2.655, 36.507]]],
+        },
+    }
+    gh = compute_geometry_hash(poly)
+    tenant_id, farm_id, plot_id = "t_fence", "f_fence", "p_fence"
+
+    class _LocalStore:
+        def __init__(self, base: Path) -> None:
+            self.base_dir = str(base)
+            base.mkdir(parents=True, exist_ok=True)
+            self.raster_store = RasterStore()
+
+    store = _LocalStore(tmp_path / "scenes" / plot_id)
+    sdir = Path(store.base_dir) / "S2_FENCE_01"
+    sdir.mkdir(parents=True, exist_ok=True)
+    h, w = 8, 8
+    dx = (2.660 - 2.655) / w
+    dy = (36.512 - 36.507) / h
+    store.raster_store.save_band(str(sdir / "B04.npz"), np.full((h, w), 0.10, dtype=np.float32))
+    store.raster_store.save_band(str(sdir / "B08.npz"), np.full((h, w), 0.38, dtype=np.float32))
+    store.raster_store.save_band(str(sdir / "SCL.npz"), np.full((h, w), 4, dtype=np.int16))
+    (sdir / "metadata.json").write_text(
+        json.dumps({
+            "scene_id": "S2_FENCE_01",
+            "sensor": "sentinel2",
+            "acquisition_datetime": "2026-11-08T10:30:00+00:00",
+            "crs": "EPSG:4326",
+            "transform": [2.655, dx, 0.0, 36.512, 0.0, -dy],
+            "width": w,
+            "height": h,
+        }),
+        encoding="utf-8",
+    )
+
+    wl = CanonicalWorldlineService(root=tmp_path / "wl_fence", require_durable_anchor=False)
+    ledger = ProspectiveForecastLedger(tmp_path / "ledger_fence", require_worldline_proof=True)
+    pipeline = ProspectiveObservationScoringPipeline(worldline=wl, ledger=ledger, scene_store=store)
+    sched = AutonomousLifecycleScheduler(tmp_path / "sched_fence", lock_ttl_seconds=10.0)
+
+    t0 = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+    with sched.acquire_plot_lock(tenant_id, farm_id, plot_id, gh, lock_ttl_seconds=10.0, now_utc=t0) as lease_old:
+        assert lease_old.fencing_generation == 1
+        # Worker B supersedes lease after expiry -> gen advances to 2
+        with sched.acquire_plot_lock(
+            tenant_id, farm_id, plot_id, gh, lock_ttl_seconds=30.0, now_utc=t0 + timedelta(seconds=20),
+        ) as lease_new:
+            assert lease_new.fencing_generation == 2
+
+            stale_guard = lambda: lease_old.assert_lease_valid(now_utc=t0 + timedelta(seconds=21))
+            active_guard = lambda: lease_new.assert_lease_valid(now_utc=t0 + timedelta(seconds=21))
+
+            # 1. Stale worker blocked at worldline commit boundary -> ZERO events committed!
+            with pytest.raises(LeaseLostError):
+                pipeline.admit_verified_scene_to_worldline(
+                    plot_id=plot_id,
+                    tenant_id=tenant_id,
+                    geometry_hash=gh,
+                    qualified_scene={"scene_id": "S2_FENCE_01", "source": "sentinel2"},
+                    polygon_geojson=poly,
+                    fencing_guard=stale_guard,
+                )
+            assert wl.load_all_events(plot_id=plot_id, tenant_id=tenant_id) == []
+
+            # 2. Stale worker blocked inside ledger BEGIN IMMEDIATE -> ZERO rows in SQLite & ZERO bytes in JSONL!
+            iss_kw = _make_base_issuance_kwargs(
+                forecast_id="fc_stale_blocked",
+                plot_id=plot_id,
+                tenant_id=tenant_id,
+                geometry_hash=gh,
+            )
+            iss_kw["farm_id"] = farm_id
+            with pytest.raises(LeaseLostError):
+                ledger.record_forecast_issuance(**iss_kw, fencing_guard=stale_guard)
+
+            scope = ledger._resolve_scope(plot_id=plot_id, tenant_id=tenant_id, farm_id=farm_id, geometry_hash=gh)
+            iss_jsonl = ledger._issuance_path(scope)
+            assert (not iss_jsonl.exists()) or iss_jsonl.stat().st_size == 0
+            db_path = ledger._sqlite_path(scope)
+            if db_path.is_file():
+                with sqlite3.connect(str(db_path)) as conn:
+                    assert conn.execute("SELECT COUNT(*) FROM issuances").fetchone()[0] == 0
+
+            # 3. Active worker with valid fencing_guard commits both worldline & ledger cleanly!
+            admitted = pipeline.admit_verified_scene_to_worldline(
+                plot_id=plot_id,
+                tenant_id=tenant_id,
+                geometry_hash=gh,
+                qualified_scene={"scene_id": "S2_FENCE_01", "source": "sentinel2"},
+                polygon_geojson=poly,
+                fencing_guard=active_guard,
+            )
+            assert admitted["already_committed"] is False
+            assert len(wl.load_all_events(plot_id=plot_id, tenant_id=tenant_id)) == 1
+
+            iss_ok = ledger.record_forecast_issuance(**iss_kw, fencing_guard=active_guard)
+            assert iss_ok.forecast_id == "fc_stale_blocked"
+            assert ledger.verify_chain_integrity(
+                plot_id=plot_id, tenant_id=tenant_id, farm_id=farm_id, geometry_hash=gh
+            )["issuance_count"] == 1
+
+
+def test_v43_g_persistent_event_hypothesis_history_survives_scheduler_restart(tmp_path: Path):
+    """V4.3-G: event_hypothesis_revisions persists across SQLite restart, injects prior_event_history, and enforces fencing."""
+    from services.agribrain.layer05_asmae.history.autonomous_scheduler import (
+        AutonomousLifecycleScheduler,
+        LeaseLostError,
+        compute_plot_scope_hash,
+    )
+
+    state_dir = tmp_path / "sched_event_store"
+    tenant_id, farm_id, plot_id = "t_ev", "f_ev", "p_ev"
+    gh = "sha256:" + "d" * 64
+    scope_hash = compute_plot_scope_hash(tenant_id, farm_id, plot_id, gh)
+
+    def _make_lifecycle_payload(as_of_iso: str, rev_top: str, rev_conf: float, rev_applied: bool) -> dict:
+        return {
+            "structured_event_lifecycles": [
+                {
+                    "event_id": "anom_cw_20260708",
+                    "event_type": "canopy_water_surge",
+                    "event_category": "unexplained_anomaly",
+                    "stage_1_physical_change": {
+                        "variable_or_channel": "canopy_water",
+                        "delta": 0.09,
+                        "timestamp": "2026-07-08T10:30:00+00:00",
+                    },
+                    "stage_2_competing_hypotheses": [
+                        {"rank": 1, "hypothesis": "irrigation_event", "prior_plausibility": 0.42},
+                        {"rank": 2, "hypothesis": "rainfall_pulse", "prior_plausibility": 0.25},
+                    ],
+                    "stage_5_hypothesis_revision": {
+                        "as_of_cutoff": as_of_iso,
+                        "revision_applied": rev_applied,
+                        "rewrites_historical_knowledge": False,
+                        "revised_hypotheses": [
+                            {"rank": 1, "hypothesis": rev_top, "revised_plausibility": rev_conf},
+                        ],
+                    },
+                    "stage_6_transferable_learning_signals": {
+                        "event_id": "anom_cw_20260708",
+                        "event_type": "canopy_water_surge",
+                        "event_category": "unexplained_anomaly",
+                        "as_of_cutoff": as_of_iso,
+                        "top_hypothesis": rev_top,
+                        "revised_confidence": rev_conf,
+                        "causal_proof_claimed": False,
+                    },
+                }
+            ]
+        }
+
+    seen_calls: list[dict] = []
+
+    class _EventLifecycle:
+        def __init__(self, as_of_iso: str, rev_conf: float, rev_applied: bool) -> None:
+            self.as_of_iso = as_of_iso
+            self.rev_conf = rev_conf
+            self.rev_applied = rev_applied
+
+        def run_cycle(
+            self,
+            *,
+            tenant_id: str,
+            farm_id: str,
+            plot_id: str,
+            geometry_hash: str,
+            namespace: str = "default",
+            fencing_guard=None,
+            fencing_generation=None,
+            prior_event_history=None,
+            stage_callback=None,
+            **kwargs,
+        ):
+            assert callable(fencing_guard)
+            assert fencing_guard() == fencing_generation
+            seen_calls.append({
+                "fencing_generation": fencing_generation,
+                "prior_event_history": list(prior_event_history or []),
+            })
+            if callable(stage_callback):
+                stage_callback("intelligence_and_learning")
+            return {
+                "cycle_id": f"rc_{self.as_of_iso[:10]}",
+                "stages": {"intelligence_and_learning": {"ok": True}},
+                "intervention_intelligence": _make_lifecycle_payload(
+                    self.as_of_iso, "irrigation_event", self.rev_conf, self.rev_applied
+                ),
+            }
+
+    # Cycle 1 on initial scheduler instance
+    t1 = datetime(2026, 7, 13, 12, 0, tzinfo=timezone.utc)
+    sched1 = AutonomousLifecycleScheduler(state_dir, lock_ttl_seconds=30.0)
+    sched1.register_plot(tenant_id, farm_id, plot_id, gh, cadence_seconds=3600, now_utc=t1)
+    res1 = sched1.run_plot_cycle_managed(
+        _EventLifecycle("2026-07-13T12:00:00+00:00", 0.42, False),
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        plot_id=plot_id,
+        geometry_hash=gh,
+        force=True,
+        now_utc=t1,
+    )
+    assert res1["status"] == "COMPLETED"
+    assert res1["event_hypothesis_persistence"]["revisions_recorded"] == 1
+    assert seen_calls[0]["prior_event_history"] == []
+    assert seen_calls[0]["fencing_generation"] == 1
+    assert sched1.get_status(plot_id=plot_id)["event_hypothesis_revision_count"] == 1
+
+    # Simulate restart: fresh AutonomousLifecycleScheduler on the same state_dir!
+    sched2 = AutonomousLifecycleScheduler(state_dir, lock_ttl_seconds=30.0)
+    hist_after_restart = sched2.get_event_hypothesis_history(scope_hash)
+    assert len(hist_after_restart) == 1
+    assert hist_after_restart[0]["event_key"] == "anom_cw_20260708"
+    assert hist_after_restart[0]["prior_top_hypothesis"] == "irrigation_event"
+    assert hist_after_restart[0]["revised_confidence"] == pytest.approx(0.42)
+    assert hist_after_restart[0]["rewrites_historical_knowledge"] is False
+
+    # Cycle 2 receives persisted Cycle 1 history via prior_event_history and appends revised Cycle 2 snapshot!
+    t2 = datetime(2026, 7, 25, 12, 0, tzinfo=timezone.utc)
+    res2 = sched2.run_plot_cycle_managed(
+        _EventLifecycle("2026-07-25T12:00:00+00:00", 0.71, True),
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        plot_id=plot_id,
+        geometry_hash=gh,
+        force=True,
+        now_utc=t2,
+    )
+    assert res2["status"] == "COMPLETED"
+    assert len(seen_calls[1]["prior_event_history"]) == 1
+    assert seen_calls[1]["prior_event_history"][0]["event_key"] == "anom_cw_20260708"
+    assert seen_calls[1]["prior_event_history"][0]["revised_confidence"] == pytest.approx(0.42)
+    assert seen_calls[1]["fencing_generation"] == 2
+
+    hist_final = sched2.get_event_hypothesis_history(scope_hash, event_key="anom_cw_20260708")
+    assert len(hist_final) == 2
+    assert [h["revised_confidence"] for h in hist_final] == [pytest.approx(0.42), pytest.approx(0.71)]
+    assert all(h["rewrites_historical_knowledge"] is False for h in hist_final)
+    assert sched2.get_status(plot_id=plot_id)["event_hypothesis_revision_count"] == 2
+
+    # Stale lease attempting record_event_hypothesis_revisions MUST raise LeaseLostError without writing!
+    with sched2.acquire_plot_lock(tenant_id, farm_id, plot_id, gh, lock_ttl_seconds=10.0, now_utc=t2) as stale_lease:
+        with sched2.acquire_plot_lock(
+            tenant_id, farm_id, plot_id, gh, lock_ttl_seconds=30.0, now_utc=t2 + timedelta(seconds=20),
+        ):
+            with pytest.raises(LeaseLostError):
+                sched2.record_event_hypothesis_revisions(
+                    scope_hash=scope_hash,
+                    cycle_id="cyc_stale_event_write",
+                    intervention_report=_make_lifecycle_payload("2026-07-26T00:00:00+00:00", "rainfall_pulse", 0.99, True),
+                    lease=stale_lease,
+                    now_utc=t2 + timedelta(seconds=21),
+                )
+    assert len(sched2.get_event_hypothesis_history(scope_hash)) == 2
+
 
