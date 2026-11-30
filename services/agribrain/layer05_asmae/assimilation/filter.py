@@ -17,7 +17,7 @@ import math
 import random
 import sys
 from datetime import datetime, time, timedelta
-from typing import Any, Dict, List, Optional, Tuple, Callable
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Callable
 import numpy as np
 
 from ..config import (
@@ -813,6 +813,7 @@ def _forecast_step_array(
     management_events: Optional[List[dict]] = None,
     process_day: Optional[str] = None,
     delta_days: float = 1.0,
+    per_node_rng_seeds: Optional[Sequence[int]] = None,
 ) -> np.ndarray:
     """Array-native forecast propagation over shape (n_nodes, n_ensemble, N_STATES)."""
     weather_day = weather_day or {}
@@ -978,10 +979,21 @@ def _forecast_step_array(
 
     missing_driver_scale = (1.0 if has_water_drivers else 1.8) * shock_unc_mult
 
+    node_generators: Optional[List[np.random.Generator]] = None
+    if per_node_rng_seeds is not None:
+        if len(per_node_rng_seeds) != values.shape[0]:
+            raise ValueError("per_node_rng_seeds length must equal n_nodes")
+        node_generators = [np.random.default_rng(int(s)) for s in per_node_rng_seeds]
+
     def _centered_normal(gen: Any, sigma_val: float, shp: Tuple[int, int]) -> Any:
         if sigma_val <= 0.0:
             return np.zeros(shp, dtype=float)
-        draws = gen.normal(0.0, sigma_val, shp)
+        if node_generators is not None:
+            draws = np.empty(shp, dtype=float)
+            for node_idx, n_gen in enumerate(node_generators):
+                draws[node_idx, :] = n_gen.normal(0.0, sigma_val, shp[1])
+        else:
+            draws = gen.normal(0.0, sigma_val, shp)
         if shp[1] > 1:
             draws = draws - np.mean(draws, axis=1, keepdims=True)
             draws = draws * math.sqrt(shp[1] / float(shp[1] - 1))
@@ -1139,6 +1151,7 @@ def forecast_step(
     management_events: Optional[List[dict]] = None,
     process_day: Optional[str] = None,
     delta_days: float = 1.0,
+    per_node_rng_seeds: Optional[Sequence[int]] = None,
 ) -> Any:
     """Forecast with weather, soil, irrigation, crop, and management drivers."""
     delta_days = max(0.0, float(delta_days))
@@ -1154,6 +1167,7 @@ def forecast_step(
             management_events=management_events,
             process_day=process_day,
             delta_days=delta_days,
+            per_node_rng_seeds=per_node_rng_seeds,
         )
 
     if not ensemble:
@@ -1169,6 +1183,7 @@ def forecast_step(
         management_events=management_events,
         process_day=process_day,
         delta_days=delta_days,
+        per_node_rng_seeds=per_node_rng_seeds,
     )
     return {
         node_id: updated[position].tolist()
@@ -3855,6 +3870,18 @@ def benchmark_enkf_production_workloads(
 
         tiers.append({
             "tier": tier_name,
+            "workload_classification": (
+                "streaming_independent_tile_stress"
+                if use_streaming_tiles
+                else "full_parcel_materialized_enkf"
+            ),
+            "full_coupled_spatial_ensemble_materialized": not bool(use_streaming_tiles),
+            "equivalent_to_concurrent_plot_throughput": False,
+            "tile_halo_coupling": (
+                "independent_tiles_zero_halo_stress_only"
+                if use_streaming_tiles
+                else "full_grid_coupled"
+            ),
             "plot_shape": [int(n_rows), int(n_cols)],
             "n_nodes": n_nodes,
             "n_ensemble": n_ens_int,
@@ -3929,16 +3956,264 @@ def benchmark_enkf_production_workloads(
         "rss_source": rss_source,
         "baseline_process_rss_mb": round(baseline_rss_mb, 3),
         "peak_process_rss_mb": round(peak_rss_mb, 3),
+        "benchmark_scope_separation": {
+            "materialized_parcel_tiers": [
+                t["tier"] for t in tiers if t["workload_classification"] == "full_parcel_materialized_enkf"
+            ],
+            "streaming_independent_tile_stress_tiers": [
+                t["tier"] for t in tiers if t["workload_classification"] == "streaming_independent_tile_stress"
+            ],
+            "concurrent_plot_throughput_nodes_per_plot": c_nodes,
+            "conflation_prohibited_note": (
+                f"concurrent_plot_throughput_plots_per_sec is measured exclusively on {c_nodes}-node plots "
+                "and is NOT equivalent to 67,614-node or 500,000-node parcel throughput."
+            ),
+        },
         "concurrent_plot_throughput_plots_per_sec": round(conc_throughput, 4),
         "concurrent_plot_throughput": {
+            "workload_classification": "concurrent_small_parcel_throughput",
             "n_plots": c_n_plots,
             "plot_shape": [c_rows, c_cols],
+            "nodes_per_plot": c_nodes,
             "n_nodes_per_plot": c_nodes,
             "n_ensemble": n_ens_int,
             "completed_node_counts": conc_counts,
             "wall_time_ms": round(conc_elapsed_s * 1000.0, 4),
             "concurrent_plot_throughput_plots_per_sec": round(conc_throughput, 4),
+            "equivalent_to_500k_node_plots_per_sec": False,
             "process_rss_mb": round(conc_rss_mb, 3),
         },
         "tiers": tiers,
+    }
+
+
+def verify_spatial_tile_partition_invariance(
+    n_nodes: int = 400,
+    tile_sizes: Tuple[int, ...] = (400, 100, 50),
+    n_members: int = 20,
+    halo_radius: int = 0,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Verify exact numerical invariance of EnKF propagation + H_t assimilation across spatial tile partitions.
+
+    Runs the real array-native spatial ensemble filter (``forecast_step`` -> ``update_step_ht`` ->
+    ``clamp_ensemble``) on the EXACT SAME physical parcel ensemble and spatially varying observation
+    vector under:
+      1. Full-grid execution (single partition of ``n_nodes``), and
+      2. Multi-tile partitions for every ``tile_size`` in ``tile_sizes``.
+
+    For ``halo_radius == 0``, verifies exact invariance (``max_abs_mean_diff < 1e-10`` and
+    ``max_abs_std_diff < 1e-10``) under local diagonal observation operators and node-indexed
+    deterministic process noise. For ``halo_radius > 0``, builds a genuine non-local band-stencil
+    ``H_matrix`` of half-width ``halo_radius`` coupling nodes across tile boundaries, pads each
+    tile with a state halo of width ``2 * halo_radius`` (pixel halo ``>= halo_radius``), trims the
+    halo after assimilation, and verifies exact ``< 1e-10`` continuity across tile boundaries.
+    """
+    from datetime import timezone
+    from types import SimpleNamespace
+    from scipy import sparse
+
+    from ..geometry.support_contract import build_scene_valid_support
+
+    n_total = max(4, int(n_nodes))
+    n_ens = max(4, int(n_members))
+    r_halo = max(0, int(halo_radius))
+    seed_int = int(seed)
+
+    t0 = datetime(2026, 7, 1, 10, 0, tzinfo=timezone.utc)
+    weather_day = {
+        "precipitation_mm": 3.0,
+        "et0_mm": 4.2,
+        "temp_max_c": 31.0,
+        "temp_mean_c": 22.0,
+        "humidity_mean_pct": 60.0,
+        "solar_radiation_mj_m2": 20.5,
+    }
+    soil = {"field_capacity": 0.34, "wilting_point": 0.13, "rooting_depth_m": 0.45}
+    crop = {"crop_coefficient": 1.05}
+    priors = {"layer2": {"usable_as_prior": True, "growth_position": 0.55}}
+
+    all_node_ids = [f"mz_{i:05d}" for i in range(n_total)]
+    init_ens, _ = initialize_ensemble(
+        node_ids=all_node_ids,
+        n_ensemble=n_ens,
+        priors=priors,
+        crop_context=crop,
+        rng=random.Random(seed_int),
+        return_array=True,
+    )
+
+    # Spatially varying observation vectors over all n_total pixels
+    obs_rng = np.random.default_rng(seed_int + 17)
+    x_coord = np.linspace(-1.0, 1.0, n_total, dtype=float)
+    ndvi_profile = np.clip(0.62 + 0.10 * np.sin(3.0 * x_coord) + obs_rng.uniform(-0.015, 0.015, n_total), 0.20, 0.88)
+    b04_vec = np.full(n_total, 0.11, dtype=float) + obs_rng.uniform(-0.004, 0.004, n_total)
+    b08_vec = b04_vec * (1.0 + ndvi_profile) / np.maximum(0.05, 1.0 - ndvi_profile)
+    b05_vec = np.full(n_total, 0.15, dtype=float) + 0.01 * np.cos(2.0 * x_coord)
+    b06_vec = np.full(n_total, 0.25, dtype=float) + 0.015 * np.sin(2.0 * x_coord)
+    b8a_vec = b08_vec * 0.96
+    b11_vec = np.full(n_total, 0.19, dtype=float) + 0.02 * np.cos(4.0 * x_coord)
+    b12_vec = np.full(n_total, 0.13, dtype=float) + 0.01 * np.sin(4.0 * x_coord)
+
+    def _build_slice_scene(s_idx: int, e_idx: int, tag: str) -> Any:
+        length = e_idx - s_idx
+        scene = SimpleNamespace(
+            scene_id=f"tile_inv_{tag}",
+            sensor="S2",
+            acquisition_time=t0,
+            crs="EPSG:32631",
+            transform=(500000.0 + s_idx * 10.0, 10.0, 0.0, 4000000.0, 0.0, -10.0),
+            width=length,
+            height=1,
+            source_reality="real_raster",
+            real_provider_product=True,
+            cloud_fraction=0.05,
+            valid_fraction=1.0,
+            crop_stage="vegetative",
+            temporal_aggregation_days=1.0,
+            bands={
+                "B04": b04_vec[s_idx:e_idx].reshape(1, length).copy(),
+                "B08": b08_vec[s_idx:e_idx].reshape(1, length).copy(),
+                "B05": b05_vec[s_idx:e_idx].reshape(1, length).copy(),
+                "B06": b06_vec[s_idx:e_idx].reshape(1, length).copy(),
+                "B8A": b8a_vec[s_idx:e_idx].reshape(1, length).copy(),
+                "B11": b11_vec[s_idx:e_idx].reshape(1, length).copy(),
+                "B12": b12_vec[s_idx:e_idx].reshape(1, length).copy(),
+            },
+            masks={
+                "SCL": np.full((1, length), 4, dtype=np.int16),
+                "DATAMASK": np.ones((1, length), dtype=np.uint8),
+            },
+            valid_support=None,
+            valid_support_hash="",
+        )
+        build_scene_valid_support(scene)
+        return scene
+
+    # Build sparse observation operator H_full (local diagonal if halo_radius==0, else band stencil)
+    if r_halo == 0:
+        h_full = sparse.eye(n_total, format="csr", dtype=float)
+    else:
+        offsets = list(range(-r_halo, r_halo + 1))
+        diags_data = []
+        for off in offsets:
+            weight = 1.0 / (1.0 + abs(off))
+            diags_data.append(np.full(n_total - abs(off), weight, dtype=float))
+        h_raw = sparse.diags(diags_data, offsets=offsets, shape=(n_total, n_total), format="csr", dtype=float)
+        row_sums = np.asarray(h_raw.sum(axis=1)).reshape(-1)
+        h_full = (sparse.diags(1.0 / np.maximum(row_sums, 1e-12), format="csr") @ h_raw).tocsr()
+
+    # Deterministic per-node RNG seeds so stochastic process noise is invariant to tile partitioning
+    all_node_seeds = [seed_int * 1_000_003 + idx * 97 + 13 for idx in range(n_total)]
+
+    def _run_window(s_idx: int, e_idx: int, tag: str) -> Tuple[np.ndarray, List[Dict[str, Any]]]:
+        w_scene = _build_slice_scene(s_idx, e_idx, tag)
+        w_ids = all_node_ids[s_idx:e_idx]
+        w_h = h_full[s_idx:e_idx, s_idx:e_idx].tocsr()
+        w_op = SimpleNamespace(
+            scene_id=w_scene.scene_id,
+            source_crs=w_scene.crs,
+            valid_support_hash=w_scene.valid_support_hash,
+            target_resolution_m=10,
+            H_matrix=w_h,
+            node_ids=w_ids,
+            registration_uncertainty_m=0.0,
+        )
+        w_ens = forecast_step(
+            init_ens[s_idx:e_idx].copy(),
+            priors,
+            crop,
+            random.Random(seed_int + 1),
+            scenes=[w_scene],
+            weather_day=weather_day,
+            soil_context=soil,
+            process_day="2026-07-01",
+            delta_days=1.0,
+            per_node_rng_seeds=all_node_seeds[s_idx:e_idx],
+        )
+        w_ens, w_reports = update_step_ht(
+            w_ens,
+            w_scene,
+            w_op,
+            random.Random(seed_int + 2),
+            node_ids=w_ids,
+        )
+        return clamp_ensemble(w_ens), w_reports
+
+    # Full-grid reference execution
+    ref_post, ref_reports = _run_window(0, n_total, "full_ref")
+    ref_mean = np.mean(ref_post, axis=1)
+    ref_std = np.std(ref_post, axis=1, ddof=1)
+
+    # Exact causal domain-of-dependence for M sequential localized H^T H updates of radius r:
+    # each observation pass propagates boundary coupling by 2 * r nodes, so M sequential passes
+    # require state_halo = 2 * r * M (which is 0 when r == 0).
+    n_applied_obs = max(1, sum(1 for rep in ref_reports if rep.get("update_applied") is True))
+    state_halo = 2 * r_halo * n_applied_obs
+
+    partitions: List[Dict[str, Any]] = []
+    global_max_mean_diff = 0.0
+    global_max_std_diff = 0.0
+
+    for ts_raw in tile_sizes:
+        tile_sz = max(1, min(n_total, int(ts_raw)))
+        stitched = np.empty_like(ref_post)
+        n_tiles = 0
+        for start in range(0, n_total, tile_sz):
+            end = min(start + tile_sz, n_total)
+            ext_start = max(0, start - state_halo)
+            ext_end = min(n_total, end + state_halo)
+            tile_post, _ = _run_window(ext_start, ext_end, f"ts{tile_sz}_t{n_tiles}")
+            inner_s = start - ext_start
+            inner_e = inner_s + (end - start)
+            stitched[start:end] = tile_post[inner_s:inner_e]
+            n_tiles += 1
+
+        tile_mean = np.mean(stitched, axis=1)
+        tile_std = np.std(stitched, axis=1, ddof=1)
+        mean_diff = float(np.max(np.abs(tile_mean - ref_mean)))
+        std_diff = float(np.max(np.abs(tile_std - ref_std)))
+        global_max_mean_diff = max(global_max_mean_diff, mean_diff)
+        global_max_std_diff = max(global_max_std_diff, std_diff)
+        equiv = bool(mean_diff < 1e-10 and std_diff < 1e-10)
+        partitions.append({
+            "tile_size": tile_sz,
+            "n_tiles": n_tiles,
+            "halo_radius": r_halo,
+            "state_halo_width": state_halo,
+            "max_abs_mean_diff": mean_diff,
+            "max_abs_std_diff": std_diff,
+            "numerically_equivalent": equiv,
+        })
+
+    return {
+        "n_nodes": n_total,
+        "n_members": n_ens,
+        "halo_radius": r_halo,
+        "state_halo_width": state_halo,
+        "seed": seed_int,
+        "tile_sizes": [int(t) for t in tile_sizes],
+        "all_partitions_equivalent": all(p["numerically_equivalent"] for p in partitions),
+        "max_abs_mean_diff": global_max_mean_diff,
+        "max_abs_std_diff": global_max_std_diff,
+        "partitions": partitions,
+        "halo_coupling_requirements": {
+            "zero_halo_valid_for": (
+                "Local diagonal or tile-contained observation operators H_matrix with node-local "
+                "physical dynamics and node-indexed deterministic process-noise RNG."
+            ),
+            "nonlocal_operator_halo_requirement": (
+                "Non-local observation footprints of radius r require pixel halo >= r and state "
+                "halo >= 2*r*M across M sequential localized observation passes (discarding halo "
+                "margins after update) to guarantee exact seam-free continuity across tile boundaries."
+            ),
+            "nonlocal_covariance_and_graph_reg_requirement": (
+                "Global non-local background covariance localization or k-step graph-Laplacian "
+                "regularization requires halo exchange of at least the localization radius / k graph hops."
+            ),
+            "streaming_independent_tile_stress_scope": (
+                "500,000-node zero-halo streaming tile stress tests validate bounded memory and kernel "
+                "throughput for independent tiles only; coupled global spatial assimilation requires halo exchange."
+            ),
+        },
     }

@@ -350,20 +350,28 @@ test("World Model V3.1 operational spatial intelligence: variable resolution, fo
       geometry_hash: "sha256:geom123",
     },
     intervention_intelligence: {
-      evaluated_interventions: [{ event_id: "irr_1", event_type: "irrigation", hypothesis_verdict: "confounded_ambiguous" }],
-      detected_anomalies: [{ event_type: "rapid_vigor_drop" }],
+      evaluated_interventions: [{ event_id: "irr_1", event_type: "irrigation", hypothesis_verdict: "confounded_ambiguous", epistemic_classification: "confirmed" }],
+      detected_anomalies: [{ event_type: "rapid_vigor_drop", epistemic_classification: "inferred" }],
+      summary_counts: {
+        by_epistemic_classification: { detected: 0, inferred: 1, consistent: 0, confirmed: 1, causally_validated: 0 },
+      },
     },
     controlled_learning: {
       status: "CANDIDATE_SHADOW_ONLY",
+      execution_mode: "REAL_SEQUENTIAL_ENKF_KNKF_BMA_REPLAY",
       parameters_updated: false,
       production_promotion_blocked: true,
       eligible_sample_count: 18,
+      candidate_parameters: { q_scale: 1.1, r_scale: 1.05, knkf_blend_weight: 0.12 },
+      dataset_manifest_hash: "a".repeat(64),
       rollback_parameters: { q_scale: 1.0 },
     },
     continuous_prospective_qualification: {
       qualification_passed: false,
       qualification_status: "HOLD_INSUFFICIENT_INDEPENDENT_CYCLES",
       qualification_scope: "historical_as_of_cutoff",
+      knowledge_cutoff_K: "2026-08-15T23:59:59+00:00",
+      crop_confirmed_at: "2026-08-10T12:00:00+00:00",
       unique_observation_event_count: 3,
       effective_independent_observation_count: 2,
       distinct_seasons_evaluated: 1,
@@ -374,9 +382,14 @@ test("World Model V3.1 operational spatial intelligence: variable resolution, fo
   assert.equal(v4View.geographicalGridLineage?.cellFootprintAreaM2, 100);
   assert.equal(v4View.interventionIntelligence?.evaluatedCount, 1);
   assert.equal(v4View.interventionIntelligence?.anomalyCount, 1);
+  assert.equal(v4View.interventionIntelligence?.byEpistemicClassification?.confirmed, 1);
   assert.equal(v4View.controlledLearning?.status, "CANDIDATE_SHADOW_ONLY");
+  assert.equal(v4View.controlledLearning?.executionMode, "REAL_SEQUENTIAL_ENKF_KNKF_BMA_REPLAY");
+  assert.equal(v4View.controlledLearning?.knkfBlendWeight, 0.12);
   assert.equal(v4View.controlledLearning?.productionPromotionBlocked, true);
   assert.equal(v4View.controlledLearning?.rollbackAvailable, true);
+  assert.equal(v4View.continuousQualification?.knowledgeCutoffK, "2026-08-15T23:59:59+00:00");
+  assert.equal(v4View.continuousQualification?.cropConfirmedAt, "2026-08-10T12:00:00+00:00");
   assert.equal(v4View.continuousQualification?.effectiveIndependentObservations, 2);
   assert.equal(v4View.continuousQualification?.distinctSeasonsEvaluated, 1);
 });

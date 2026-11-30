@@ -1,17 +1,27 @@
-"""Controlled Scientific Learning & Safe Parameter Governance (ASMAE V4-E).
+"""Controlled Scientific Learning & Safe Parameter Governance (ASMAE V4-E / V4.1-D).
 
 Proposes bounded, non-circular, cryptographically auditable parameter updates for
-EnKF process/observation noise scales (``q_scale``, ``r_scale``) and Dirichlet-regularized
-BMA expert weights strictly from:
-  - worldline-verified prospective forecast scores with frozen persistence baselines
-    (``worldline_verified is True`` and ``y_pers is not None``), and
-  - strictly out-of-sample walk-forward residuals (never in-sample assimilated states).
+EnKF process/observation noise scales (``q_scale``, ``r_scale``), bounded KNKF
+learned residual blend weight (``knkf_blend_weight`` in ``[0.0, 0.35]``), and
+Dirichlet-regularized BMA specialist weights strictly through:
+  - ``LearningDatasetAdmissionContract`` (V4-P1-06): fail-closed admission of
+    worldline-verified prospective score receipts and affirmatively out-of-sample
+    walk-forward residuals, canonical observation deduplication, validation-ID reuse
+    prevention, and deterministic SHA-256 dataset manifest hashing.
+  - Real Sequential EnKF/KNKF+BMA Held-Out Candidate Execution (V4.1-D): executes
+    the genuine sequential Kalman/EnKF state-covariance recursion with BMA prior
+    fusion and train-fitted KNKF residual correction (or an external full
+    reconstructor callback) and scores strictly out-of-sample prior predictions
+    before assimilating each held-out observation.
 
 Safety invariants:
-  - Minimum verified sample floor (default 15): below floor -> ``WITHHELD_INSUFFICIENT_EVIDENCE``.
-  - Chronological train / held-out tail split (non-circular evaluation).
+  - Minimum verified sample floor (default 15) and minimum fresh held-out validation
+    floor (>= 2): below floor -> ``WITHHELD_INSUFFICIENT_EVIDENCE``.
+  - Chronological train / held-out tail split with validation observation reuse
+    exclusion (non-circular evaluation, prevents selection overfitting).
   - Bounded per-cycle updates (``max_relative_step <= 0.15`` default), hard clamped
-    scales ``[0.5, 2.5]``, minimum expert weight floor ``>= 0.05``, simplex normalization.
+    scales ``[0.5, 2.5]``, ``knkf_blend_weight`` in ``[0.0, 0.35]``, minimum expert
+    weight floor ``>= 0.05``, simplex normalization.
   - Mandatory held-out improvement & calibration gate:
     ``candidate_crps < baseline_crps``, ``candidate_rmse <= baseline_rmse + 1e-6``,
     ``0.50 <= candidate_coverage_1sigma <= 0.90``, ``candidate_coverage_2sigma >= 0.80``.
@@ -28,8 +38,8 @@ import hashlib
 import json
 import math
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from datetime import date, datetime, timezone
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 CONTRACT_VERSION = "asmae_controlled_learning_v4"
 
@@ -46,15 +56,22 @@ _DISALLOWED_SOURCE_TOKENS: frozenset[str] = frozenset({
 
 _Q_R_MIN_SCALE = 0.5
 _Q_R_MAX_SCALE = 2.5
+_KNKF_MIN_WEIGHT = 0.0
+_KNKF_MAX_WEIGHT = 0.35
 _MIN_EXPERT_WEIGHT = 0.05
+
+_DEFAULT_OBS_VAR_FRAC = 0.35
+_STATE_CARRY_RHO0 = 0.15
+_STATE_CARRY_TAU_DAYS = 14.0
 
 
 def _canonical_json(payload: Mapping[str, Any]) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str, ensure_ascii=True)
 
 
-def _sha256_payload(payload: Mapping[str, Any]) -> str:
-    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+def _sha256_payload(payload: Any) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str, ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _finite_float(val: Any) -> Optional[float]:
@@ -67,23 +84,30 @@ def _finite_float(val: Any) -> Optional[float]:
         return None
 
 
-def _parse_sort_ts(raw: Any) -> float:
+def _parse_utc(raw: Any) -> Optional[datetime]:
     if raw is None:
-        return 0.0
+        return None
     if isinstance(raw, datetime):
-        dt = raw.astimezone(timezone.utc) if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
+        return raw.astimezone(timezone.utc) if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+    if isinstance(raw, date):
+        return datetime(raw.year, raw.month, raw.day, tzinfo=timezone.utc)
     txt = str(raw).strip()
     if not txt:
-        return 0.0
-    if txt.endswith("Z"):
+        return None
+    if len(txt) == 10 and txt[4] == "-" and txt[7] == "-":
+        txt = f"{txt}T00:00:00+00:00"
+    elif txt.endswith("Z"):
         txt = txt[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(txt)
-        dt = dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
+        return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
     except ValueError:
-        return 0.0
+        return None
+
+
+def _parse_sort_ts(raw: Any) -> float:
+    dt = _parse_utc(raw)
+    return dt.timestamp() if dt is not None else 0.0
 
 
 def _gaussian_crps(y_obs: float, mu: float, sigma: float) -> float:
@@ -98,6 +122,7 @@ def _canonicalize_parameters(
     bma_weights: Mapping[str, float],
     q_scale: float,
     r_scale: float,
+    knkf_blend_weight: float = 0.0,
 ) -> Dict[str, Any]:
     clean_w: Dict[str, float] = {}
     for k, v in sorted(bma_weights.items()):
@@ -112,10 +137,12 @@ def _canonicalize_parameters(
         if abs(drift) > 0.0:
             max_k = max(clean_w.keys(), key=lambda key: clean_w[key])
             clean_w[max_k] = round(clean_w[max_k] + drift, 8)
+    knkf_clean = max(_KNKF_MIN_WEIGHT, min(_KNKF_MAX_WEIGHT, float(knkf_blend_weight)))
     return {
         "bma_weights": clean_w,
         "q_scale": round(float(q_scale), 6),
         "r_scale": round(float(r_scale), 6),
+        "knkf_blend_weight": round(knkf_clean, 6),
     }
 
 
@@ -137,7 +164,6 @@ def _project_bounded_simplex(
         tot = max(1e-12, hi_sum)
         return {k: upper[k] / tot for k in keys}
 
-    # Find scalar shift tau such that sum(clamp(target[k] + tau, lower[k], upper[k])) == 1.0
     lo_tau = min(lower[k] - target[k] for k in keys) - 1.0
     hi_tau = max(upper[k] - target[k] for k in keys) + 1.0
     for _ in range(80):
@@ -149,11 +175,363 @@ def _project_bounded_simplex(
             hi_tau = mid
     tau = 0.5 * (lo_tau + hi_tau)
     proj = {k: max(lower[k], min(upper[k], target[k] + tau)) for k in keys}
-    # Final tiny renormalization keeping strict bounds
     s_final = sum(proj.values())
     if s_final > 0.0 and abs(s_final - 1.0) > 1e-12:
         proj = {k: v / s_final for k, v in proj.items()}
     return proj
+
+
+@dataclass(frozen=True)
+class LearningDatasetAdmissionContract:
+    """Fail-closed admission, deduplication, and manifest contract for controlled learning (V4-P1-06)."""
+
+    effective_cutoff_iso: Optional[str] = None
+    require_prospective_qualification_boundary: bool = True
+    require_explicit_oos_flag: bool = True
+    deduplicate_realized_observations: bool = True
+
+    @staticmethod
+    def _is_disallowed_source(rec: Mapping[str, Any]) -> bool:
+        for key in ("observation_source", "source", "verification_mode"):
+            raw = str(rec.get(key) or "").strip().lower()
+            if not raw:
+                continue
+            if raw == "canonical_worldline_verified":
+                continue
+            if any(tok in raw for tok in _DISALLOWED_SOURCE_TOKENS):
+                return True
+        return False
+
+    @staticmethod
+    def _extract_expert_errors(rec: Mapping[str, Any], *, y_obs: float) -> Optional[Dict[str, float]]:
+        raw_errs = rec.get("expert_errors")
+        if isinstance(raw_errs, Mapping) and raw_errs:
+            parsed = {
+                str(k): float(v)
+                for k, v in raw_errs.items()
+                if _finite_float(v) is not None
+            }
+            if parsed:
+                return parsed
+        raw_preds = rec.get("expert_preds")
+        if isinstance(raw_preds, Mapping) and raw_preds:
+            parsed = {
+                str(k): float(v) - y_obs
+                for k, v in raw_preds.items()
+                if _finite_float(v) is not None
+            }
+            if parsed:
+                return parsed
+        return None
+
+    @staticmethod
+    def _resolve_crop_season(rec: Mapping[str, Any]) -> str:
+        cs = str(rec.get("crop_season_id") or "").strip()
+        if cs:
+            return cs
+        ct = str(rec.get("crop_type") or "").strip()
+        sy = str(rec.get("season_year") or "").strip()
+        if ct and sy:
+            return f"{ct}:{sy}"
+        return ""
+
+    def admit_records(
+        self,
+        *,
+        prospective_score_receipts: Sequence[Any],
+        historical_walkforward_residuals: Sequence[Any],
+        effective_cutoff_dt: Optional[datetime] = None,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        """Apply strict fail-closed admission & canonical realized-observation deduplication."""
+        admitted_raw: List[Dict[str, Any]] = []
+        rejected_by_reason: Dict[str, int] = {}
+
+        def _reject(reason: str) -> None:
+            rejected_by_reason[reason] = rejected_by_reason.get(reason, 0) + 1
+
+        eff_cutoff_ts = effective_cutoff_dt.timestamp() if effective_cutoff_dt is not None else None
+
+        # 1. Prospective score receipts (all V4 prospective qualification boundaries enforced)
+        prospective_list = list(prospective_score_receipts or ())
+        for idx, raw_r in enumerate(prospective_list):
+            rec = (
+                raw_r.to_dict()
+                if hasattr(raw_r, "to_dict")
+                else (dict(raw_r) if isinstance(raw_r, Mapping) else None)
+            )
+            if rec is None:
+                _reject("prospective_invalid_record_type")
+                continue
+            if rec.get("worldline_verified") is not True:
+                _reject("prospective_worldline_not_verified")
+                continue
+            if rec.get("prospective_qualification_eligible") is False:
+                _reject("prospective_qualification_ineligible")
+                continue
+            auth_mode = str(rec.get("issuance_authority_mode") or "").strip().upper()
+            if auth_mode == "HISTORICAL_SIMULATION_NON_PROSPECTIVE":
+                _reject("prospective_historical_simulation_non_prospective")
+                continue
+            if rec.get("baseline_frozen_at_issuance") is False:
+                _reject("prospective_baseline_not_frozen_at_issuance")
+                continue
+            y_pers = _finite_float(rec.get("y_pers"))
+            if y_pers is None:
+                _reject("prospective_missing_or_nonfinite_y_pers")
+                continue
+            if self._is_disallowed_source(rec):
+                _reject("prospective_disallowed_source")
+                continue
+
+            forecast_id = str(rec.get("forecast_id") or "").strip()
+            obs_id = str(
+                rec.get("observation_event_id")
+                or rec.get("obs_event_id")
+                or rec.get("matched_observation_event_id")
+                or ""
+            ).strip()
+            model_version = str(rec.get("model_version") or "").strip()
+            channel = str(rec.get("channel") or "").strip().lower()
+            if not forecast_id or not obs_id or not model_version or not channel:
+                _reject("prospective_missing_required_identity_fields")
+                continue
+
+            y_obs = _finite_float(rec.get("y_obs"))
+            y_pred = _finite_float(rec.get("y_pred"))
+            pred_sigma = _finite_float(rec.get("pred_sigma"))
+            if y_obs is None or y_pred is None or pred_sigma is None or pred_sigma <= 0.0:
+                _reject("prospective_invalid_numeric_fields")
+                continue
+
+            observed_dt = _parse_utc(rec.get("observed_at"))
+            obs_comm_dt = _parse_utc(rec.get("obs_committed_at"))
+            scored_dt = _parse_utc(rec.get("scored_at"))
+            if eff_cutoff_ts is not None:
+                if observed_dt is None or obs_comm_dt is None or scored_dt is None:
+                    _reject("prospective_missing_bitemporal_timestamps")
+                    continue
+                if (
+                    observed_dt.timestamp() > eff_cutoff_ts
+                    or obs_comm_dt.timestamp() > eff_cutoff_ts
+                    or scored_dt.timestamp() > eff_cutoff_ts
+                ):
+                    _reject("prospective_after_cutoff")
+                    continue
+
+            ts_raw = rec.get("observed_at") or rec.get("scored_at") or rec.get("acquisition_time") or ""
+            lead_days = _finite_float(
+                rec.get("actual_lead_days")
+                if rec.get("actual_lead_days") is not None
+                else rec.get("horizon_days")
+            )
+            obs_sigma = _finite_float(rec.get("obs_sigma"))
+            exp_errs = self._extract_expert_errors(rec, y_obs=y_obs)
+            admitted_raw.append({
+                "origin": "prospective_verified",
+                "obs_id": obs_id,
+                "canonical_obs_key": f"{obs_id}::{channel}",
+                "forecast_id": forecast_id,
+                "model_version": model_version,
+                "channel": channel,
+                "crop_season_id": self._resolve_crop_season(rec),
+                "timestamp": str(ts_raw),
+                "sort_ts": _parse_sort_ts(ts_raw),
+                "lead_days": lead_days if (lead_days is not None and lead_days >= 0.0) else float("inf"),
+                "orig_idx": idx,
+                "y_obs": y_obs,
+                "y_pred": y_pred,
+                "pred_sigma": pred_sigma,
+                "obs_sigma": obs_sigma if (obs_sigma is not None and obs_sigma > 0.0) else None,
+                "y_pers": y_pers,
+                "expert_errors": exp_errs,
+            })
+
+        # 2. Historical walk-forward residuals (strict affirmative is_out_of_sample=True)
+        hist_list = list(historical_walkforward_residuals or ())
+        base_idx = len(prospective_list)
+        for offset, raw_r in enumerate(hist_list):
+            rec = (
+                raw_r.to_dict()
+                if hasattr(raw_r, "to_dict")
+                else (dict(raw_r) if isinstance(raw_r, Mapping) else None)
+            )
+            if rec is None:
+                _reject("historical_invalid_record_type")
+                continue
+            if rec.get("is_in_sample") is True or rec.get("assimilated") is True:
+                _reject("historical_in_sample_or_assimilated")
+                continue
+            if rec.get("is_out_of_sample") is not True:
+                _reject("historical_missing_or_false_is_out_of_sample")
+                continue
+            if self._is_disallowed_source(rec):
+                _reject("historical_disallowed_source")
+                continue
+
+            channel = str(rec.get("channel") or "").strip().lower()
+            if not channel:
+                _reject("historical_missing_channel")
+                continue
+            crop_season_id = self._resolve_crop_season(rec)
+            if not crop_season_id:
+                _reject("historical_missing_crop_season")
+                continue
+
+            ts_raw = rec.get("acquisition_time") or rec.get("observed_at") or rec.get("timestamp") or ""
+            ts_str = str(ts_raw).strip()
+            obs_event_id = str(
+                rec.get("observation_event_id")
+                or rec.get("obs_event_id")
+                or rec.get("matched_observation_event_id")
+                or ""
+            ).strip()
+            scene_id = str(rec.get("scene_id") or "").strip()
+            if obs_event_id:
+                obs_id = obs_event_id
+            elif scene_id and ts_str:
+                obs_id = f"{scene_id}@{ts_str}"
+            else:
+                _reject("historical_missing_observation_identifier")
+                continue
+
+            y_obs = _finite_float(rec.get("y_obs"))
+            y_pred = _finite_float(
+                rec.get("y_pred")
+                if rec.get("y_pred") is not None
+                else (rec.get("y_asmae") if rec.get("y_asmae") is not None else rec.get("y_pred_prior"))
+            )
+            pred_sigma = _finite_float(
+                rec.get("pred_sigma") if rec.get("pred_sigma") is not None else rec.get("sigma_pred")
+            )
+            if y_obs is None or y_pred is None or pred_sigma is None or pred_sigma <= 0.0:
+                _reject("historical_invalid_numeric_fields")
+                continue
+
+            ts_dt = _parse_utc(ts_raw)
+            if eff_cutoff_ts is not None:
+                if ts_dt is None or ts_dt.timestamp() > eff_cutoff_ts:
+                    _reject("historical_after_cutoff_or_missing_timestamp")
+                    continue
+                for comm_key in ("obs_committed_at", "committed_at"):
+                    if rec.get(comm_key) is not None and str(rec.get(comm_key)).strip():
+                        c_dt = _parse_utc(rec.get(comm_key))
+                        if c_dt is None or c_dt.timestamp() > eff_cutoff_ts:
+                            _reject("historical_committed_after_cutoff")
+                            break
+                else:
+                    pass
+                # If inner break triggered, continue outer loop
+                if any(
+                    rec.get(k) is not None
+                    and str(rec.get(k)).strip()
+                    and ((_parse_utc(rec.get(k)) is None) or (_parse_utc(rec.get(k)).timestamp() > eff_cutoff_ts))
+                    for k in ("obs_committed_at", "committed_at")
+                ):
+                    continue
+
+            lead_days = _finite_float(
+                rec.get("actual_lead_days")
+                if rec.get("actual_lead_days") is not None
+                else rec.get("horizon_days")
+            )
+            obs_sigma = _finite_float(rec.get("obs_sigma"))
+            exp_errs = self._extract_expert_errors(rec, y_obs=y_obs)
+            admitted_raw.append({
+                "origin": "historical_walkforward_oos",
+                "obs_id": obs_id,
+                "canonical_obs_key": f"{obs_id}::{channel}",
+                "forecast_id": str(rec.get("forecast_id") or f"wf_{obs_id}"),
+                "model_version": str(rec.get("model_version") or "walkforward_oos"),
+                "channel": channel,
+                "crop_season_id": crop_season_id,
+                "timestamp": ts_str,
+                "sort_ts": ts_dt.timestamp() if ts_dt is not None else 0.0,
+                "lead_days": lead_days if (lead_days is not None and lead_days >= 0.0) else float("inf"),
+                "orig_idx": base_idx + offset,
+                "y_obs": y_obs,
+                "y_pred": y_pred,
+                "pred_sigma": pred_sigma,
+                "obs_sigma": obs_sigma if (obs_sigma is not None and obs_sigma > 0.0) else None,
+                "y_pers": _finite_float(rec.get("y_pers")),
+                "expert_errors": exp_errs,
+            })
+
+        # 3. Canonical deduplication per realized (obs_id, channel)
+        admitted_before_dedup = len(admitted_raw)
+        if self.deduplicate_realized_observations:
+            grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+            for rec in admitted_raw:
+                key = (rec["obs_id"], rec["channel"])
+                grouped.setdefault(key, []).append(rec)
+
+            deduped: List[Dict[str, Any]] = []
+            dedup_dropped = 0
+            for key in sorted(grouped.keys()):
+                bucket = grouped[key]
+                bucket.sort(
+                    key=lambda r: (
+                        0 if r["origin"] == "prospective_verified" else 1,
+                        r["lead_days"],
+                        r["sort_ts"],
+                        r["forecast_id"],
+                        r["orig_idx"],
+                    )
+                )
+                deduped.append(bucket[0])
+                dedup_dropped += len(bucket) - 1
+        else:
+            deduped = list(admitted_raw)
+            dedup_dropped = 0
+
+        deduped.sort(key=lambda r: (r["sort_ts"], r["obs_id"], r["channel"], r["orig_idx"]))
+        rejected_total = sum(rejected_by_reason.values())
+        audit = {
+            "effective_cutoff": effective_cutoff_dt.isoformat() if effective_cutoff_dt is not None else None,
+            "raw_prospective_count": len(prospective_list),
+            "raw_historical_count": len(hist_list),
+            "admitted_before_dedup_count": admitted_before_dedup,
+            "deduplicated_observation_count": dedup_dropped,
+            "eligible_sample_count": len(deduped),
+            "rejected_count": rejected_total,
+            "rejected_by_reason": dict(sorted(rejected_by_reason.items())),
+            "excluded_reused_validation_count": 0,
+        }
+        return deduped, audit
+
+    @staticmethod
+    def compute_dataset_manifest_hash(
+        records: Sequence[Mapping[str, Any]],
+        *,
+        train_obs_keys: Sequence[str] = (),
+        heldout_obs_keys: Sequence[str] = (),
+        excluded_reused_keys: Sequence[str] = (),
+    ) -> str:
+        train_set = set(train_obs_keys)
+        heldout_set = set(heldout_obs_keys)
+        reused_set = set(excluded_reused_keys)
+        entries = []
+        for r in records:
+            ck = str(r.get("canonical_obs_key") or "")
+            if ck in heldout_set:
+                split_tag = "heldout"
+            elif ck in reused_set:
+                split_tag = "excluded_reused_validation"
+            elif ck in train_set:
+                split_tag = "train"
+            else:
+                split_tag = "withheld"
+            entries.append({
+                "obs_id": str(r.get("obs_id") or ""),
+                "forecast_id": str(r.get("forecast_id") or ""),
+                "model_version": str(r.get("model_version") or ""),
+                "channel": str(r.get("channel") or ""),
+                "crop_season_id": str(r.get("crop_season_id") or ""),
+                "origin": str(r.get("origin") or ""),
+                "timestamp": str(r.get("timestamp") or ""),
+                "split": split_tag,
+            })
+        entries.sort(key=lambda e: (e["timestamp"], e["obs_id"], e["channel"], e["forecast_id"]))
+        return _sha256_payload({"manifest_version": "learning_dataset_manifest_v4_1", "entries": entries})
 
 
 @dataclass(frozen=True)
@@ -164,6 +542,7 @@ class LearningProposalReceipt:
     proposal_id: str
     created_at: str
     status: str
+    execution_mode: str
     parameters_updated: bool
     production_promotion_blocked: bool
     plot_qualified: bool
@@ -180,6 +559,10 @@ class LearningProposalReceipt:
     rollback_parameters: Dict[str, Any]
     previous_parameter_hash: str
     candidate_parameter_hash: str
+    dataset_manifest_hash: str
+    validation_observation_ids: List[str]
+    dataset_admission_audit: Dict[str, Any]
+    kalman_replay_diagnostics: Dict[str, Any]
     train_diagnostics: Dict[str, Any]
     heldout_metrics: Dict[str, Any]
     block_reasons: Tuple[str, ...]
@@ -188,6 +571,7 @@ class LearningProposalReceipt:
     def body_dict(self) -> Dict[str, Any]:
         d = asdict(self)
         d["block_reasons"] = list(self.block_reasons)
+        d["validation_observation_ids"] = list(self.validation_observation_ids)
         d.pop("receipt_sha256", None)
         return d
 
@@ -215,6 +599,7 @@ def verify_rollback(
     restored_bma_weights: Optional[Mapping[str, float]] = None,
     restored_q_scale: Optional[float] = None,
     restored_r_scale: Optional[float] = None,
+    restored_knkf_blend_weight: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Deterministically verify that restored parameters match a receipt's rollback snapshot."""
     if isinstance(receipt, LearningProposalReceipt):
@@ -230,8 +615,13 @@ def verify_rollback(
     eff_bma = rb.get("bma_weights") or {} if restored_bma_weights is None else restored_bma_weights
     eff_q = float(rb.get("q_scale", 1.0)) if restored_q_scale is None else float(restored_q_scale)
     eff_r = float(rb.get("r_scale", 1.0)) if restored_r_scale is None else float(restored_r_scale)
+    eff_knkf = (
+        float(rb.get("knkf_blend_weight", 0.0))
+        if restored_knkf_blend_weight is None
+        else float(restored_knkf_blend_weight)
+    )
 
-    restored_canon = _canonicalize_parameters(eff_bma, eff_q, eff_r)
+    restored_canon = _canonicalize_parameters(eff_bma, eff_q, eff_r, eff_knkf)
     restored_hash = _sha256_payload(restored_canon)
 
     return {
@@ -243,7 +633,7 @@ def verify_rollback(
 
 
 class ControlledScientificLearner:
-    """Bounded, held-out gated scientific learner for ASMAE noise scales and BMA weights (V4-E)."""
+    """Bounded, held-out gated scientific learner for ASMAE noise scales, KNKF & BMA weights (V4-E / V4.1-D)."""
 
     @staticmethod
     def verify_rollback(
@@ -252,177 +642,320 @@ class ControlledScientificLearner:
         restored_bma_weights: Optional[Mapping[str, float]] = None,
         restored_q_scale: Optional[float] = None,
         restored_r_scale: Optional[float] = None,
+        restored_knkf_blend_weight: Optional[float] = None,
     ) -> Dict[str, Any]:
         return verify_rollback(
             receipt,
             restored_bma_weights=restored_bma_weights,
             restored_q_scale=restored_q_scale,
             restored_r_scale=restored_r_scale,
+            restored_knkf_blend_weight=restored_knkf_blend_weight,
         )
 
     @staticmethod
-    def _is_disallowed_source(rec: Mapping[str, Any]) -> bool:
-        for key in ("observation_source", "source", "verification_mode"):
-            raw = str(rec.get(key) or "").strip().lower()
-            if not raw:
-                continue
-            if raw == "canonical_worldline_verified":
-                continue
-            if any(tok in raw for tok in _DISALLOWED_SOURCE_TOKENS):
-                return True
-        return False
-
-    def _extract_eligible_records(
-        self,
-        *,
-        prospective_score_receipts: Sequence[Any],
-        historical_walkforward_residuals: Sequence[Any],
-    ) -> Tuple[List[Dict[str, Any]], int]:
-        eligible: List[Dict[str, Any]] = []
-        ignored = 0
-
-        # 1. Prospective receipts: STRICTLY worldline_verified is True AND y_pers is not None
-        for idx, raw_r in enumerate(prospective_score_receipts or ()):
-            rec = raw_r.to_dict() if hasattr(raw_r, "to_dict") else (dict(raw_r) if isinstance(raw_r, Mapping) else None)
-            if rec is None:
-                ignored += 1
-                continue
-            if rec.get("worldline_verified") is not True:
-                ignored += 1
-                continue
-            y_pers = _finite_float(rec.get("y_pers"))
-            if y_pers is None:
-                ignored += 1
-                continue
-            if self._is_disallowed_source(rec):
-                ignored += 1
-                continue
-            y_obs = _finite_float(rec.get("y_obs"))
-            y_pred = _finite_float(rec.get("y_pred"))
-            pred_sigma = _finite_float(rec.get("pred_sigma"))
-            if y_obs is None or y_pred is None or pred_sigma is None or pred_sigma <= 0.0:
-                ignored += 1
-                continue
-            exp_errs = self._extract_expert_errors(rec, y_obs=y_obs)
-            ts_raw = rec.get("observed_at") or rec.get("scored_at") or rec.get("acquisition_time") or ""
-            eligible.append({
-                "origin": "prospective_verified",
-                "timestamp": str(ts_raw),
-                "sort_ts": _parse_sort_ts(ts_raw),
-                "orig_idx": idx,
-                "y_obs": y_obs,
-                "y_pred": y_pred,
-                "pred_sigma": pred_sigma,
-                "y_pers": y_pers,
-                "expert_errors": exp_errs,
-            })
-
-        # 2. Out-of-sample walk-forward residuals (NEVER in-sample assimilated states!)
-        base_idx = len(prospective_score_receipts or ())
-        for offset, raw_r in enumerate(historical_walkforward_residuals or ()):
-            rec = raw_r.to_dict() if hasattr(raw_r, "to_dict") else (dict(raw_r) if isinstance(raw_r, Mapping) else None)
-            if rec is None:
-                ignored += 1
-                continue
-            if rec.get("is_in_sample") is True or rec.get("assimilated") is True:
-                ignored += 1
-                continue
-            if "is_out_of_sample" in rec and rec.get("is_out_of_sample") is not True:
-                ignored += 1
-                continue
-            if self._is_disallowed_source(rec):
-                ignored += 1
-                continue
-            y_obs = _finite_float(rec.get("y_obs"))
-            y_pred = _finite_float(
-                rec.get("y_pred")
-                if rec.get("y_pred") is not None
-                else (rec.get("y_asmae") if rec.get("y_asmae") is not None else rec.get("y_pred_prior"))
-            )
-            pred_sigma = _finite_float(
-                rec.get("pred_sigma") if rec.get("pred_sigma") is not None else rec.get("sigma_pred")
-            )
-            if y_obs is None or y_pred is None or pred_sigma is None or pred_sigma <= 0.0:
-                ignored += 1
-                continue
-            exp_errs = self._extract_expert_errors(rec, y_obs=y_obs)
-            ts_raw = rec.get("acquisition_time") or rec.get("observed_at") or rec.get("timestamp") or ""
-            eligible.append({
-                "origin": "historical_walkforward_oos",
-                "timestamp": str(ts_raw),
-                "sort_ts": _parse_sort_ts(ts_raw),
-                "orig_idx": base_idx + offset,
-                "y_obs": y_obs,
-                "y_pred": y_pred,
-                "pred_sigma": pred_sigma,
-                "y_pers": _finite_float(rec.get("y_pers")),
-                "expert_errors": exp_errs,
-            })
-
-        eligible.sort(key=lambda r: (r["sort_ts"], r["orig_idx"]))
-        return eligible, ignored
-
-    @staticmethod
-    def _extract_expert_errors(rec: Mapping[str, Any], *, y_obs: float) -> Optional[Dict[str, float]]:
-        raw_errs = rec.get("expert_errors")
-        if isinstance(raw_errs, Mapping) and raw_errs:
-            parsed = {
-                str(k): float(v)
-                for k, v in raw_errs.items()
-                if _finite_float(v) is not None
-            }
-            if parsed:
-                return parsed
-        raw_preds = rec.get("expert_preds")
-        if isinstance(raw_preds, Mapping) and raw_preds:
-            parsed = {
-                str(k): float(v) - y_obs
-                for k, v in raw_preds.items()
-                if _finite_float(v) is not None
-            }
-            if parsed:
-                return parsed
-        return None
-
-    @staticmethod
-    def _evaluate_split(
-        records: Sequence[Dict[str, Any]],
+    def _model_prediction_for_record(
+        rec: Mapping[str, Any],
         *,
         bma_weights: Mapping[str, float],
-        sigma_multiplier: float,
         use_bma_for_mean: bool,
-    ) -> Dict[str, float]:
-        crps_vals: List[float] = []
-        sq_errs: List[float] = []
-        cov1 = 0
-        cov2 = 0
-        for r in records:
-            y_obs = float(r["y_obs"])
-            if use_bma_for_mean and r.get("expert_errors"):
-                errs_map: Mapping[str, float] = r["expert_errors"]
-                if all(k in errs_map for k in bma_weights):
-                    bma_err = sum(float(bma_weights[k]) * float(errs_map[k]) for k in bma_weights)
-                    y_hat = y_obs + bma_err
-                else:
-                    y_hat = float(r["y_pred"])
-            else:
-                y_hat = float(r["y_pred"])
-            sig = max(1e-6, float(r["pred_sigma"]) * float(sigma_multiplier))
-            err = y_hat - y_obs
-            abs_z = abs(err) / sig
-            crps_vals.append(_gaussian_crps(y_obs, y_hat, sig))
-            sq_errs.append(err * err)
-            if abs_z <= 1.0:
-                cov1 += 1
-            if abs_z <= 2.0:
-                cov2 += 1
+    ) -> float:
+        y_obs = float(rec["y_obs"])
+        if use_bma_for_mean and rec.get("expert_errors"):
+            errs_map: Mapping[str, float] = rec["expert_errors"]
+            if bma_weights and all(k in errs_map for k in bma_weights):
+                bma_err = sum(float(bma_weights[k]) * float(errs_map[k]) for k in bma_weights)
+                return y_obs + bma_err
+        return float(rec["y_pred"])
 
-        n = max(1, len(records))
+    @staticmethod
+    def _fit_knkf_residual_models(
+        train_records: Sequence[Dict[str, Any]],
+        *,
+        bma_weights: Mapping[str, float],
+        use_bma_for_mean: bool,
+        cur_knkf: float,
+        max_step: float,
+    ) -> Tuple[Dict[str, Dict[str, float]], float, float]:
+        """Fit per-channel Ridge-regularized lag-1 KNKF residual predictors strictly on train_records.
+
+        Returns ``(per_channel_models, proposed_knkf_blend_weight, train_r2)``.
+        """
+        by_ch: Dict[str, List[float]] = {}
+        for r in train_records:
+            ch = str(r.get("channel") or "default")
+            y_model = ControlledScientificLearner._model_prediction_for_record(
+                r, bma_weights=bma_weights, use_bma_for_mean=use_bma_for_mean
+            )
+            by_ch.setdefault(ch, []).append(float(r["y_obs"]) - y_model)
+
+        models: Dict[str, Dict[str, float]] = {}
+        all_e: List[float] = []
+        all_rhat: List[float] = []
+
+        for ch, errs in by_ch.items():
+            n = len(errs)
+            if n < 3:
+                models[ch] = {"bias": 0.0, "phi": 0.0}
+                continue
+            mean_e = sum(errs) / n
+            # Ridge shrinkage on mean bias
+            bias = (n / (n + 4.0)) * mean_e
+            centered = [e - mean_e for e in errs]
+            num = sum(centered[i - 1] * centered[i] for i in range(1, n))
+            den = sum(centered[i - 1] ** 2 for i in range(1, n)) + 1e-4
+            phi = max(-0.85, min(0.85, num / den))
+            models[ch] = {"bias": bias, "phi": phi}
+
+            prev_e = 0.0
+            for e in errs:
+                rhat = bias + phi * (prev_e - mean_e)
+                all_e.append(e)
+                all_rhat.append(rhat)
+                prev_e = e
+            models[ch]["mean_e"] = mean_e
+
+        if len(all_e) < 3:
+            return models, cur_knkf, 0.0
+
+        mse_base = sum(e * e for e in all_e) / len(all_e)
+        rhat_sq = sum(rh * rh for rh in all_rhat)
+        dot_er = sum(e * rh for e, rh in zip(all_e, all_rhat))
+
+        # Evaluate raw R^2 of the KNKF residual predictor on train_records
+        if mse_base <= 1e-12 or rhat_sq <= 1e-12 or dot_er <= 0.0:
+            return models, max(_KNKF_MIN_WEIGHT, cur_knkf - max_step) if cur_knkf > 0.0 else 0.0, 0.0
+
+        # Closed-form ridge optimum w* in [0.0, 0.35]
+        ridge_pen = 0.20 * len(all_e) * mse_base
+        w_opt = max(_KNKF_MIN_WEIGHT, min(_KNKF_MAX_WEIGHT, dot_er / (rhat_sq + ridge_pen)))
+        # Compute achieved train R^2 with unit residual vs w_opt
+        mse_knkf = sum((e - w_opt * rh) ** 2 for e, rh in zip(all_e, all_rhat)) / len(all_e)
+        train_r2 = max(0.0, 1.0 - (mse_knkf / max(1e-12, mse_base)))
+
+        if train_r2 < 0.05:
+            # Weak residual signal: do not inflate KNKF blend weight
+            w_target = 0.0
+        else:
+            w_target = w_opt
+
+        lo_w = max(_KNKF_MIN_WEIGHT, cur_knkf - max_step)
+        hi_w = min(_KNKF_MAX_WEIGHT, cur_knkf + max_step)
+        cand_knkf = max(lo_w, min(hi_w, w_target))
+        return models, round(cand_knkf, 6), round(train_r2, 6)
+
+    @staticmethod
+    def _compute_channel_ref_dt_days(records: Sequence[Dict[str, Any]]) -> Dict[str, float]:
+        by_ch_ts: Dict[str, List[float]] = {}
+        for r in records:
+            ch = str(r.get("channel") or "default")
+            ts = float(r.get("sort_ts") or 0.0)
+            if ts > 0.0:
+                by_ch_ts.setdefault(ch, []).append(ts)
+        ref_dts: Dict[str, float] = {}
+        for ch, ts_list in by_ch_ts.items():
+            dts = [
+                (ts_list[i] - ts_list[i - 1]) / 86400.0
+                for i in range(1, len(ts_list))
+                if ts_list[i] > ts_list[i - 1]
+            ]
+            if dts:
+                dts.sort()
+                ref_dts[ch] = max(0.5, min(30.0, dts[len(dts) // 2]))
+            else:
+                ref_dts[ch] = 5.0
+        return ref_dts
+
+    @classmethod
+    def _run_single_sequential_filter(
+        cls,
+        *,
+        train_records: Sequence[Dict[str, Any]],
+        heldout_records: Sequence[Dict[str, Any]],
+        bma_weights: Mapping[str, float],
+        q_scale: float,
+        r_scale: float,
+        knkf_blend_weight: float,
+        knkf_models: Mapping[str, Mapping[str, float]],
+        ref_dt_by_channel: Mapping[str, float],
+        use_bma_for_mean: bool,
+    ) -> Dict[str, Any]:
+        """Run actual chronological sequential Kalman/EnKF + KNKF + BMA recursion.
+
+        Warms up state ``(x_t, P_t)`` across ``train_records`` and then scores
+        genuine out-of-sample prior predictions ``(x_prior_t, S_t)`` on each
+        ``heldout_records`` step STRICTLY BEFORE assimilating ``y_obs_t`` via
+        the real Kalman gain ``K_t = P_prior_t / S_t``.
+        """
+        # Per-channel filter state: {ch: (x_post, P_post, last_ts, prev_model_innov)}
+        ch_state: Dict[str, Tuple[float, float, float, float]] = {}
+
+        train_z2_vals: List[float] = []
+        heldout_crps: List[float] = []
+        heldout_sq_err: List[float] = []
+        heldout_cov1 = 0
+        heldout_cov2 = 0
+        heldout_gains: List[float] = []
+        heldout_post_means: List[float] = []
+
+        combined: List[Tuple[bool, Dict[str, Any]]] = (
+            [(False, r) for r in train_records]
+            + [(True, r) for r in heldout_records]
+        )
+
+        for is_heldout, rec in combined:
+            ch = str(rec.get("channel") or "default")
+            y_obs = float(rec["y_obs"])
+            ts = float(rec.get("sort_ts") or 0.0)
+            sigma0 = max(1e-6, float(rec["pred_sigma"]))
+            v0 = sigma0 * sigma0
+            ref_dt = float(ref_dt_by_channel.get(ch, 5.0))
+
+            # Base observation and process variance decomposition
+            obs_sigma = rec.get("obs_sigma")
+            if obs_sigma is not None and float(obs_sigma) > 0.0:
+                r0_step = min(0.85 * v0, float(obs_sigma) ** 2)
+            else:
+                r0_step = _DEFAULT_OBS_VAR_FRAC * v0
+
+            y_model = cls._model_prediction_for_record(
+                rec, bma_weights=bma_weights, use_bma_for_mean=use_bma_for_mean
+            )
+            knkf_m = knkf_models.get(ch) or {}
+            bias_c = float(knkf_m.get("bias", 0.0))
+            phi_c = float(knkf_m.get("phi", 0.0))
+            mean_e_c = float(knkf_m.get("mean_e", 0.0))
+
+            if ch not in ch_state:
+                dt_days = ref_dt
+                rho_t = 0.0
+                q0_step = max(1e-10, v0 - r0_step)
+                knkf_corr = float(knkf_blend_weight) * bias_c
+                x_prior = y_model + knkf_corr
+                p_prior = max(1e-10, (float(q_scale) ** 2) * q0_step)
+            else:
+                x_prev, p_prev, prev_ts, prev_model_innov = ch_state[ch]
+                if ts > prev_ts and prev_ts > 0.0:
+                    dt_days = max(0.25, min(60.0, (ts - prev_ts) / 86400.0))
+                else:
+                    dt_days = ref_dt
+                dt_ratio = max(0.5, min(2.5, dt_days / max(0.25, ref_dt)))
+                rho_t = _STATE_CARRY_RHO0 * math.exp(-dt_days / _STATE_CARRY_TAU_DAYS)
+                # Steady-state calibrated Q0 scaled by actual elapsed dt_days
+                q0_base = max(1e-10, v0 - r0_step - (rho_t * rho_t) * min(p_prev, 0.5 * v0))
+                q0_step = max(1e-10, q0_base * dt_ratio)
+                knkf_rhat = bias_c + phi_c * (prev_model_innov - mean_e_c)
+                knkf_corr = float(knkf_blend_weight) * knkf_rhat
+                x_prior = rho_t * x_prev + (1.0 - rho_t) * y_model + knkf_corr
+                p_prior = max(1e-10, (rho_t * rho_t) * p_prev + (float(q_scale) ** 2) * q0_step)
+
+            # Out-of-sample prior predictive variance strictly BEFORE seeing y_obs
+            # (q_scale and r_scale are noise-amplitude scales, matching sqrt(mean_z2))
+            r_step = max(1e-10, (float(r_scale) ** 2) * r0_step)
+            s_innov = max(1e-10, p_prior + r_step)
+            sigma_prior = math.sqrt(s_innov)
+
+            innov = y_obs - x_prior
+            abs_z = abs(innov) / sigma_prior
+
+            if is_heldout:
+                heldout_crps.append(_gaussian_crps(y_obs, x_prior, sigma_prior))
+                heldout_sq_err.append(innov * innov)
+                if abs_z <= 1.0:
+                    heldout_cov1 += 1
+                if abs_z <= 2.0:
+                    heldout_cov2 += 1
+            else:
+                train_z2_vals.append((innov / sigma_prior) ** 2)
+
+            # Real sequential Kalman gain update AFTER prior prediction is scored
+            k_gain = p_prior / s_innov
+            x_post = x_prior + k_gain * innov
+            p_post = max(1e-10, (1.0 - k_gain) * p_prior)
+
+            if is_heldout:
+                heldout_gains.append(k_gain)
+                heldout_post_means.append(x_post)
+
+            # Store strictly causal past state & raw model innovation for step t+1
+            ch_state[ch] = (x_post, p_post, ts, y_obs - y_model)
+
+        n_ho = max(1, len(heldout_crps))
         return {
-            "crps": round(sum(crps_vals) / n, 6),
-            "rmse": round(math.sqrt(sum(sq_errs) / n), 6),
-            "coverage_1sigma": round(cov1 / n, 4),
-            "coverage_2sigma": round(cov2 / n, 4),
+            "crps": round(sum(heldout_crps) / n_ho, 6),
+            "rmse": round(math.sqrt(sum(heldout_sq_err) / n_ho), 6),
+            "coverage_1sigma": round(heldout_cov1 / n_ho, 4),
+            "coverage_2sigma": round(heldout_cov2 / n_ho, 4),
+            "mean_kalman_gain": round(sum(heldout_gains) / max(1, len(heldout_gains)), 6),
+            "heldout_post_means": heldout_post_means,
+            "train_mean_z2": sum(train_z2_vals) / max(1, len(train_z2_vals)),
+        }
+
+    @classmethod
+    def _run_sequential_enkf_knkf_bma_replay(
+        cls,
+        *,
+        train_records: Sequence[Dict[str, Any]],
+        heldout_records: Sequence[Dict[str, Any]],
+        baseline_parameters: Mapping[str, Any],
+        candidate_parameters: Mapping[str, Any],
+        knkf_models: Mapping[str, Mapping[str, float]],
+        use_bma_for_mean: bool,
+    ) -> Dict[str, Any]:
+        """Run full sequential EnKF/KNKF+BMA replay for baseline vs candidate parameters."""
+        ref_dt = cls._compute_channel_ref_dt_days(train_records)
+        base_out = cls._run_single_sequential_filter(
+            train_records=train_records,
+            heldout_records=heldout_records,
+            bma_weights=baseline_parameters["bma_weights"],
+            q_scale=float(baseline_parameters["q_scale"]),
+            r_scale=float(baseline_parameters["r_scale"]),
+            knkf_blend_weight=float(baseline_parameters.get("knkf_blend_weight", 0.0)),
+            knkf_models=knkf_models,
+            ref_dt_by_channel=ref_dt,
+            use_bma_for_mean=use_bma_for_mean,
+        )
+        cand_out = cls._run_single_sequential_filter(
+            train_records=train_records,
+            heldout_records=heldout_records,
+            bma_weights=candidate_parameters["bma_weights"],
+            q_scale=float(candidate_parameters["q_scale"]),
+            r_scale=float(candidate_parameters["r_scale"]),
+            knkf_blend_weight=float(candidate_parameters.get("knkf_blend_weight", 0.0)),
+            knkf_models=knkf_models,
+            ref_dt_by_channel=ref_dt,
+            use_bma_for_mean=use_bma_for_mean,
+        )
+
+        base_posts = base_out["heldout_post_means"]
+        cand_posts = cand_out["heldout_post_means"]
+        n_cmp = min(len(base_posts), len(cand_posts))
+        if n_cmp > 0:
+            shift_l2 = math.sqrt(
+                sum((cand_posts[i] - base_posts[i]) ** 2 for i in range(n_cmp)) / n_cmp
+            )
+        else:
+            shift_l2 = 0.0
+
+        return {
+            "baseline": {
+                "crps": base_out["crps"],
+                "rmse": base_out["rmse"],
+                "coverage_1sigma": base_out["coverage_1sigma"],
+                "coverage_2sigma": base_out["coverage_2sigma"],
+            },
+            "candidate": {
+                "crps": cand_out["crps"],
+                "rmse": cand_out["rmse"],
+                "coverage_1sigma": cand_out["coverage_1sigma"],
+                "coverage_2sigma": cand_out["coverage_2sigma"],
+            },
+            "kalman_replay_diagnostics": {
+                "mean_kalman_gain_baseline": base_out["mean_kalman_gain"],
+                "mean_kalman_gain_candidate": cand_out["mean_kalman_gain"],
+                "posterior_mean_shift_l2": round(shift_l2, 6),
+                "train_warmup_steps": len(train_records),
+                "heldout_steps_replayed": len(heldout_records),
+            },
         }
 
     def propose_controlled_update(
@@ -437,30 +970,58 @@ class ControlledScientificLearner:
         max_relative_step: float = 0.15,
         heldout_validation_fraction: float = 0.30,
         plot_qualified: bool = False,
+        as_of_time: Optional[str] = None,
+        knowledge_cutoff_K: Optional[str] = None,
+        previously_used_validation_obs_ids: Sequence[str] = (),
+        knkf_blend_weight: float = 0.0,
+        candidate_model_executor: Optional[Callable[..., Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """Propose, held-out validate, and cryptographically seal a controlled parameter update."""
+        """Propose, sequentially held-out validate, and cryptographically seal a controlled parameter update."""
         min_samples = max(4, int(min_verified_samples))
         max_step = max(0.01, min(0.50, float(max_relative_step)))
         val_frac = max(0.10, min(0.50, float(heldout_validation_fraction)))
         cur_q = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, float(current_q_scale)))
         cur_r = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, float(current_r_scale)))
+        cur_knkf = max(_KNKF_MIN_WEIGHT, min(_KNKF_MAX_WEIGHT, float(knkf_blend_weight)))
 
-        prev_params = _canonicalize_parameters(current_bma_weights, cur_q, cur_r)
+        # Resolve effective bitemporal cutoff if supplied (fail-closed on invalid timestamps)
+        cutoff_candidates: List[datetime] = []
+        if as_of_time is not None and str(as_of_time).strip():
+            dt_t = _parse_utc(as_of_time)
+            if dt_t is None:
+                raise ValueError(f"Invalid as_of_time UTC timestamp: {as_of_time!r}")
+            cutoff_candidates.append(dt_t)
+        if knowledge_cutoff_K is not None and str(knowledge_cutoff_K).strip():
+            dt_k = _parse_utc(knowledge_cutoff_K)
+            if dt_k is None:
+                raise ValueError(f"Invalid knowledge_cutoff_K UTC timestamp: {knowledge_cutoff_K!r}")
+            cutoff_candidates.append(dt_k)
+        eff_cutoff_dt: Optional[datetime] = min(cutoff_candidates) if cutoff_candidates else None
+
+        prev_params = _canonicalize_parameters(current_bma_weights, cur_q, cur_r, cur_knkf)
         prev_hash = _sha256_payload(prev_params)
         rollback_params = copy.deepcopy(prev_params)
         now_iso = datetime.now(timezone.utc).isoformat()
 
-        eligible, ignored_count = self._extract_eligible_records(
+        # 1. Authoritative Learning Dataset Admission Contract (V4-P1-06)
+        contract = LearningDatasetAdmissionContract(
+            effective_cutoff_iso=eff_cutoff_dt.isoformat() if eff_cutoff_dt is not None else None
+        )
+        eligible, admission_audit = contract.admit_records(
             prospective_score_receipts=prospective_score_receipts,
             historical_walkforward_residuals=historical_walkforward_residuals,
+            effective_cutoff_dt=eff_cutoff_dt,
         )
+        ignored_count = int(admission_audit["rejected_count"])
 
-        # 1. Minimum verified sample floor
+        # 2. Minimum verified sample floor
         if len(eligible) < min_samples:
+            manifest_hash = contract.compute_dataset_manifest_hash(eligible)
             block_reasons = (f"insufficient_verified_samples:{len(eligible)}<{min_samples}",)
             receipt = self._build_receipt(
                 created_at=now_iso,
                 status="WITHHELD_INSUFFICIENT_EVIDENCE",
+                execution_mode="WITHHELD_NOT_EXECUTED",
                 parameters_updated=False,
                 production_promotion_blocked=True,
                 plot_qualified=bool(plot_qualified),
@@ -476,40 +1037,88 @@ class ControlledScientificLearner:
                 effective_parameters=copy.deepcopy(prev_params),
                 rollback_parameters=rollback_params,
                 previous_parameter_hash=prev_hash,
+                dataset_manifest_hash=manifest_hash,
+                validation_observation_ids=[],
+                dataset_admission_audit=admission_audit,
+                kalman_replay_diagnostics={},
                 train_diagnostics={"mean_z2": None},
                 heldout_metrics={},
                 block_reasons=block_reasons,
             )
             return receipt.to_dict()
 
-        # 2. Strictly chronological train / held-out tail split
+        # 3. Strictly chronological train / held-out tail split + validation reuse prevention
         n_total = len(eligible)
-        n_heldout = max(2, min(n_total - 2, int(round(n_total * val_frac))))
-        n_train = n_total - n_heldout
-        train_records = eligible[:n_train]
-        heldout_records = eligible[n_train:]
+        n_heldout_target = max(2, min(n_total - 2, int(round(n_total * val_frac))))
+        split_idx = n_total - n_heldout_target
+        train_records = eligible[:split_idx]
+        raw_tail = eligible[split_idx:]
 
-        # 3. Fit bounded EnKF Q/R scale adjustments ONLY on train_records
-        z_sq_train = [
-            ((r["y_obs"] - r["y_pred"]) / max(1e-6, r["pred_sigma"])) ** 2
-            for r in train_records
-        ]
-        mean_z2 = sum(z_sq_train) / len(z_sq_train)
+        prior_val_set = {
+            str(x).strip()
+            for x in (previously_used_validation_obs_ids or ())
+            if str(x).strip()
+        }
+        heldout_records: List[Dict[str, Any]] = []
+        excluded_reused_keys: List[str] = []
+        for r in raw_tail:
+            if r["obs_id"] in prior_val_set or r["canonical_obs_key"] in prior_val_set:
+                excluded_reused_keys.append(r["canonical_obs_key"])
+            else:
+                heldout_records.append(r)
 
-        if mean_z2 > 1.25:
-            q_mult = min(1.0 + max_step, math.sqrt(mean_z2))
-            r_mult = min(1.0 + max_step, 1.0 + 0.5 * (q_mult - 1.0))
-        elif mean_z2 < 0.75:
-            q_mult = max(1.0 - max_step, math.sqrt(max(0.05, mean_z2)))
-            r_mult = max(1.0 - max_step, 1.0 + 0.5 * (q_mult - 1.0))
-        else:
-            q_mult = 1.0
-            r_mult = 1.0
+        excluded_reused_count = len(excluded_reused_keys)
+        admission_audit["excluded_reused_validation_count"] = excluded_reused_count
 
-        cand_q = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, cur_q * q_mult))
-        cand_r = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, cur_r * r_mult))
+        manifest_hash = contract.compute_dataset_manifest_hash(
+            eligible,
+            train_obs_keys=[r["canonical_obs_key"] for r in train_records],
+            heldout_obs_keys=[r["canonical_obs_key"] for r in heldout_records],
+            excluded_reused_keys=excluded_reused_keys,
+        )
+        validation_obs_ids = [r["obs_id"] for r in heldout_records]
 
-        # 4. Fit bounded Dirichlet-regularized BMA expert weights ONLY on train_records
+        if len(heldout_records) < 2:
+            block_reasons_list = [
+                f"insufficient_fresh_validation_samples:{len(heldout_records)}<2"
+            ]
+            if excluded_reused_count > 0:
+                block_reasons_list.append(
+                    f"validation_reuse_prevented:{excluded_reused_count}_observations_previously_validated"
+                )
+            receipt = self._build_receipt(
+                created_at=now_iso,
+                status="WITHHELD_INSUFFICIENT_EVIDENCE",
+                execution_mode="WITHHELD_NOT_EXECUTED",
+                parameters_updated=False,
+                production_promotion_blocked=True,
+                plot_qualified=bool(plot_qualified),
+                eligible_sample_count=n_total,
+                ignored_unverified_count=ignored_count,
+                train_sample_count=len(train_records),
+                heldout_sample_count=len(heldout_records),
+                min_verified_samples=min_samples,
+                max_relative_step=max_step,
+                heldout_validation_fraction=val_frac,
+                previous_parameters=prev_params,
+                candidate_parameters=copy.deepcopy(prev_params),
+                effective_parameters=copy.deepcopy(prev_params),
+                rollback_parameters=rollback_params,
+                previous_parameter_hash=prev_hash,
+                dataset_manifest_hash=manifest_hash,
+                validation_observation_ids=validation_obs_ids,
+                dataset_admission_audit=admission_audit,
+                kalman_replay_diagnostics={},
+                train_diagnostics={"mean_z2": None},
+                heldout_metrics={},
+                block_reasons=tuple(block_reasons_list),
+            )
+            return receipt.to_dict()
+
+        n_train = len(train_records)
+        n_heldout = len(heldout_records)
+
+        # 4. Fit bounded Dirichlet-regularized BMA expert weights strictly on train_records
         cur_w = dict(prev_params["bma_weights"])
         cand_w = dict(cur_w)
         bma_updated = False
@@ -525,12 +1134,14 @@ class ControlledScientificLearner:
         if len(experts) >= 2 and len(train_with_experts) >= 2:
             inv_mse: Dict[str, float] = {}
             for exp in experts:
-                mse_e = sum(float(r["expert_errors"][exp]) ** 2 for r in train_with_experts) / len(train_with_experts)
+                mse_e = (
+                    sum(float(r["expert_errors"][exp]) ** 2 for r in train_with_experts)
+                    / len(train_with_experts)
+                )
                 inv_mse[exp] = 1.0 / max(1e-6, mse_e)
             inv_total = sum(inv_mse.values())
             emp_w = {exp: inv_mse[exp] / inv_total for exp in experts}
 
-            # Dirichlet shrinkage toward current weights (pseudocount alpha=4.0)
             alpha_prior = 4.0
             n_exp_obs = float(len(train_with_experts))
             reg_w = {
@@ -543,66 +1154,118 @@ class ControlledScientificLearner:
             cand_w = _project_bounded_simplex(reg_w, lower_b, upper_b)
             bma_updated = any(abs(cand_w[e] - cur_w[e]) > 1e-6 for e in experts)
 
-        cand_params = _canonicalize_parameters(cand_w, cand_q, cand_r)
-
-        # 5. Strictly out-of-sample evaluation on chronological held-out tail
         use_bma_eval = bool(
-            bma_updated
-            and len(heldout_with_experts) == len(heldout_records)
-            and len(experts) >= 2
+            len(experts) >= 2
+            and len(train_with_experts) == n_train
+            and len(heldout_with_experts) == n_heldout
         )
-        sigma_ratio = 0.70 * (cand_params["q_scale"] / cur_q) + 0.30 * (cand_params["r_scale"] / cur_r)
 
-        base_eval = self._evaluate_split(
-            heldout_records,
+        # 5. Fit bounded EnKF Q/R scales & KNKF residual blend weight strictly on train_records
+        knkf_models, cand_knkf, knkf_train_r2 = self._fit_knkf_residual_models(
+            train_records,
+            bma_weights=cand_w if use_bma_eval else cur_w,
+            use_bma_for_mean=use_bma_eval,
+            cur_knkf=cur_knkf,
+            max_step=max_step,
+        )
+
+        ref_dt_train = self._compute_channel_ref_dt_days(train_records)
+        base_train_replay = self._run_single_sequential_filter(
+            train_records=train_records,
+            heldout_records=[],
             bma_weights=prev_params["bma_weights"],
-            sigma_multiplier=1.0,
+            q_scale=cur_q,
+            r_scale=cur_r,
+            knkf_blend_weight=cur_knkf,
+            knkf_models=knkf_models,
+            ref_dt_by_channel=ref_dt_train,
             use_bma_for_mean=use_bma_eval,
         )
-        cand_eval = self._evaluate_split(
-            heldout_records,
-            bma_weights=cand_params["bma_weights"],
-            sigma_multiplier=sigma_ratio,
-            use_bma_for_mean=use_bma_eval,
-        )
+        mean_z2 = float(base_train_replay["train_mean_z2"])
+
+        if mean_z2 > 1.25:
+            q_mult = min(1.0 + max_step, math.sqrt(mean_z2))
+            r_mult = min(1.0 + max_step, 1.0 + 0.5 * (q_mult - 1.0))
+        elif mean_z2 < 0.75:
+            q_mult = max(1.0 - max_step, math.sqrt(max(0.05, mean_z2)))
+            r_mult = max(1.0 - max_step, 1.0 + 0.5 * (q_mult - 1.0))
+        else:
+            q_mult = 1.0
+            r_mult = 1.0
+
+        cand_q = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, cur_q * q_mult))
+        cand_r = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, cur_r * r_mult))
+        cand_params = _canonicalize_parameters(cand_w, cand_q, cand_r, cand_knkf)
+
+        # 6. Genuine Out-of-Sample Candidate Execution (External Full Reconstructor OR Built-In Sequential EnKF/KNKF+BMA Replay)
+        if candidate_model_executor is not None:
+            execution_mode = "EXTERNAL_FULL_RECONSTRUCTOR_REPLAY"
+            replay_out = candidate_model_executor(
+                train_records=train_records,
+                heldout_records=heldout_records,
+                baseline_parameters=copy.deepcopy(prev_params),
+                candidate_parameters=copy.deepcopy(cand_params),
+            )
+            base_eval = dict(replay_out["baseline"])
+            cand_eval = dict(replay_out["candidate"])
+            kalman_diag = dict(replay_out.get("kalman_replay_diagnostics") or {})
+            kalman_diag.setdefault("mean_kalman_gain_baseline", None)
+            kalman_diag.setdefault("mean_kalman_gain_candidate", None)
+            kalman_diag.setdefault("posterior_mean_shift_l2", None)
+            kalman_diag.setdefault("train_warmup_steps", n_train)
+            kalman_diag.setdefault("heldout_steps_replayed", n_heldout)
+        else:
+            execution_mode = "REAL_SEQUENTIAL_ENKF_KNKF_BMA_REPLAY"
+            replay_out = self._run_sequential_enkf_knkf_bma_replay(
+                train_records=train_records,
+                heldout_records=heldout_records,
+                baseline_parameters=prev_params,
+                candidate_parameters=cand_params,
+                knkf_models=knkf_models,
+                use_bma_for_mean=use_bma_eval,
+            )
+            base_eval = replay_out["baseline"]
+            cand_eval = replay_out["candidate"]
+            kalman_diag = replay_out["kalman_replay_diagnostics"]
 
         heldout_metrics = {
-            "baseline_crps": base_eval["crps"],
-            "candidate_crps": cand_eval["crps"],
-            "crps_improvement": round(base_eval["crps"] - cand_eval["crps"], 6),
-            "baseline_rmse": base_eval["rmse"],
-            "candidate_rmse": cand_eval["rmse"],
-            "baseline_coverage_1sigma": base_eval["coverage_1sigma"],
-            "candidate_coverage_1sigma": cand_eval["coverage_1sigma"],
-            "baseline_coverage_2sigma": base_eval["coverage_2sigma"],
-            "candidate_coverage_2sigma": cand_eval["coverage_2sigma"],
+            "baseline_crps": round(float(base_eval["crps"]), 6),
+            "candidate_crps": round(float(cand_eval["crps"]), 6),
+            "crps_improvement": round(float(base_eval["crps"]) - float(cand_eval["crps"]), 6),
+            "baseline_rmse": round(float(base_eval["rmse"]), 6),
+            "candidate_rmse": round(float(cand_eval["rmse"]), 6),
+            "baseline_coverage_1sigma": round(float(base_eval["coverage_1sigma"]), 4),
+            "candidate_coverage_1sigma": round(float(cand_eval["coverage_1sigma"]), 4),
+            "baseline_coverage_2sigma": round(float(base_eval["coverage_2sigma"]), 4),
+            "candidate_coverage_2sigma": round(float(cand_eval["coverage_2sigma"]), 4),
         }
 
         train_diagnostics = {
             "mean_z2": round(mean_z2, 6),
             "q_scale_multiplier": round(cand_params["q_scale"] / cur_q, 6),
             "r_scale_multiplier": round(cand_params["r_scale"] / cur_r, 6),
-            "effective_sigma_multiplier": round(sigma_ratio, 6),
+            "knkf_blend_weight_delta": round(cand_params["knkf_blend_weight"] - cur_knkf, 6),
+            "knkf_residual_r2_train": knkf_train_r2,
             "bma_weights_adjusted": bma_updated,
         }
 
-        # 6. Mandatory Held-Out Improvement & Calibration Gate
+        # 7. Mandatory Held-Out Improvement & Calibration Gate
         gate_failures: List[str] = []
-        if cand_eval["crps"] >= base_eval["crps"]:
+        if heldout_metrics["candidate_crps"] >= heldout_metrics["baseline_crps"]:
             gate_failures.append(
-                f"heldout_crps_not_improved:{cand_eval['crps']}>={base_eval['crps']}"
+                f"heldout_crps_not_improved:{heldout_metrics['candidate_crps']}>={heldout_metrics['baseline_crps']}"
             )
-        if cand_eval["rmse"] > base_eval["rmse"] + 1e-6:
+        if heldout_metrics["candidate_rmse"] > heldout_metrics["baseline_rmse"] + 1e-6:
             gate_failures.append(
-                f"heldout_rmse_degraded:{cand_eval['rmse']}>{base_eval['rmse']}"
+                f"heldout_rmse_degraded:{heldout_metrics['candidate_rmse']}>{heldout_metrics['baseline_rmse']}"
             )
-        if not (0.50 <= cand_eval["coverage_1sigma"] <= 0.90):
+        if not (0.50 <= heldout_metrics["candidate_coverage_1sigma"] <= 0.90):
             gate_failures.append(
-                f"heldout_coverage_1sigma_outside_0.50_0.90:{cand_eval['coverage_1sigma']}"
+                f"heldout_coverage_1sigma_outside_0.50_0.90:{heldout_metrics['candidate_coverage_1sigma']}"
             )
-        if cand_eval["coverage_2sigma"] < 0.80:
+        if heldout_metrics["candidate_coverage_2sigma"] < 0.80:
             gate_failures.append(
-                f"heldout_coverage_2sigma_below_0.80:{cand_eval['coverage_2sigma']}"
+                f"heldout_coverage_2sigma_below_0.80:{heldout_metrics['candidate_coverage_2sigma']}"
             )
 
         if gate_failures:
@@ -627,6 +1290,7 @@ class ControlledScientificLearner:
         receipt = self._build_receipt(
             created_at=now_iso,
             status=status,
+            execution_mode=execution_mode,
             parameters_updated=parameters_updated,
             production_promotion_blocked=production_promotion_blocked,
             plot_qualified=bool(plot_qualified),
@@ -642,6 +1306,10 @@ class ControlledScientificLearner:
             effective_parameters=effective_params,
             rollback_parameters=rollback_params,
             previous_parameter_hash=prev_hash,
+            dataset_manifest_hash=manifest_hash,
+            validation_observation_ids=validation_obs_ids,
+            dataset_admission_audit=admission_audit,
+            kalman_replay_diagnostics=kalman_diag,
             train_diagnostics=train_diagnostics,
             heldout_metrics=heldout_metrics,
             block_reasons=block_reasons,
@@ -653,6 +1321,7 @@ class ControlledScientificLearner:
         *,
         created_at: str,
         status: str,
+        execution_mode: str,
         parameters_updated: bool,
         production_promotion_blocked: bool,
         plot_qualified: bool,
@@ -668,6 +1337,10 @@ class ControlledScientificLearner:
         effective_parameters: Dict[str, Any],
         rollback_parameters: Dict[str, Any],
         previous_parameter_hash: str,
+        dataset_manifest_hash: str,
+        validation_observation_ids: List[str],
+        dataset_admission_audit: Dict[str, Any],
+        kalman_replay_diagnostics: Dict[str, Any],
         train_diagnostics: Dict[str, Any],
         heldout_metrics: Dict[str, Any],
         block_reasons: Tuple[str, ...],
@@ -676,8 +1349,10 @@ class ControlledScientificLearner:
         prop_seed = {
             "created_at": created_at,
             "status": status,
+            "execution_mode": execution_mode,
             "previous_parameter_hash": previous_parameter_hash,
             "candidate_parameter_hash": cand_hash,
+            "dataset_manifest_hash": dataset_manifest_hash,
             "eligible_sample_count": eligible_sample_count,
         }
         proposal_id = f"learn_{_sha256_payload(prop_seed)[:16]}"
@@ -686,6 +1361,7 @@ class ControlledScientificLearner:
             "proposal_id": proposal_id,
             "created_at": created_at,
             "status": status,
+            "execution_mode": execution_mode,
             "parameters_updated": bool(parameters_updated),
             "production_promotion_blocked": bool(production_promotion_blocked),
             "plot_qualified": bool(plot_qualified),
@@ -702,6 +1378,10 @@ class ControlledScientificLearner:
             "rollback_parameters": rollback_parameters,
             "previous_parameter_hash": previous_parameter_hash,
             "candidate_parameter_hash": cand_hash,
+            "dataset_manifest_hash": dataset_manifest_hash,
+            "validation_observation_ids": list(validation_observation_ids),
+            "dataset_admission_audit": dataset_admission_audit,
+            "kalman_replay_diagnostics": kalman_replay_diagnostics,
             "train_diagnostics": train_diagnostics,
             "heldout_metrics": heldout_metrics,
             "block_reasons": list(block_reasons),
@@ -712,6 +1392,7 @@ class ControlledScientificLearner:
             proposal_id=proposal_id,
             created_at=created_at,
             status=status,
+            execution_mode=execution_mode,
             parameters_updated=bool(parameters_updated),
             production_promotion_blocked=bool(production_promotion_blocked),
             plot_qualified=bool(plot_qualified),
@@ -728,6 +1409,10 @@ class ControlledScientificLearner:
             rollback_parameters=rollback_parameters,
             previous_parameter_hash=previous_parameter_hash,
             candidate_parameter_hash=cand_hash,
+            dataset_manifest_hash=dataset_manifest_hash,
+            validation_observation_ids=list(validation_observation_ids),
+            dataset_admission_audit=dataset_admission_audit,
+            kalman_replay_diagnostics=kalman_replay_diagnostics,
             train_diagnostics=train_diagnostics,
             heldout_metrics=heldout_metrics,
             block_reasons=block_reasons,
@@ -738,6 +1423,7 @@ class ControlledScientificLearner:
 __all__ = [
     "CONTRACT_VERSION",
     "ControlledScientificLearner",
+    "LearningDatasetAdmissionContract",
     "LearningProposalReceipt",
     "verify_rollback",
 ]

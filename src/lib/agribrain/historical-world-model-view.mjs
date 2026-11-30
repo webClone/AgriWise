@@ -126,6 +126,8 @@ export function summarizeWorldModelV1View(payload) {
           passed: Boolean(contQual.qualification_passed),
           status: contQual.qualification_status || null,
           qualificationScope: contQual.qualification_scope || null,
+          knowledgeCutoffK: contQual.knowledge_cutoff_K ? String(contQual.knowledge_cutoff_K) : null,
+          cropConfirmedAt: contQual.crop_confirmed_at ? String(contQual.crop_confirmed_at) : null,
           verifiedScoreCount: Number(contQual.verified_score_count || 0),
           effectiveCycles: Number(contQual.effective_independent_cycle_count || 0),
           uniqueObservationEvents: Number(contQual.unique_observation_event_count || 0),
@@ -158,11 +160,17 @@ export function summarizeWorldModelV1View(payload) {
       if (!ii || typeof ii !== "object") return null;
       const evaluated = Array.isArray(ii.evaluated_interventions) ? ii.evaluated_interventions : [];
       const anomalies = Array.isArray(ii.detected_anomalies) ? ii.detected_anomalies : [];
+      const epTax =
+        ii.summary_counts?.by_epistemic_classification &&
+        typeof ii.summary_counts.by_epistemic_classification === "object"
+          ? ii.summary_counts.by_epistemic_classification
+          : null;
       return {
         evaluatedCount: evaluated.length,
         anomalyCount: anomalies.length,
         evaluatedInterventions: evaluated.slice(0, 6),
         detectedAnomalies: anomalies.slice(0, 4),
+        byEpistemicClassification: epTax,
         epistemicDisclaimer: ii.epistemic_disclaimer || "Consistency is not standalone causal proof.",
       };
     })(),
@@ -171,11 +179,14 @@ export function summarizeWorldModelV1View(payload) {
       if (!cl || typeof cl !== "object") return null;
       return {
         status: cl.status ? String(cl.status) : null,
+        executionMode: cl.execution_mode ? String(cl.execution_mode) : null,
         parametersUpdated: Boolean(cl.parameters_updated),
         productionPromotionBlocked: cl.production_promotion_blocked !== false,
         eligibleSampleCount: Number(cl.eligible_sample_count || 0),
-        candidateCrps: finiteNum(cl.candidate_crps),
-        baselineCrps: finiteNum(cl.baseline_crps),
+        candidateCrps: finiteNum(cl.candidate_crps ?? cl.heldout_metrics?.candidate_crps),
+        baselineCrps: finiteNum(cl.baseline_crps ?? cl.heldout_metrics?.baseline_crps),
+        knkfBlendWeight: finiteNum(cl.candidate_parameters?.knkf_blend_weight ?? cl.effective_parameters?.knkf_blend_weight),
+        datasetManifestHash: cl.dataset_manifest_hash ? String(cl.dataset_manifest_hash) : null,
         previousParameterHash: cl.previous_parameter_hash ? String(cl.previous_parameter_hash) : null,
         rollbackAvailable: Boolean(cl.rollback_parameters),
       };

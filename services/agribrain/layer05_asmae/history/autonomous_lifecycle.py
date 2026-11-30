@@ -28,31 +28,20 @@ import math
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
-
-import numpy as np
+from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, Set, Tuple, runtime_checkable
 
 from services.agribrain.world_model.canonical_worldline import (
     CanonicalWorldlineService,
-    WorldlineEventProposal,
     _parse_utc_iso,
 )
 
 from .controlled_learning import ControlledScientificLearner
-from .historical_state_reconstructor import (
-    HistoricalStateReconstructor,
-    _load_scene_raster_observations,
-    build_canonical_parcel_grid,
-)
+from .historical_state_reconstructor import HistoricalStateReconstructor
 from .intervention_intelligence import CausalInterventionEvaluator
 from .prospective_forecast_ledger import (
-    _ADMITTED_PHYSICAL_SOURCES,
-    _DISALLOWED_SYNTHETIC_SOURCES,
-    ImmutableIssuanceError,
     ObservationQualificationError,
     ProspectiveForecastLedger,
     ProspectiveLedgerError,
-    _finite_float_or_none,
     _LedgerProcessLock,
     _norm_utc_iso,
 )
@@ -105,6 +94,101 @@ def _infer_scene_source(meta: Mapping[str, Any], scene_dir: Path) -> str:
     if (scene_dir / "VV.npz").is_file():
         return "sentinel1"
     return ""
+
+
+@runtime_checkable
+class ObservationAcquisitionAdapter(Protocol):
+    """Protocol for pluggable satellite/sensor scene acquisition adapters (V4.1)."""
+
+    acquisition_mode: str
+    external_satellite_download_performed: bool
+
+    def acquire_uncommitted_scenes(
+        self,
+        *,
+        plot_id: str,
+        tenant_id: str,
+        geometry_hash: str,
+        namespace: str = "default",
+        scene_store: Any = None,
+        committed_keys: Optional[Set[Tuple[str, str]]] = None,
+    ) -> Dict[str, Any]:
+        """Discover or acquire candidate physical scenes not yet committed for (scene_id, geometry_hash)."""
+        ...
+
+
+class LocalSceneStoreDiscoveryAdapter:
+    """Default local-only scene store scanner (explicitly reports zero external satellite download)."""
+
+    acquisition_mode: str = "local_scene_store_scan"
+    external_satellite_download_performed: bool = False
+
+    def acquire_uncommitted_scenes(
+        self,
+        *,
+        plot_id: str,
+        tenant_id: str,
+        geometry_hash: str,
+        namespace: str = "default",
+        scene_store: Any = None,
+        committed_keys: Optional[Set[Tuple[str, str]]] = None,
+    ) -> Dict[str, Any]:
+        plot_dir = _resolve_plot_scene_dir(scene_store, plot_id)
+        if plot_dir is None or not plot_dir.is_dir():
+            return {
+                "acquisition_mode": self.acquisition_mode,
+                "external_satellite_download_performed": False,
+                "scanned_dir": str(plot_dir) if plot_dir is not None else None,
+                "scenes": [],
+            }
+
+        committed = committed_keys if committed_keys is not None else set()
+        g_clean = str(geometry_hash).strip()
+        discovered: List[Dict[str, Any]] = []
+        for entry in sorted(plot_dir.iterdir(), key=lambda p: p.name):
+            if not entry.is_dir():
+                continue
+            meta_path = entry / "metadata.json"
+            if not meta_path.is_file():
+                continue
+            npz_files = sorted(entry.glob("*.npz"), key=lambda p: p.name)
+            if not npz_files:
+                continue
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if not isinstance(meta, dict):
+                    continue
+            except Exception:
+                continue
+
+            scene_id = str(meta.get("scene_id") or entry.name).strip()
+            if not scene_id:
+                continue
+            if (scene_id, g_clean) in committed:
+                continue
+
+            source = _infer_scene_source(meta, entry)
+            acq_raw = str(
+                meta.get("acquisition_datetime")
+                or meta.get("acquisition_time")
+                or ""
+            ).strip()
+            discovered.append({
+                "scene_id": scene_id,
+                "scene_dir": str(entry),
+                "source": source,
+                "acquisition_time": acq_raw,
+                "npz_files": [p.name for p in npz_files],
+                "metadata": meta,
+            })
+
+        discovered.sort(key=lambda item: (item["acquisition_time"], item["scene_id"]))
+        return {
+            "acquisition_mode": self.acquisition_mode,
+            "external_satellite_download_performed": False,
+            "scanned_dir": str(plot_dir),
+            "scenes": discovered,
+        }
 
 
 @dataclass(frozen=True)
@@ -160,9 +244,11 @@ class AutonomousWorldModelLifecycle:
         reconstructor: HistoricalStateReconstructor,
         ledger: ProspectiveForecastLedger,
         scoring_pipeline: Optional[ProspectiveObservationScoringPipeline] = None,
+        pipeline: Optional[ProspectiveObservationScoringPipeline] = None,
         scene_store: Any = None,
         intervention_evaluator: Optional[CausalInterventionEvaluator] = None,
         scientific_learner: Optional[ControlledScientificLearner] = None,
+        acquisition_adapter: Optional[ObservationAcquisitionAdapter] = None,
     ) -> None:
         if worldline is None:
             raise ValueError("worldline is required for AutonomousWorldModelLifecycle")
@@ -173,13 +259,14 @@ class AutonomousWorldModelLifecycle:
         self.worldline = worldline
         self.reconstructor = reconstructor
         self.ledger = ledger
+        eff_pipeline = scoring_pipeline if scoring_pipeline is not None else pipeline
         self.scene_store = (
             scene_store
             if scene_store is not None
-            else (scoring_pipeline.scene_store if scoring_pipeline is not None else None)
+            else (eff_pipeline.scene_store if eff_pipeline is not None else None)
             or getattr(reconstructor, "scene_store", None)
         )
-        self.scoring_pipeline = scoring_pipeline or ProspectiveObservationScoringPipeline(
+        self.scoring_pipeline = eff_pipeline or ProspectiveObservationScoringPipeline(
             worldline=worldline,
             ledger=ledger,
             scene_store=self.scene_store,
@@ -187,25 +274,20 @@ class AutonomousWorldModelLifecycle:
         )
         self.intervention_evaluator = intervention_evaluator or CausalInterventionEvaluator()
         self.scientific_learner = scientific_learner or ControlledScientificLearner()
+        self.acquisition_adapter: ObservationAcquisitionAdapter = (
+            acquisition_adapter if acquisition_adapter is not None else LocalSceneStoreDiscoveryAdapter()
+        )
 
     # ------------------------------------------------------------------
     # Stage 1: Discover
     # ------------------------------------------------------------------
-    def discover_uncommitted_scenes(
+    def _load_committed_scene_keys(
         self,
         *,
         plot_id: str,
         tenant_id: str,
-        geometry_hash: str,
         namespace: str = "default",
-        scene_store: Any = None,
-    ) -> List[Dict[str, Any]]:
-        """Scan scene_store.base_dir for physical scene directories not yet in CanonicalWorldlineService."""
-        eff_store = scene_store if scene_store is not None else self.scene_store
-        plot_dir = _resolve_plot_scene_dir(eff_store, plot_id)
-        if plot_dir is None or not plot_dir.is_dir():
-            return []
-
+    ) -> Set[Tuple[str, str]]:
         existing_events = self.worldline.load_all_events(
             plot_id=plot_id,
             tenant_id=tenant_id,
@@ -221,115 +303,39 @@ class AutonomousWorldModelLifecycle:
             ev_gh = str(oq.get("geometry_hash") or "").strip()
             if ev_sid and ev_gh:
                 committed_keys.add((ev_sid, ev_gh))
+        return committed_keys
 
-        discovered: List[Dict[str, Any]] = []
-        for entry in sorted(plot_dir.iterdir(), key=lambda p: p.name):
-            if not entry.is_dir():
-                continue
-            meta_path = entry / "metadata.json"
-            if not meta_path.is_file():
-                continue
-            npz_files = sorted(entry.glob("*.npz"), key=lambda p: p.name)
-            if not npz_files:
-                continue
-            try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                if not isinstance(meta, dict):
-                    continue
-            except Exception:
-                continue
-
-            scene_id = str(meta.get("scene_id") or entry.name).strip()
-            if not scene_id:
-                continue
-            if (scene_id, str(geometry_hash).strip()) in committed_keys:
-                continue
-
-            source = _infer_scene_source(meta, entry)
-            acq_raw = str(
-                meta.get("acquisition_datetime")
-                or meta.get("acquisition_time")
-                or ""
-            ).strip()
-            discovered.append({
-                "scene_id": scene_id,
-                "scene_dir": str(entry),
-                "source": source,
-                "acquisition_time": acq_raw,
-                "npz_files": [p.name for p in npz_files],
-                "metadata": meta,
-            })
-
-        discovered.sort(key=lambda item: (item["acquisition_time"], item["scene_id"]))
-        return discovered
-
-    # ------------------------------------------------------------------
-    # Stage 2: Admit
-    # ------------------------------------------------------------------
-    @staticmethod
-    def _validate_and_hash_scene_dir(
+    def discover_uncommitted_scenes(
+        self,
         *,
-        scene_dir: Path,
-        meta: Mapping[str, Any],
-        source_raw: str,
-        raster_store: Any,
-    ) -> Tuple[str, Optional[float], Optional[float], Optional[float]]:
-        """Validate source/quality/bands and hash decoded .npz arrays deterministically."""
-        src = str(source_raw or "").strip().lower()
-        role_raw = str(meta.get("observation_role") or "").strip().lower()
-        if not src:
-            raise ObservationQualificationError("missing_physical_observation_source")
-        if any(bad in src for bad in _DISALLOWED_SYNTHETIC_SOURCES) or any(
-            bad in role_raw for bad in _DISALLOWED_SYNTHETIC_SOURCES
-        ):
-            raise ObservationQualificationError(f"synthetic_or_disallowed_source:{src}")
-        if not any(ok in src for ok in _ADMITTED_PHYSICAL_SOURCES):
-            raise ObservationQualificationError(f"unrecognized_physical_source:{src}")
+        plot_id: str,
+        tenant_id: str,
+        geometry_hash: str,
+        namespace: str = "default",
+        scene_store: Any = None,
+        acquisition_adapter: Optional[ObservationAcquisitionAdapter] = None,
+    ) -> List[Dict[str, Any]]:
+        """Scan or query the configured ObservationAcquisitionAdapter for scenes not yet in CanonicalWorldlineService."""
+        eff_store = scene_store if scene_store is not None else self.scene_store
+        eff_adapter = acquisition_adapter if acquisition_adapter is not None else self.acquisition_adapter
+        committed_keys = self._load_committed_scene_keys(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            namespace=namespace,
+        )
+        acq_res = eff_adapter.acquire_uncommitted_scenes(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            geometry_hash=geometry_hash,
+            namespace=namespace,
+            scene_store=eff_store,
+            committed_keys=committed_keys,
+        )
+        return list(acq_res.get("scenes") or [])
 
-        cloud = _finite_float_or_none(meta.get("cloud_score"))
-        valid_frac = _finite_float_or_none(meta.get("valid_pixel_fraction"))
-        qual = _finite_float_or_none(meta.get("quality_score"))
-        if cloud is not None and cloud > 0.35:
-            raise ObservationQualificationError(f"cloud_score_exceeded:{cloud}")
-        if valid_frac is not None and valid_frac < 0.50:
-            raise ObservationQualificationError(f"valid_pixel_fraction_too_low:{valid_frac}")
-        if qual is not None and qual < 0.40:
-            raise ObservationQualificationError(f"quality_score_below_gate:{qual}")
-
-        is_s2 = any(tok in src for tok in ("s2", "sentinel2", "sentinel-2"))
-        is_s1 = any(tok in src for tok in ("s1", "sentinel1", "sentinel-1"))
-        if is_s2 and (not (scene_dir / "B04.npz").is_file() or not (scene_dir / "B08.npz").is_file()):
-            raise ObservationQualificationError(f"missing_required_s2_npz_bands:{scene_dir.name}")
-        if is_s1 and not (scene_dir / "VV.npz").is_file():
-            raise ObservationQualificationError(f"missing_required_s1_vv_npz_band:{scene_dir.name}")
-
-        npz_files = sorted(scene_dir.glob("*.npz"), key=lambda p: p.name)
-        if not npz_files:
-            raise ObservationQualificationError(f"no_npz_band_files_found:{scene_dir.name}")
-
-        hasher = hashlib.sha256()
-        for npz_path in npz_files:
-            try:
-                band_arr = np.asarray(raster_store.load_band(str(npz_path)), dtype=np.float64)
-            except Exception as exc:
-                raise ObservationQualificationError(
-                    f"corrupt_or_unreadable_npz_band:{npz_path.name}:{exc}"
-                ) from exc
-            if band_arr.size == 0:
-                raise ObservationQualificationError(f"empty_npz_band:{npz_path.name}")
-            if np.any(np.isinf(band_arr)):
-                raise ObservationQualificationError(f"infinite_values_in_npz_band:{npz_path.name}")
-            finite_frac = float(np.mean(np.isfinite(band_arr)))
-            if finite_frac < 0.50:
-                raise ObservationQualificationError(
-                    f"non_finite_npz_band_below_gate:{npz_path.name}:finite_frac={finite_frac:.4f}"
-                )
-            canon = np.ascontiguousarray(band_arr, dtype="<f8")
-            hasher.update(f"{npz_path.name}:{canon.shape}:{canon.dtype}".encode("utf-8"))
-            hasher.update(canon.tobytes())
-
-        return f"sha256:{hasher.hexdigest()}", cloud, valid_frac, qual
-
+    # ------------------------------------------------------------------
+    # Stage 2: Admit (Single Canonical Delegation -> V4-P1-02)
+    # ------------------------------------------------------------------
     def admit_discovered_scenes(
         self,
         *,
@@ -341,7 +347,7 @@ class AutonomousWorldModelLifecycle:
         namespace: str = "default",
         scene_store: Any = None,
     ) -> Dict[str, Any]:
-        """Validate on-disk scenes & commit OBSERVATION_QUALIFIED events idempotently."""
+        """Validate on-disk scenes & commit OBSERVATION_QUALIFIED events via the single canonical admission pipeline."""
         eff_store = scene_store if scene_store is not None else self.scene_store
         if eff_store is None or not hasattr(eff_store, "raster_store"):
             raise ObservationQualificationError("scene_store_with_raster_store_required_for_admission")
@@ -350,27 +356,6 @@ class AutonomousWorldModelLifecycle:
         t_id = str(tenant_id or "").strip()
         g_hash = str(geometry_hash or "").strip()
 
-        existing_events = self.worldline.load_all_events(
-            plot_id=p_id,
-            tenant_id=t_id,
-            namespace=namespace,
-            fail_on_corrupt=True,
-        )
-        committed_index: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
-        committed_scene_geom: Dict[Tuple[str, str], Dict[str, Any]] = {}
-        for ev in existing_events:
-            if str(ev.get("event_type") or "") != "OBSERVATION_QUALIFIED":
-                continue
-            oq = (ev.get("payload") or {}).get("observation_qualified") or {}
-            sid = str(oq.get("scene_id") or "").strip()
-            gh = str(oq.get("geometry_hash") or "").strip()
-            ch = _strip_sha256_prefix(str(oq.get("source_content_hash") or ""))
-            if sid and gh:
-                committed_scene_geom[(sid, gh)] = ev
-                if ch:
-                    committed_index[(sid, gh, ch)] = ev
-
-        can_grid = build_canonical_parcel_grid(polygon_geojson) if polygon_geojson else None
         admitted_events: List[Dict[str, Any]] = []
         already_committed: List[Dict[str, Any]] = []
         rejected_scenes: List[Dict[str, Any]] = []
@@ -378,120 +363,44 @@ class AutonomousWorldModelLifecycle:
         for item in discovered_scenes or ():
             scene_id = str(item.get("scene_id") or "").strip()
             scene_dir = Path(str(item.get("scene_dir") or ""))
+            meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
             try:
-                meta_path = scene_dir / "metadata.json"
-                if not scene_dir.is_dir() or not meta_path.is_file():
-                    raise ObservationQualificationError(f"missing_scene_dir_or_metadata:{scene_id}")
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                if not isinstance(meta, dict):
-                    raise ObservationQualificationError(f"invalid_metadata_json:{scene_id}")
-                sc_geom = str(meta.get("geometry_hash") or "").strip()
-                if sc_geom and sc_geom != g_hash:
-                    raise ObservationQualificationError(f"geometry_hash_mismatch:{sc_geom}!={g_hash}")
-
-                source_raw = _infer_scene_source(meta, scene_dir)
-                acq_dt = _norm_utc_iso(
-                    meta.get("acquisition_datetime") or meta.get("acquisition_time"),
-                    field_name="metadata.acquisition_datetime",
-                )
-                acq_iso = acq_dt.isoformat()
-
-                computed_hash, cloud, valid_frac, qual = self._validate_and_hash_scene_dir(
-                    scene_dir=scene_dir,
-                    meta=meta,
-                    source_raw=source_raw,
-                    raster_store=eff_store.raster_store,
-                )
-
-                # Extract physical channel values strictly from on-disk .npz rasters
-                probe_record = {
-                    "scene_id": scene_id,
+                qual_scene_req: Dict[str, Any] = {
+                    "scene_id": scene_id or scene_dir.name,
+                    "scene_dir": str(scene_dir),
                     "provider_product_id": meta.get("provider_product_id") or scene_dir.name,
                     "catalog_item_id": meta.get("catalog_item_id"),
-                    "source": source_raw,
-                    "acquisition_time": acq_iso,
-                    "source_content_hash": computed_hash,
-                    "metrics": {},
                 }
-                extracted_raw, _ = _load_scene_raster_observations(
-                    probe_record,
-                    eff_store,
-                    p_id,
-                    polygon_geojson,
-                    canonical_grid=can_grid,
-                    return_grids=True,
-                )
-                extracted_channels = {
-                    str(k): float(v)
-                    for k, v in (extracted_raw or {}).items()
-                    if _finite_float_or_none(v) is not None
-                }
-                if not extracted_channels:
-                    raise ObservationQualificationError(
-                        f"no_valid_physical_raster_observations_extracted:{scene_id}"
-                    )
+                if item.get("source"):
+                    qual_scene_req["source"] = str(item.get("source"))
+                if item.get("acquisition_time"):
+                    qual_scene_req["acquisition_time"] = str(item.get("acquisition_time"))
 
-                dup_key = (scene_id, g_hash, _strip_sha256_prefix(computed_hash))
-                existing_match = committed_index.get(dup_key) or committed_scene_geom.get((scene_id, g_hash))
-                if existing_match is not None:
-                    already_committed.append({
-                        "event_id": str(existing_match.get("event_id") or ""),
-                        "scene_id": scene_id,
-                        "source_content_hash": computed_hash,
-                    })
-                    continue
-
-                is_s2 = any(tok in source_raw for tok in ("s2", "sentinel2", "sentinel-2"))
-                res_m = _finite_float_or_none(meta.get("resolution_m") or meta.get("raw_resolution_m"))
-                if res_m is None:
-                    res_m = 10.0 if is_s2 else 20.0
-                verified_metrics = {f"{ch}_mean": round(val, 6) for ch, val in sorted(extracted_channels.items())}
-                oq_payload = {
-                    "schema_version": "observation_qualified_v1",
-                    "observation_role": "qualified_satellite_observation",
-                    "geometry_hash": g_hash,
-                    "scene_id": scene_id,
-                    "source": source_raw,
-                    "product_level": str(meta.get("product_level") or ("L2A" if is_s2 else "GRD")),
-                    "acquisition_time": acq_iso,
-                    "cloud_score": float(cloud if cloud is not None else 0.0),
-                    "quality_score": float(qual if qual is not None else 1.0),
-                    "valid_pixel_fraction": float(valid_frac if valid_frac is not None else 1.0),
-                    "raw_resolution_m": float(res_m),
-                    "crs": str(meta.get("crs") or "EPSG:4326"),
-                    "source_content_hash": computed_hash,
-                    "metrics": verified_metrics,
-                }
-                proposal = WorldlineEventProposal(
-                    event_type="OBSERVATION_QUALIFIED",
-                    geometry_version=g_hash[:32],
-                    evidence_set_hash=computed_hash,
-                    payload={"observation_qualified": oq_payload},
-                    model_version="asmae_archive_observation_v1",
-                    calibration_version="unassimilated_observation_v1",
-                    authority_contract_version="auth_autonomous_lifecycle_v4",
-                    authority_ref=f"verified_scene_store:{source_raw}",
-                    state_schema_version="observation_qualified_v1",
-                    observation_or_valid_time=acq_iso,
-                )
-                committed = self.worldline.commit_proposal(
+                res = self.scoring_pipeline.admit_verified_scene_to_worldline(
                     plot_id=p_id,
-                    proposal=proposal,
                     tenant_id=t_id,
+                    geometry_hash=g_hash,
+                    qualified_scene=qual_scene_req,
+                    polygon_geojson=polygon_geojson,
                     namespace=namespace,
-                    effective_at=acq_iso,
+                    scene_store=eff_store,
                 )
-                committed_index[dup_key] = committed
-                committed_scene_geom[(scene_id, g_hash)] = committed
-                admitted_events.append({
-                    "event_id": str(committed.get("event_id") or ""),
-                    "scene_id": scene_id,
-                    "source": source_raw,
-                    "acquisition_time": acq_iso,
-                    "committed_at": str(committed.get("committed_at") or ""),
-                    "source_content_hash": computed_hash,
-                    "extracted_channels": extracted_channels,
-                })
+                if res["already_committed"]:
+                    already_committed.append({
+                        "event_id": res["event_id"],
+                        "scene_id": res["scene_id"],
+                        "source_content_hash": res["source_content_hash"],
+                    })
+                else:
+                    admitted_events.append({
+                        "event_id": res["event_id"],
+                        "scene_id": res["scene_id"],
+                        "source": res["source"],
+                        "acquisition_time": res["acquisition_time"],
+                        "committed_at": res["committed_at"],
+                        "source_content_hash": res["source_content_hash"],
+                        "extracted_channels": res["extracted_channels"],
+                    })
             except Exception as exc:
                 rejected_scenes.append({
                     "scene_id": scene_id or scene_dir.name,
@@ -567,10 +476,13 @@ class AutonomousWorldModelLifecycle:
         domain_chronology: Optional[Any] = None,
         as_of_time: Optional[str] = None,
         prediction_source: str = "calibrated",
+        discover_from_scene_store: bool = True,
+        acquisition_adapter: Optional[ObservationAcquisitionAdapter] = None,
         issue_next_forecasts: bool = True,
         forecast_horizons_days: Sequence[int] = (7, 14, 30),
         emit_worldline_posterior: bool = False,
         crop_identity_verified: Optional[bool] = None,
+        crop_confirmed_at: Optional[str] = None,
         current_bma_weights: Optional[Mapping[str, float]] = None,
         current_q_scale: float = 1.0,
         current_r_scale: float = 1.0,
@@ -579,6 +491,7 @@ class AutonomousWorldModelLifecycle:
         max_relative_step: float = 0.15,
         heldout_validation_fraction: float = 0.30,
         enforce_weather_publication_lag: bool = True,
+        strict_weather_availability: bool = True,
     ) -> Dict[str, Any]:
         """Execute all 6 autonomous world-model lifecycle stages in strict causal order."""
         t_id = str(tenant_id or "").strip()
@@ -591,17 +504,27 @@ class AutonomousWorldModelLifecycle:
             )
 
         eff_store = scene_store if scene_store is not None else self.scene_store
+        eff_adapter = acquisition_adapter if acquisition_adapter is not None else self.acquisition_adapter
         executed_dt = datetime.now(timezone.utc)
         executed_iso = executed_dt.isoformat()
 
         # ---------------- Stage 1: Discover ----------------
-        discovered = self.discover_uncommitted_scenes(
-            plot_id=p_id,
-            tenant_id=t_id,
-            geometry_hash=g_hash,
-            namespace=namespace,
-            scene_store=eff_store,
-        )
+        discovery_skipped_reason: Optional[str] = None
+        acquisition_mode = str(getattr(eff_adapter, "acquisition_mode", "local_scene_store_scan"))
+        external_download_performed = bool(getattr(eff_adapter, "external_satellite_download_performed", False))
+        if discover_from_scene_store:
+            discovered = self.discover_uncommitted_scenes(
+                plot_id=p_id,
+                tenant_id=t_id,
+                geometry_hash=g_hash,
+                namespace=namespace,
+                scene_store=eff_store,
+                acquisition_adapter=eff_adapter,
+            )
+        else:
+            discovered = []
+            discovery_skipped_reason = "discover_from_scene_store_disabled"
+            external_download_performed = False
 
         # ---------------- Stage 2: Admit ----------------
         if discovered:
@@ -722,6 +645,7 @@ class AutonomousWorldModelLifecycle:
             crop_fusion=crop_fusion,
             domain_chronology=domain_chronology,
             enforce_weather_publication_lag=enforce_weather_publication_lag,
+            strict_weather_availability=strict_weather_availability,
         )
         post_assimilation_checkpoint_id = (
             str(recon_out.get("tail_checkpoint_id"))
@@ -739,93 +663,62 @@ class AutonomousWorldModelLifecycle:
                 post_assimilation_checkpoint_id is not None
                 and post_assimilation_checkpoint_id != pre_assimilation_checkpoint_id
             ),
+            "strict_weather_availability": bool(strict_weather_availability),
             "state_means": dict(recon_out.get("state_means") or {}),
             "state_stds": dict(recon_out.get("state_stds") or {}),
         }
 
-        # ---------------- Stage 5: Next-Cycle Live Forecast Issuance ----------------
+        # ---------------- Stage 5: Next-Cycle Live Forecast Issuance (Single Canonical Delegation -> V4-P1-03) ----------------
         next_cycle_ids: List[str] = []
+        next_cycle_duplicate_ids: List[str] = []
         next_cycle_issued_at: Optional[str] = None
+        next_cycle_cycle_id: Optional[str] = None
+        next_cycle_weather_prov: Dict[str, Any] = {}
+        next_cycle_domain_ctx: Dict[str, Any] = {}
         issuance_skipped_reason: Optional[str] = None
         if issue_next_forecasts:
             if int(recon_out.get("observation_count") or 0) <= 0:
                 issuance_skipped_reason = "no_qualified_observations_assimilated"
             else:
-                # Strictly use server UTC clock for live forward forecast issuance
-                live_now_dt = datetime.now(timezone.utc)
-                live_now_iso = live_now_dt.isoformat()
-                next_cycle_issued_at = live_now_iso
-                q_out = self.reconstructor.query_as_of(
+                issue_out = self.scoring_pipeline.issue_canonical_prospective_forecasts(
+                    tenant_id=t_id,
+                    farm_id=f_id,
                     plot_id=p_id,
                     geometry_hash=g_hash,
-                    valid_time_T=live_now_iso,
-                    knowledge_cutoff_K=live_now_iso,
-                    tenant_id=t_id,
                     namespace=namespace,
+                    forecast_horizons_days=forecast_horizons_days,
+                    polygon_geojson=polygon_geojson,
                     daily_weather=daily_weather,
                     crop_context=crop_context,
                     soil_context=soil_context,
                     management_events=management_events,
-                    polygon_geojson=polygon_geojson,
-                    forecast_horizons_days=forecast_horizons_days,
-                    enforce_weather_publication_lag=enforce_weather_publication_lag,
                     crop_fusion=crop_fusion,
                     domain_chronology=domain_chronology,
+                    reconstructor=self.reconstructor,
+                    strict_weather_availability=strict_weather_availability,
+                    enforce_weather_publication_lag=enforce_weather_publication_lag,
+                    forecast_id_prefix="auto",
+                    skip_reconstruct_if_fresh=True,
                 )
-                cycle_tag = f"{p_id}_{live_now_dt.strftime('%Y%m%dT%H%M%SZ')}"
-                for fc_entry in q_out.get("causal_forecasts") or []:
-                    h_days = int(fc_entry.get("horizon_days") or 0)
-                    target_iso = str(fc_entry.get("target_valid_time") or "")
-                    if h_days < 1 or not target_iso:
-                        continue
-                    fid = f"auto_{p_id}_{live_now_dt.strftime('%Y%m%dT%H%M%SZ')}_h{h_days}"
-                    try:
-                        self.ledger.record_forecast_issuance(
-                            forecast_id=fid,
-                            plot_id=p_id,
-                            tenant_id=t_id,
-                            farm_id=f_id,
-                            geometry_hash=g_hash,
-                            issued_at=live_now_iso,
-                            knowledge_cutoff_time=str(q_out.get("knowledge_cutoff_K") or live_now_iso),
-                            target_valid_time=target_iso,
-                            target_window_start=fc_entry.get("target_window_start"),
-                            target_window_end=fc_entry.get("target_window_end"),
-                            issuance_cycle_id=cycle_tag,
-                            horizon_days=h_days,
-                            model_version=str(q_out.get("model_version") or ""),
-                            calibration_version=str(q_out.get("calibration_version") or ""),
-                            state_schema_version="asmae_state_v1_13",
-                            input_manifest_hash=str(q_out.get("input_manifest_hash") or ""),
-                            observation_lineage_hash=str(q_out.get("observation_lineage_hash") or ""),
-                            crop_chronology_hash=str(q_out.get("crop_chronology_hash") or ""),
-                            weather_lineage_hash=str(q_out.get("weather_lineage_hash") or ""),
-                            specialist_config_hash=str(q_out.get("specialist_config_hash") or ""),
-                            complete_model_state={
-                                "state_means": q_out.get("state_means") or {},
-                                "state_stds": q_out.get("state_stds") or {},
-                                "predicted_states": fc_entry.get("predicted_states") or {},
-                                "predicted_state_stds": fc_entry.get("predicted_state_stds") or {},
-                                "spatial_forecast_surfaces": fc_entry.get("spatial_forecast_surfaces") or [],
-                            },
-                            crop_posterior=q_out.get("crop_context_as_of") or {},
-                            weather_forecast=fc_entry.get("weather_forecast") or {},
-                            channel_calibration=q_out.get("channel_calibration") or {},
-                            specialist_outputs=q_out.get("cross_layer_pre_priors") or {},
-                            bma_weights=fc_entry.get("bma_weights") or {"asmae_causal_calibrated": 1.0},
-                            predicted_channels=fc_entry.get("predicted_channels") or {},
-                        )
-                        next_cycle_ids.append(fid)
-                    except ImmutableIssuanceError:
-                        continue
+                next_cycle_issued_at = issue_out.get("issued_at")
+                next_cycle_cycle_id = issue_out.get("issuance_cycle_id")
+                next_cycle_ids = list(issue_out.get("issued_forecast_ids") or [])
+                next_cycle_duplicate_ids = list(issue_out.get("duplicate_skipped_ids") or [])
+                next_cycle_weather_prov = dict(issue_out.get("weather_provenance_summary") or {})
+                next_cycle_domain_ctx = dict(issue_out.get("domain_context_summary") or {})
         else:
             issuance_skipped_reason = "issue_next_forecasts_disabled"
 
         stage5_issuance = {
             "enabled": bool(issue_next_forecasts),
             "issued_at_server_utc": next_cycle_issued_at,
+            "issuance_cycle_id": next_cycle_cycle_id,
             "issued_count": len(next_cycle_ids),
             "next_cycle_issuances": next_cycle_ids,
+            "duplicate_skipped_ids": next_cycle_duplicate_ids,
+            "weather_provenance_summary": next_cycle_weather_prov,
+            "domain_context_summary": next_cycle_domain_ctx,
+            "strict_weather_availability": bool(strict_weather_availability),
             "skipped_reason": issuance_skipped_reason,
             "legacy_pre_v3_preserved": True,
         }
@@ -847,6 +740,7 @@ class AutonomousWorldModelLifecycle:
             farm_id=f_id,
             geometry_hash=g_hash,
             crop_identity_verified=crop_identity_verified,
+            crop_confirmed_at=crop_confirmed_at,
             as_of_time=eff_as_of_iso,
         )
 
@@ -868,6 +762,10 @@ class AutonomousWorldModelLifecycle:
             "discover": {
                 "discovered_count": len(discovered),
                 "scene_ids": [d["scene_id"] for d in discovered],
+                "discover_from_scene_store": bool(discover_from_scene_store),
+                "discovery_skipped_reason": discovery_skipped_reason,
+                "acquisition_mode": acquisition_mode,
+                "external_satellite_download_performed": external_download_performed,
             },
             "admit": admit_out,
             "pre_assimilation_scoring": stage3_scoring,
@@ -926,4 +824,6 @@ __all__ = [
     "AutonomousLifecycleReceipt",
     "AutonomousWorldModelLifecycle",
     "CONTRACT_VERSION",
+    "LocalSceneStoreDiscoveryAdapter",
+    "ObservationAcquisitionAdapter",
 ]

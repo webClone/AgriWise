@@ -13,6 +13,8 @@ export interface ContinuousQualificationView {
   passed: boolean;
   status: string | null;
   qualificationScope: string | null;
+  knowledgeCutoffK: string | null;
+  cropConfirmedAt: string | null;
   verifiedScoreCount: number;
   effectiveCycles: number;
   uniqueObservationEvents: number;
@@ -39,16 +41,20 @@ export interface InterventionIntelligenceView {
   anomalyCount: number;
   evaluatedInterventions: any[];
   detectedAnomalies: any[];
+  byEpistemicClassification: Record<string, number> | null;
   epistemicDisclaimer: string;
 }
 
 export interface ControlledLearningView {
   status: string | null;
+  executionMode: string | null;
   parametersUpdated: boolean;
   productionPromotionBlocked: boolean;
   eligibleSampleCount: number;
   candidateCrps: number | null;
   baselineCrps: number | null;
+  knkfBlendWeight: number | null;
+  datasetManifestHash: string | null;
   previousParameterHash: string | null;
   rollbackAvailable: boolean;
 }

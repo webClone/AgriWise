@@ -1310,10 +1310,65 @@ def run_historical_intelligence_for_plot(
             crop_fusion=crop_fusion,
             domain_chronology=domain_chronology,
         )
-        newly_issued_ids.extend(list(can_res.get("newly_issued_ids") or []))
-        already_issued_ids.extend(list(can_res.get("already_issued_ids") or []))
+        newly_issued_ids.extend(
+            list(can_res.get("issued_forecast_ids") or can_res.get("newly_issued_ids") or [])
+        )
+        already_issued_ids.extend(
+            list(can_res.get("duplicate_skipped_ids") or can_res.get("already_issued_ids") or [])
+        )
         issuance_attempt_receipts.extend(list(can_res.get("issuance_attempt_receipts") or []))
         issuance_errors.extend(list(can_res.get("issuance_errors") or []))
+
+    # V4.1-G: Reconcile historical archive completeness since 2015 & event-detection coverage
+    traj_list = list(recon.get("trajectory") or [])
+    s2_dates = sorted({
+        str(st.get("acquisition_time") or "")[:10]
+        for st in traj_list
+        if "s2" in str(st.get("source") or "").lower() or "sentinel2" in str(st.get("source") or "").lower()
+    })
+    s1_dates = sorted({
+        str(st.get("acquisition_time") or "")[:10]
+        for st in traj_list
+        if "s1" in str(st.get("source") or "").lower() or "sentinel1" in str(st.get("source") or "").lower()
+    })
+    all_obs_dates = sorted({
+        str(st.get("acquisition_time") or "")[:10]
+        for st in traj_list
+        if len(str(st.get("acquisition_time") or "")) >= 10
+    })
+    counts_by_year: Dict[str, int] = {}
+    for d_str in all_obs_dates:
+        yr = d_str[:4]
+        counts_by_year[yr] = counts_by_year.get(yr, 0) + 1
+    max_gap_days = 0
+    if len(all_obs_dates) >= 2:
+        from datetime import date as _date
+        parsed_days = [_date.fromisoformat(d) for d in all_obs_dates]
+        max_gap_days = max((parsed_days[i] - parsed_days[i - 1]).days for i in range(1, len(parsed_days)))
+    ev_mem_list = list((recon.get("event_memory") or {}).get("events") or [])
+    ev_by_class: Dict[str, int] = {}
+    for ev_item in ev_mem_list:
+        ec = str(ev_item.get("epistemic_class") or "unknown")
+        ev_by_class[ec] = ev_by_class.get(ec, 0) + 1
+    archive_completeness = {
+        "target_archive_start_year": 2015,
+        "earliest_observation_date": all_obs_dates[0] if all_obs_dates else None,
+        "latest_observation_date": all_obs_dates[-1] if all_obs_dates else None,
+        "covers_2015_baseline": bool(all_obs_dates and all_obs_dates[0] <= "2016-01-01"),
+        "s2_earliest_date": s2_dates[0] if s2_dates else None,
+        "s2_latest_date": s2_dates[-1] if s2_dates else None,
+        "s1_earliest_date": s1_dates[0] if s1_dates else None,
+        "s1_latest_date": s1_dates[-1] if s1_dates else None,
+        "unique_observation_days": len(all_obs_dates),
+        "years_with_observations": sorted(counts_by_year.keys()),
+        "observations_by_year": counts_by_year,
+        "max_observation_gap_days": int(max_gap_days),
+        "event_detection_coverage": {
+            "total_events": len(ev_mem_list),
+            "by_epistemic_class": ev_by_class,
+        },
+    }
+    manifest_reconcile["archive_completeness_reconciliation"] = archive_completeness
 
     reconcile_res = prospective_ledger.reconcile_with_worldline(
         plot_id=plot_id,

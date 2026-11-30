@@ -160,13 +160,41 @@ def _is_valid_sha256_hex(hex_str: str) -> bool:
     return len(hex_str) == 64 and all(ch in "0123456789abcdef" for ch in hex_str)
 
 
-def compute_scene_raster_content_hash(
+class _AtomicPreloadedRasterStore:
+    """In-memory RasterStore facade serving strictly pre-hashed .npz band arrays (zero TOCTOU)."""
+
+    def __init__(self, loaded_bands: Mapping[str, Any], safe_dir: Path) -> None:
+        self._loaded_bands = dict(loaded_bands)
+        self._safe_dir = Path(safe_dir).resolve()
+
+    def load_band(self, path_str: str) -> Any:
+        key = Path(str(path_str)).name
+        if key not in self._loaded_bands:
+            raise ObservationQualificationError(f"unhashed_npz_band_requested:{key}")
+        return self._loaded_bands[key]
+
+
+class _AtomicPreloadedSceneStore:
+    """In-memory SceneProductStore facade bound to atomically loaded & hashed band arrays."""
+
+    def __init__(self, *, base_dir: Any, loaded_bands: Mapping[str, Any], safe_dir: Path) -> None:
+        self.base_dir = str(base_dir)
+        self.safe_dir = Path(safe_dir)
+        self.raster_store = _AtomicPreloadedRasterStore(loaded_bands, safe_dir)
+
+
+def load_and_hash_scene_rasters_atomic(
     scene_store: Any,
     plot_id: str,
-    scene_meta: Mapping[str, Any],
-    source_raw: str,
-) -> Tuple[str, Path]:
-    """Compute canonical sha256:<hex> directly over decoded on-disk .npz raster band arrays (P1-02)."""
+    scene_record: Mapping[str, Any],
+    source_raw: Optional[str] = None,
+) -> Tuple[str, Path, Dict[str, Any]]:
+    """Open and load every .npz band in safe_dir ONCE, validate invariants, and hash in-memory arrays.
+
+    Returns ``(computed_hash, safe_dir, loaded_bands_by_filename)`` so callers derive masks
+    and physical channel values from the exact verified in-memory arrays without a second
+    racy disk read (closing P1-02 TOCTOU).
+    """
     import numpy as np
 
     from .historical_state_reconstructor import _resolve_safe_dir
@@ -174,22 +202,43 @@ def compute_scene_raster_content_hash(
     if scene_store is None or not hasattr(scene_store, "base_dir") or not hasattr(scene_store, "raster_store"):
         raise ObservationQualificationError("scene_store_with_raster_store_required_for_qualified_scene")
 
-    scene_id = str(scene_meta.get("scene_id") or "").strip()
+    scene_id = str(scene_record.get("scene_id") or "").strip()
     if not scene_id:
         raise ObservationQualificationError("qualified_scene_missing_scene_id")
 
     store_base = Path(str(scene_store.base_dir))
-    safe_dir = _resolve_safe_dir(store_base, plot_id, dict(scene_meta))
+    safe_dir = _resolve_safe_dir(store_base, plot_id, dict(scene_record))
+    if safe_dir is None and scene_record.get("scene_dir"):
+        cand = Path(str(scene_record["scene_dir"]))
+        try:
+            cand_res = cand.resolve()
+            base_res = store_base.resolve()
+            if cand_res.is_dir() and (cand_res == base_res or base_res in cand_res.parents):
+                safe_dir = cand_res
+        except Exception:
+            safe_dir = None
     if safe_dir is None or not safe_dir.is_dir() or not (safe_dir / "metadata.json").is_file():
         raise ObservationQualificationError(
             f"missing_scene_raster_directory_or_metadata:{plot_id}:{scene_id}"
         )
 
-    src_l = str(source_raw or "").strip().lower()
-    if "s2" in src_l or "sentinel2" in src_l or "sentinel-2" in src_l:
+    eff_source = str(source_raw or "").strip().lower()
+    if not eff_source:
+        with contextlib.suppress(Exception):
+            meta_obj = json.loads((safe_dir / "metadata.json").read_text(encoding="utf-8"))
+            if isinstance(meta_obj, dict):
+                eff_source = str(meta_obj.get("sensor") or meta_obj.get("source") or "").strip().lower()
+    if not eff_source:
+        eff_source = str(
+            scene_record.get("source")
+            or scene_record.get("sensor")
+            or ""
+        ).strip().lower()
+
+    if "s2" in eff_source or "sentinel2" in eff_source or "sentinel-2" in eff_source:
         if not (safe_dir / "B04.npz").is_file() or not (safe_dir / "B08.npz").is_file():
             raise ObservationQualificationError(f"missing_required_s2_npz_bands:{scene_id}")
-    elif "s1" in src_l or "sentinel1" in src_l or "sentinel-1" in src_l:
+    elif "s1" in eff_source or "sentinel1" in eff_source or "sentinel-1" in eff_source:
         if not (safe_dir / "VV.npz").is_file():
             raise ObservationQualificationError(f"missing_required_s1_vv_npz_band:{scene_id}")
 
@@ -198,6 +247,7 @@ def compute_scene_raster_content_hash(
         raise ObservationQualificationError(f"no_npz_band_files_found_in_scene_store:{scene_id}")
 
     hasher = hashlib.sha256()
+    loaded_bands: Dict[str, np.ndarray] = {}
     for npz_path in npz_files:
         try:
             band_arr = np.asarray(scene_store.raster_store.load_band(str(npz_path)), dtype=np.float64)
@@ -207,11 +257,27 @@ def compute_scene_raster_content_hash(
             ) from exc
         if band_arr.size == 0 or not np.any(np.isfinite(band_arr)):
             raise ObservationQualificationError(f"empty_or_all_nan_npz_band:{npz_path.name}")
+        if np.any(np.isinf(band_arr)):
+            raise ObservationQualificationError(f"infinite_values_in_npz_band:{npz_path.name}")
         canon = np.ascontiguousarray(band_arr, dtype="<f8")
         hasher.update(f"{npz_path.name}:{canon.shape}:{canon.dtype}".encode("utf-8"))
         hasher.update(canon.tobytes())
+        loaded_bands[npz_path.name] = canon
 
-    return f"sha256:{hasher.hexdigest()}", safe_dir
+    return f"sha256:{hasher.hexdigest()}", safe_dir, loaded_bands
+
+
+def compute_scene_raster_content_hash(
+    scene_store: Any,
+    plot_id: str,
+    scene_meta: Mapping[str, Any],
+    source_raw: str,
+) -> Tuple[str, Path]:
+    """Compute canonical sha256:<hex> directly over decoded on-disk .npz raster band arrays (P1-02)."""
+    digest, safe_dir, _ = load_and_hash_scene_rasters_atomic(
+        scene_store, plot_id, scene_meta, source_raw=source_raw,
+    )
+    return digest, safe_dir
 
 
 def _norm_utc_iso(value: Any, *, field_name: str) -> datetime:
@@ -241,12 +307,23 @@ def _gaussian_crps(y_obs: float, mu: float, sigma: float) -> float:
 
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{time.time_ns()}")
     with tmp.open("w", encoding="utf-8") as fh:
         fh.write(text)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    last_exc: Optional[Exception] = None
+    for attempt in range(12):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            time.sleep(0.01 * (attempt + 1))
+    with contextlib.suppress(OSError):
+        tmp.unlink(missing_ok=True)
+    if last_exc is not None:
+        raise last_exc
 
 
 def _is_production_env() -> bool:
@@ -2278,9 +2355,10 @@ class ProspectiveForecastLedger:
             build_canonical_parcel_grid,
         )
 
-        # P1-02: Re-verify on-disk .npz raster SHA-256 against committed worldline hash BEFORE scoring!
+        # P1-02: Atomically load & re-verify on-disk .npz raster SHA-256 against committed worldline hash BEFORE scoring!
         raster_content_hash_reverified = False
         resolved_safe_dir: Optional[Path] = None
+        eff_extract_scene_store: Any = scene_store
         if scene_store is not None and hasattr(scene_store, "base_dir") and hasattr(scene_store, "raster_store"):
             is_sha256_raster_digest = (
                 obs_hash.lower().startswith("sha256:")
@@ -2295,21 +2373,26 @@ class ProspectiveForecastLedger:
             )
             if has_on_disk_npz:
                 try:
-                    actual_hash, resolved_safe_dir = compute_scene_raster_content_hash(
-                        scene_store, str(expected_plot_id), dict(oq), source_raw,
+                    actual_hash, resolved_safe_dir, loaded_bands = load_and_hash_scene_rasters_atomic(
+                        scene_store, str(expected_plot_id), dict(oq), source_raw=source_raw,
                     )
                 except ObservationQualificationError as exc:
                     return None, str(exc)
                 if _strip_sha256_prefix(actual_hash) != _strip_sha256_prefix(obs_hash):
                     return None, f"raster_content_hash_mismatch_after_commit:expected={obs_hash},actual={actual_hash}"
                 raster_content_hash_reverified = True
+                eff_extract_scene_store = _AtomicPreloadedSceneStore(
+                    base_dir=scene_store.base_dir,
+                    loaded_bands=loaded_bands,
+                    safe_dir=resolved_safe_dir,
+                )
             elif require_raster_hash_reverification or is_sha256_raster_digest:
                 return None, "missing_on_disk_raster_for_hash_reverification"
 
         can_grid = build_canonical_parcel_grid(polygon_geojson) if polygon_geojson else None
         extracted, grids = _load_scene_raster_observations(
             dict(oq),
-            scene_store,
+            eff_extract_scene_store,
             str(expected_plot_id),
             polygon_geojson,
             canonical_grid=can_grid,
@@ -2887,9 +2970,39 @@ class ProspectiveForecastLedger:
         farm_id: Optional[str] = None,
         geometry_hash: Optional[str] = None,
         as_of_time: Optional[str] = None,
+        valid_time_T: Optional[str] = None,
+        knowledge_cutoff_K: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Summarize pending, rejected, incomparable, expired, and verified prospective scores."""
-        ref_dt = _norm_utc_iso(as_of_time, field_name="as_of_time") if as_of_time else datetime.now(timezone.utc)
+        t_dt = (
+            _norm_utc_iso(valid_time_T, field_name="valid_time_T")
+            if valid_time_T is not None and str(valid_time_T).strip() != ""
+            else None
+        )
+        k_dt = (
+            _norm_utc_iso(knowledge_cutoff_K, field_name="knowledge_cutoff_K")
+            if knowledge_cutoff_K is not None and str(knowledge_cutoff_K).strip() != ""
+            else None
+        )
+        as_of_dt = (
+            _norm_utc_iso(as_of_time, field_name="as_of_time")
+            if as_of_time is not None and str(as_of_time).strip() != ""
+            else None
+        )
+        bitemporal_active = (t_dt is not None) or (k_dt is not None)
+        if bitemporal_active:
+            eff_t = t_dt or k_dt or as_of_dt or datetime.now(timezone.utc)
+            eff_k = k_dt or t_dt or as_of_dt or datetime.now(timezone.utc)
+            eff_valid_cutoff: Optional[datetime] = min(eff_t, eff_k)
+            eff_knowledge_cutoff: Optional[datetime] = eff_k
+            ref_dt = eff_valid_cutoff
+        else:
+            eff_t = None
+            eff_k = None
+            eff_valid_cutoff = None
+            eff_knowledge_cutoff = None
+            ref_dt = as_of_dt if as_of_dt is not None else datetime.now(timezone.utc)
+
         scope = self._resolve_scope(
             plot_id=plot_id,
             tenant_id=tenant_id,
@@ -2903,13 +3016,62 @@ class ProspectiveForecastLedger:
             with _LedgerProcessLock(self._lock_path(scope)):
                 chain_info = self._verify_chain_unlocked(scope)
 
-        issuances = chain_info["issuances"]
-        scores = chain_info["scores"]
+        raw_issuances = chain_info["issuances"]
+        raw_scores = chain_info["scores"]
+        if bitemporal_active and eff_valid_cutoff is not None and eff_knowledge_cutoff is not None:
+            issuances: List[Dict[str, Any]] = []
+            for iss_r in raw_issuances:
+                iss_dt_p = _parse_utc_iso(str(iss_r.get("issued_at") or ""))
+                if iss_dt_p is not None and iss_dt_p.astimezone(timezone.utc) > eff_knowledge_cutoff:
+                    continue
+                srv_raw = iss_r.get("server_recorded_at")
+                if srv_raw:
+                    srv_p = _parse_utc_iso(str(srv_raw))
+                    if srv_p is not None and srv_p.astimezone(timezone.utc) > eff_knowledge_cutoff:
+                        continue
+                issuances.append(iss_r)
+            vis_iss_map = {str(r.get("forecast_id")): r for r in issuances}
+            scores: List[Dict[str, Any]] = []
+            for scr_r in raw_scores:
+                iss_parent = vis_iss_map.get(str(scr_r.get("forecast_id") or ""))
+                if iss_parent is None:
+                    continue
+                # Physical/target/observed timestamps must satisfy <= eff_valid_cutoff = min(T, K)
+                tgt_p = _parse_utc_iso(str(iss_parent.get("target_valid_time") or ""))
+                if tgt_p is not None and tgt_p.astimezone(timezone.utc) > eff_valid_cutoff:
+                    continue
+                obs_p = _parse_utc_iso(str(scr_r.get("observed_at") or ""))
+                if obs_p is not None and obs_p.astimezone(timezone.utc) > eff_valid_cutoff:
+                    continue
+                # Knowledge timestamps must satisfy <= K
+                is_future_k = False
+                for k_field in ("obs_committed_at", "scored_at"):
+                    kv = scr_r.get(k_field)
+                    if kv:
+                        kp = _parse_utc_iso(str(kv))
+                        if kp is not None and kp.astimezone(timezone.utc) > eff_knowledge_cutoff:
+                            is_future_k = True
+                            break
+                if is_future_k:
+                    continue
+                scores.append(scr_r)
+        else:
+            issuances = raw_issuances
+            scores = raw_scores
+
         rec_state: Dict[str, Any] = {}
         rec_state_path = self._reconciliation_state_path(scope)
         if rec_state_path.is_file():
             try:
-                rec_state = json.loads(rec_state_path.read_text(encoding="utf-8"))
+                loaded_rec = json.loads(rec_state_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_rec, dict):
+                    rec_ts = _parse_utc_iso(str(loaded_rec.get("reconciled_at") or ""))
+                    if (
+                        eff_knowledge_cutoff is None
+                        or rec_ts is None
+                        or rec_ts.astimezone(timezone.utc) <= eff_knowledge_cutoff
+                    ):
+                        rec_state = loaded_rec
             except Exception:
                 rec_state = {}
 
@@ -3059,6 +3221,9 @@ class ProspectiveForecastLedger:
             "aggregate_prospective_metrics": _agg(scores),
             "worldline_verified_prospective_metrics": _agg(verified_scores),
             "by_horizon": {b: _agg(rows) for b, rows in sorted(by_horizon.items())},
+            "valid_time_T": eff_t.isoformat() if eff_t is not None else None,
+            "knowledge_cutoff_K": eff_k.isoformat() if eff_k is not None else None,
+            "effective_valid_cutoff": eff_valid_cutoff.isoformat() if eff_valid_cutoff is not None else None,
             "status": top_status,
         }
 
@@ -3068,6 +3233,8 @@ def summarize_cohort_prospective_ledger(
     plot_scopes: Sequence[Mapping[str, Any]],
     *,
     as_of_time: Optional[str] = None,
+    valid_time_T: Optional[str] = None,
+    knowledge_cutoff_K: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Aggregate prospective forecast ledger health and cluster-aware metrics across cohort scopes."""
     ledger = ProspectiveForecastLedger(ledger_root, require_worldline_proof=True)
@@ -3098,6 +3265,8 @@ def summarize_cohort_prospective_ledger(
             farm_id=str(fid) if fid else None,
             geometry_hash=str(ghash) if ghash else None,
             as_of_time=as_of_time,
+            valid_time_T=valid_time_T,
+            knowledge_cutoff_K=knowledge_cutoff_K,
         )
         tot_iss += int(s["issuance_count"])
         tot_pending += int(s["pending_issuance_count"])
@@ -3198,6 +3367,7 @@ __all__ = [
     "RetroactiveOutcomeViolation",
     "WINDOW_STATUS_VALUES",
     "compute_scene_raster_content_hash",
+    "load_and_hash_scene_rasters_atomic",
     "predeclare_verification_window",
     "summarize_cohort_prospective_ledger",
 ]

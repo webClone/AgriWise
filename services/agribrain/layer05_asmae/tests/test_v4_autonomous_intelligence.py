@@ -428,6 +428,7 @@ def test_v4c_clean_vs_rainfall_confounded_irrigation_and_bitemporal_cutoff():
             "scene_id": "S2_01",
             "source": "sentinel2",
             "acquisition_time": "2026-07-02T10:30:00+00:00",
+            "committed_at": "2026-07-02T12:00:00+00:00",
             "obs_channels": {"ndvi": 0.51, "ndmi": 0.12},
             "posterior_state_means": {"vigor": 0.52, "root_zone_water": 0.28, "canopy_water": 0.30},
         },
@@ -435,6 +436,7 @@ def test_v4c_clean_vs_rainfall_confounded_irrigation_and_bitemporal_cutoff():
             "scene_id": "S2_02",
             "source": "sentinel2",
             "acquisition_time": "2026-07-09T10:30:00+00:00",
+            "committed_at": "2026-07-09T12:00:00+00:00",
             "obs_channels": {"ndvi": 0.50, "ndmi": 0.11},
             "posterior_state_means": {"vigor": 0.50, "root_zone_water": 0.25, "canopy_water": 0.29},
         },
@@ -442,6 +444,7 @@ def test_v4c_clean_vs_rainfall_confounded_irrigation_and_bitemporal_cutoff():
             "scene_id": "S2_03",
             "source": "sentinel2",
             "acquisition_time": "2026-07-17T10:30:00+00:00",
+            "committed_at": "2026-07-17T12:00:00+00:00",
             "obs_channels": {"ndvi": 0.58, "ndmi": 0.21},
             "posterior_state_means": {"vigor": 0.59, "root_zone_water": 0.33, "canopy_water": 0.38},
         },
@@ -452,6 +455,7 @@ def test_v4c_clean_vs_rainfall_confounded_irrigation_and_bitemporal_cutoff():
             "type": "irrigation",
             "status": "applied",
             "timestamp": "2026-07-10T06:00:00+00:00",
+            "known_from": "2026-07-10T07:00:00+00:00",
             "amount_mm": 25.0,
         }
     ]
@@ -526,6 +530,7 @@ def test_v4c_meteorological_shocks_and_unexplained_biophysical_anomalies():
             "scene_id": "S2_A1",
             "source": "sentinel2",
             "acquisition_time": "2026-08-02T10:30:00+00:00",
+            "committed_at": "2026-08-02T12:00:00+00:00",
             "obs_channels": {"ndvi": 0.62, "ndmi": 0.22},
             "posterior_state_means": {"vigor": 0.64, "root_zone_water": 0.34, "canopy_water": 0.30},
         },
@@ -533,6 +538,7 @@ def test_v4c_meteorological_shocks_and_unexplained_biophysical_anomalies():
             "scene_id": "S2_A2",
             "source": "sentinel2",
             "acquisition_time": "2026-08-12T10:30:00+00:00",
+            "committed_at": "2026-08-12T12:00:00+00:00",
             "obs_channels": {"ndvi": 0.49, "ndmi": 0.14},
             "posterior_state_means": {"vigor": 0.52, "root_zone_water": 0.26, "canopy_water": 0.28},
         },
@@ -540,6 +546,7 @@ def test_v4c_meteorological_shocks_and_unexplained_biophysical_anomalies():
             "scene_id": "S2_A3",
             "source": "sentinel2",
             "acquisition_time": "2026-08-18T10:30:00+00:00",
+            "committed_at": "2026-08-18T12:00:00+00:00",
             "obs_channels": {"ndvi": 0.52, "ndmi": 0.25},
             "posterior_state_means": {"vigor": 0.53, "root_zone_water": 0.27, "canopy_water": 0.37},
         },
@@ -578,12 +585,25 @@ def _make_verified_score(
     worldline_verified: bool = True,
     observation_source: str = "sentinel2",
     expert_errors: Dict[str, float] | None = None,
+    channel: str = "ndvi",
+    crop_season_id: str = "citrus_2026",
+    observation_event_id: str | None = None,
 ) -> Dict[str, Any]:
     dt = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc) + timedelta(days=idx * 5)
     rec: Dict[str, Any] = {
         "score_id": f"sc_{idx:03d}",
+        "forecast_id": f"fc_{idx:03d}",
+        "observation_event_id": observation_event_id or f"obs_ev_{idx:03d}",
+        "model_version": "asmae_hist_recon_v1",
+        "channel": channel,
+        "crop_season_id": crop_season_id,
         "observed_at": dt.isoformat(),
+        "obs_committed_at": (dt + timedelta(hours=2)).isoformat(),
+        "scored_at": (dt + timedelta(hours=3)).isoformat(),
         "worldline_verified": worldline_verified,
+        "prospective_qualification_eligible": True,
+        "issuance_authority_mode": "LIVE_SERVER_CLOCK_PROSPECTIVE",
+        "baseline_frozen_at_issuance": True,
         "verification_mode": "canonical_worldline_verified" if worldline_verified else "caller_supplied_unverified",
         "observation_source": observation_source,
         "y_obs": y_obs,
@@ -661,7 +681,7 @@ def test_v4e_underdispersed_gain_shadow_mode_bounded_step_and_rollback():
     # - CRPS strictly improves on held-out tail
     # - Held-out coverage_1sigma lands ~0.67 (inside [0.50, 0.90]) and coverage_2sigma == 1.0 (>= 0.80)
     # - Expert "asmae_causal_calibrated" has lowest error so BMA weight shifts toward it (<= 0.15 step, >= 0.05 floor)
-    err_pattern = [0.036, -0.042, 0.030, -0.048, 0.038, -0.040, 0.028, -0.045, 0.035, -0.044]
+    err_pattern = [0.036, -0.042, 0.030, -0.048, 0.062, -0.040, 0.028, -0.064, 0.035, -0.044]
     scores: List[Dict[str, Any]] = []
     for i in range(20):
         base_err = err_pattern[i % len(err_pattern)]
@@ -798,3 +818,537 @@ def test_v4e_degrading_update_rejected_on_heldout_tail():
     assert res["effective_parameters"] == res["previous_parameters"]
     assert res["heldout_metrics"]["candidate_crps"] >= res["heldout_metrics"]["baseline_crps"]
     assert len(res["block_reasons"]) >= 1
+
+
+# ===========================================================================
+# 4. V4.1 Operational Convergence Regression Tests (V4-P1-01 .. V4-P1-06 + V4.1-D)
+# ===========================================================================
+
+def _signed_v41_headers(
+    method: str,
+    path: str,
+    plot_id: str,
+    tenant_id: str,
+    farm_id: str,
+    *,
+    query_pairs: List[tuple[str, str]] | None = None,
+    body_bytes: bytes = b"",
+) -> Dict[str, str]:
+    import time
+    import uuid
+    from services.agribrain.app.internal_service_auth import compute_request_signature
+
+    ts = str(int(time.time()))
+    nonce = uuid.uuid4().hex
+    sig = compute_request_signature(
+        method.upper(),
+        path,
+        query_pairs or [],
+        tenant_id,
+        farm_id,
+        plot_id,
+        body_bytes,
+        ts,
+        nonce,
+        "v1",
+    )
+    return {
+        "X-AgriBrain-Signature": sig,
+        "X-AgriBrain-Timestamp": ts,
+        "X-AgriBrain-Nonce": nonce,
+        "X-AgriBrain-Key-Version": "v1",
+        "X-Tenant-Id": tenant_id,
+        "X-Farm-Id": farm_id,
+        "X-Plot-Id": plot_id,
+    }
+
+
+def test_v41_p1_01_fastapi_autonomous_cycle_and_scheduler_status_http(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """V4-P1-01 + V4.1-C: Authenticated HTTP POST /v2/plots/{plot_id}/autonomous-cycle executes cleanly without TypeError."""
+    from fastapi.testclient import TestClient
+    from services.agribrain.app import main as main_mod
+    from services.agribrain.layer0.archive.raster_store import RasterStore
+    from services.agribrain.layer0.asmae_scene_products import scene_product_store as sps_mod
+
+    artifacts_dir = tmp_path / "artifacts_v41_http"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("AGRIBRAIN_ARTIFACTS_DIR", str(artifacts_dir))
+    main_mod._HIST_INTEL_RESPONSE_CACHE.clear()
+
+    class _IsolatedSceneProductStore:
+        def __init__(self, pid: str, run_id: str | None = None, provider_product_id: str | None = None):
+            self.plot_id = pid
+            self.run_id = run_id
+            self.provider_product_id = provider_product_id
+            self.base_dir = str(artifacts_dir / "real_scenes" / pid)
+            Path(self.base_dir).mkdir(parents=True, exist_ok=True)
+            self.raster_store = RasterStore()
+
+    monkeypatch.setattr(sps_mod, "SceneProductStore", _IsolatedSceneProductStore)
+
+    tenant_id = "tenant_v41_http"
+    farm_id = "farm_v41_http"
+    plot_id = "plot_v41_http"
+    poly = _make_test_polygon()
+    geom_hash = compute_geometry_hash(poly)
+
+    # Create scoped report & weather cache so _resolve_plot_world_model_runtime resolves geometry + weather cleanly
+    rpt_dir = artifacts_dir / "archive_pilot_reports" / tenant_id / farm_id / plot_id
+    rpt_dir.mkdir(parents=True, exist_ok=True)
+    (rpt_dir / "historical_state_intelligence_summary.json").write_text(
+        json.dumps({
+            "tenant_id": tenant_id,
+            "farm_id": farm_id,
+            "plot_id": plot_id,
+            "geometry_hash": geom_hash,
+            "polygon_geojson": poly,
+        }),
+        encoding="utf-8",
+    )
+    wx = _build_weather("2026-10-01", 65)
+    (rpt_dir / "historical_weather_cache.json").write_text(
+        json.dumps({
+            "scope_binding": {
+                "tenant_id": tenant_id,
+                "farm_id": farm_id,
+                "plot_id": plot_id,
+                "geometry_hash": geom_hash,
+            },
+            "daily_weather": wx,
+        }),
+        encoding="utf-8",
+    )
+
+    store = _IsolatedSceneProductStore(plot_id)
+    _write_s2_scene(store, scene_id="S2_HTTP_01", acq_iso="2026-11-01T10:30:00+00:00", base_ndvi=0.55)
+    _write_s2_scene(store, scene_id="S2_HTTP_02", acq_iso="2026-11-08T10:30:00+00:00", base_ndvi=0.59)
+
+    client = TestClient(main_mod.app)
+
+    # 1. discover_from_scene_store=True -> HTTP 200 (previously HTTP 500 TypeError!)
+    body1 = json.dumps({"discover_from_scene_store": True, "issue_next_forecasts": True}).encode("utf-8")
+    path_cycle = f"/v2/plots/{plot_id}/autonomous-cycle"
+    resp1 = client.post(
+        path_cycle,
+        content=body1,
+        headers={
+            "Content-Type": "application/json",
+            **_signed_v41_headers("POST", path_cycle, plot_id, tenant_id, farm_id, body_bytes=body1),
+        },
+    )
+    assert resp1.status_code == 200, resp1.text
+    d1 = resp1.json()
+    assert d1["discovered_scene_count"] == 2
+    assert d1["admitted_scene_count"] == 2
+    assert d1["scored_before_assimilation"] is True
+    assert d1["scheduler_status"] == "COMPLETED"
+    assert str(d1["scheduler_cycle_id"]).startswith("sched_")
+    assert len(d1["next_cycle_issuances"]) == 3
+
+    # 2. discover_from_scene_store=False -> skips local scan cleanly with HTTP 200
+    body2 = json.dumps({"discover_from_scene_store": False, "issue_next_forecasts": False}).encode("utf-8")
+    resp2 = client.post(
+        path_cycle,
+        content=body2,
+        headers={
+            "Content-Type": "application/json",
+            **_signed_v41_headers("POST", path_cycle, plot_id, tenant_id, farm_id, body_bytes=body2),
+        },
+    )
+    assert resp2.status_code == 200, resp2.text
+    d2 = resp2.json()
+    assert d2["discovered_scene_count"] == 0
+    assert d2["stages"]["discover"]["discovery_skipped_reason"] == "discover_from_scene_store_disabled"
+
+    # 3. GET /v2/asmae/scheduler/status scoped to tenant_id
+    path_sched = "/v2/asmae/scheduler/status"
+    resp_sched = client.get(
+        f"{path_sched}?plot_id={plot_id}",
+        headers=_signed_v41_headers(
+            "GET", path_sched, plot_id, tenant_id, farm_id, query_pairs=[("plot_id", plot_id)],
+        ),
+    )
+    assert resp_sched.status_code == 200, resp_sched.text
+    sched = resp_sched.json()
+    assert sched["sqlite_wal_mode"] is True
+    assert sched["completed_count"] >= 2
+    assert sched["registered_plot_count"] == 1
+
+
+def test_v41_p1_02_p1_03_autonomous_admission_rejects_missing_metadata_and_issuance_strict_weather(
+    tmp_path: Path,
+) -> None:
+    """V4-P1-02 & V4-P1-03: Autonomous admission rejects missing optical cloud/SCL (no favorable 0.0/1.0 defaults) and Stage 5 uses canonical issuance with strict_weather_availability."""
+    tenant_id = "tenant_v41_strict"
+    farm_id = "farm_v41_strict"
+    plot_id = "plot_v41_strict"
+    poly = _make_test_polygon()
+    geom_hash = compute_geometry_hash(poly)
+
+    wl = CanonicalWorldlineService(root=tmp_path / "wl", require_durable_anchor=False)
+    scene_store = _LocalSceneStore(tmp_path / "scenes" / plot_id)
+    recon = HistoricalStateReconstructor(
+        worldline=wl, checkpoint_root=tmp_path / "cp", scene_store=scene_store,
+    )
+    ledger = ProspectiveForecastLedger(tmp_path / "ledger", require_worldline_proof=True)
+
+    # Create an S2 scene with NO cloud_score, NO SCL.npz, NO CLM.npz -> V4.1 MUST REJECT (no 0.0/1.0 defaults!)
+    bad_dir = Path(scene_store.base_dir) / "S2_MISSING_CLOUD_META.SAFE"
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    b04 = np.full((6, 6), 0.12, dtype=np.float32)
+    b08 = np.full((6, 6), 0.45, dtype=np.float32)
+    np.savez_compressed(bad_dir / "B04.npz", data=b04)
+    np.savez_compressed(bad_dir / "B08.npz", data=b08)
+    (bad_dir / "metadata.json").write_text(
+        json.dumps({
+            "scene_id": "S2_MISSING_CLOUD_META",
+            "provider_product_id": "S2_MISSING_CLOUD_META",
+            "sensor": "sentinel2",
+            "source": "sentinel2",
+            "acquisition_datetime": "2026-11-01T10:30:00+00:00",
+            "crs": "EPSG:4326",
+            "resolution_m": 10.0,
+        }),
+        encoding="utf-8",
+    )
+    # Also write 1 valid scene with complete authoritative metadata
+    _write_s2_scene(scene_store, scene_id="S2_VALID_STRICT", acq_iso="2026-11-05T10:30:00+00:00", base_ndvi=0.58)
+
+    lifecycle = AutonomousWorldModelLifecycle(
+        worldline=wl, reconstructor=recon, ledger=ledger, scene_store=scene_store,
+    )
+
+    # Weather WITHOUT available_at -> strict_weather_availability=True must exclude weather records rather than failing open
+    wx_no_avail = {
+        "2026-11-01": {"tmin_c": 12.0, "tmax_c": 26.0, "precip_mm": 0.0, "et0_mm": 4.0},
+        "2026-11-05": {"tmin_c": 12.0, "tmax_c": 26.0, "precip_mm": 0.0, "et0_mm": 4.0},
+    }
+    res = lifecycle.run_cycle(
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        plot_id=plot_id,
+        geometry_hash=geom_hash,
+        polygon_geojson=poly,
+        daily_weather=wx_no_avail,
+        issue_next_forecasts=True,
+        strict_weather_availability=True,
+    )
+    assert res["admitted_scene_count"] == 1
+    assert res["rejected_scene_count"] == 1
+    rej_reason = res["stages"]["admit"]["rejected_scenes"][0]["reason"]
+    assert "missing_mandatory_authoritative_qualification_metadata" in rej_reason
+    # Stage 5 delegated to CanonicalForecastIssuanceService with strict_weather_availability=True
+    iss_stage = res["stages"]["next_cycle_issuance"]
+    assert iss_stage["strict_weather_availability"] is True
+    assert iss_stage["weather_provenance_summary"].get("strict_causal_availability") is True
+    assert iss_stage["weather_provenance_summary"].get("days_used", 0) == 0
+
+
+def test_v41_p1_05_intervention_epistemic_taxonomy_fail_closed_and_rct_gate() -> None:
+    """V4-P1-05: Missing status never defaults to applied; missing timestamps fail closed; bare RCT flag never grants causal proof."""
+    evaluator = CausalInterventionEvaluator()
+    weather_with_avail = _build_weather("2026-06-25", 35, rain_days={}, tmax=30.0, et0=4.5)
+    # Add one weather day WITHOUT available_at -> must be excluded under strict_bitemporal=True
+    weather_with_avail["2026-07-12"] = {"tmin_c": 15.0, "tmax_c": 29.0, "precip_mm": 30.0, "et0_mm": 3.0}
+
+    traj = [
+        {
+            "scene_id": "S2_T1",
+            "source": "sentinel2",
+            "acquisition_time": "2026-07-09T10:30:00+00:00",
+            "committed_at": "2026-07-09T12:00:00+00:00",
+            "obs_channels": {"ndvi": 0.50, "ndmi": 0.11},
+            "posterior_state_means": {"vigor": 0.50, "root_zone_water": 0.25, "canopy_water": 0.29},
+        },
+        {
+            "scene_id": "S2_T2",
+            "source": "sentinel2",
+            "acquisition_time": "2026-07-17T10:30:00+00:00",
+            "committed_at": "2026-07-17T12:00:00+00:00",
+            "obs_channels": {"ndvi": 0.58, "ndmi": 0.21},
+            "posterior_state_means": {"vigor": 0.59, "root_zone_water": 0.33, "canopy_water": 0.38},
+        },
+        # Trajectory step WITHOUT committed_at -> must be excluded under strict_bitemporal=True
+        {
+            "scene_id": "S2_UNCOMMITTED",
+            "source": "sentinel2",
+            "acquisition_time": "2026-07-18T10:30:00+00:00",
+            "obs_channels": {"ndvi": 0.90, "ndmi": 0.50},
+            "posterior_state_means": {"vigor": 0.90, "root_zone_water": 0.50, "canopy_water": 0.50},
+        },
+    ]
+    mgmt = [
+        # 1. Missing status -> MUST NOT default to applied!
+        {"event_id": "irr_no_status", "type": "irrigation", "timestamp": "2026-07-10T06:00:00+00:00", "known_from": "2026-07-10T07:00:00+00:00"},
+        # 2. Missing knowledge timestamp -> MUST be excluded under strict_bitemporal=True!
+        {"event_id": "irr_no_known_from", "type": "irrigation", "status": "applied", "timestamp": "2026-07-10T06:00:00+00:00"},
+        # 3. Confirmed with explicit status + known_from
+        {"event_id": "irr_confirmed", "type": "irrigation", "status": "confirmed", "timestamp": "2026-07-10T06:00:00+00:00", "known_from": "2026-07-10T07:00:00+00:00", "amount_mm": 25.0},
+    ]
+
+    # Bare is_randomized_control_trial=True boolean WITHOUT protocol metadata MUST NOT claim causal proof!
+    res_bare = evaluator.evaluate_interventions_and_events(
+        trajectory=traj,
+        daily_weather=weather_with_avail,
+        management_events=mgmt,
+        valid_time_T="2026-07-25T00:00:00+00:00",
+        knowledge_cutoff_K="2026-07-25T00:00:00+00:00",
+        control_plot_data={"is_randomized_control_trial": True},
+        strict_bitemporal=True,
+    )
+    assert len(res_bare["evaluated_interventions"]) == 1
+    assert res_bare["evaluated_interventions"][0]["event_id"] == "irr_confirmed"
+    assert res_bare["evaluated_interventions"][0]["causal_proof_claimed"] is False
+    assert res_bare["evaluated_interventions"][0]["epistemic_classification"] == "consistent"
+    assert "unverified_rct_flag_rejected" in res_bare["evaluated_interventions"][0]["confounders_detected"]
+    assert res_bare["summary_counts"]["filtered_trajectory_steps"] == 2
+    assert len(res_bare["unconfirmed_or_inferred_events"]) == 1
+    assert res_bare["unconfirmed_or_inferred_events"][0]["epistemic_classification"] == "inferred"
+    excl_mgmt = [e for e in res_bare["excluded_bitemporal_events"] if e.get("record_type") == "management_event"]
+    excl_reasons = {e.get("reason") for e in res_bare["excluded_bitemporal_events"]}
+    assert len(excl_mgmt) == 1
+    assert "missing_committed_at" in excl_reasons
+    assert "missing_available_at" in excl_reasons
+    assert set(res_bare["summary_counts"]["by_epistemic_classification"].keys()) == {
+        "detected", "inferred", "consistent", "confirmed", "causally_validated",
+    }
+
+    # Verified experimental protocol metadata -> causally_validated
+    res_rct = evaluator.evaluate_interventions_and_events(
+        trajectory=traj,
+        daily_weather=weather_with_avail,
+        management_events=[mgmt[2]],
+        valid_time_T="2026-07-25T00:00:00+00:00",
+        knowledge_cutoff_K="2026-07-25T00:00:00+00:00",
+        control_plot_data={
+            "is_randomized_control_trial": True,
+            "rct_protocol_id": "RCT-MITIDJA-2026-01",
+            "randomization_assignment_hash": "sha256:" + ("a" * 64),
+            "untreated_control_plot_id": "plot_ctrl_01",
+            "control_worldline_verified": True,
+            "independent_audit_ref": "audit_cert_2026_07",
+        },
+        strict_bitemporal=True,
+    )
+    assert res_rct["evaluated_interventions"][0]["causal_proof_claimed"] is True
+    assert res_rct["evaluated_interventions"][0]["epistemic_classification"] == "causally_validated"
+
+
+def test_v41_p1_06_learning_admission_contract_dedup_validation_reuse_and_sequential_replay() -> None:
+    """V4-P1-06 & V4.1-D: Strict dataset admission contract, obs deduplication, validation-reuse blocking & real sequential EnKF/KNKF+BMA replay."""
+    learner = ControlledScientificLearner()
+    init_weights = {"asmae_causal_calibrated": 0.40, "water_balance": 0.30, "phenology_memory": 0.30}
+    err_pattern = [0.036, -0.042, 0.030, -0.048, 0.062, -0.040, 0.028, -0.064, 0.035, -0.044]
+    scores: List[Dict[str, Any]] = []
+    for i in range(20):
+        base_err = err_pattern[i % len(err_pattern)]
+        exp_errs = {
+            "asmae_causal_calibrated": base_err * 0.45,
+            "water_balance": base_err * 1.35,
+            "phenology_memory": base_err * 1.45,
+        }
+        bma_err_base = sum(init_weights[k] * exp_errs[k] for k in init_weights)
+        scores.append(
+            _make_verified_score(
+                i, y_obs=0.60, y_pred=0.60 + bma_err_base, pred_sigma=0.030, expert_errors=exp_errs,
+            )
+        )
+
+    # Duplicate forecast targeting same realized observation (obs_ev_005, ndvi) -> MUST be deduplicated!
+    dup_score = dict(scores[5])
+    dup_score["forecast_id"] = "fc_dup_same_obs"
+    # Historical residual MISSING is_out_of_sample -> MUST be rejected!
+    missing_oos = {
+        "observation_event_id": "hist_missing_oos",
+        "channel": "ndvi",
+        "crop_season_id": "citrus_2025",
+        "acquisition_time": "2025-06-01T10:00:00+00:00",
+        "y_obs": 0.55,
+        "y_pred": 0.52,
+        "pred_sigma": 0.03,
+    }
+    res1 = learner.propose_controlled_update(
+        current_bma_weights=init_weights,
+        current_q_scale=1.0,
+        current_r_scale=1.0,
+        prospective_score_receipts=scores + [dup_score],
+        historical_walkforward_residuals=[missing_oos],
+        min_verified_samples=15,
+        plot_qualified=False,
+    )
+    assert res1["execution_mode"] == "REAL_SEQUENTIAL_ENKF_KNKF_BMA_REPLAY"
+    assert res1["dataset_admission_audit"]["deduplicated_observation_count"] == 1
+    assert res1["dataset_admission_audit"]["rejected_by_reason"].get("historical_missing_or_false_is_out_of_sample", 0) == 1
+    assert res1["eligible_sample_count"] == 20
+    assert len(res1["validation_observation_ids"]) == res1["heldout_sample_count"]
+    assert len(str(res1["dataset_manifest_hash"])) == 64
+    assert "mean_kalman_gain_candidate" in res1["kalman_replay_diagnostics"]
+
+    # Passing previously consumed validation_observation_ids excludes them from validation split!
+    res2 = learner.propose_controlled_update(
+        current_bma_weights=init_weights,
+        current_q_scale=1.0,
+        current_r_scale=1.0,
+        prospective_score_receipts=scores,
+        previously_used_validation_obs_ids=res1["validation_observation_ids"],
+        min_verified_samples=15,
+        plot_qualified=False,
+    )
+    assert res2["dataset_admission_audit"]["excluded_reused_validation_count"] == len(res1["validation_observation_ids"])
+    assert res2["status"] == "WITHHELD_INSUFFICIENT_EVIDENCE"
+
+
+def test_v41_p1_04_fastapi_historical_intelligence_propagates_K_and_crop_confirmed_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """V4-P1-04: Historical intelligence API with valid_time_T=Sep 1 and knowledge_cutoff_K=Aug 15 excludes qualification scores & crop confirmation between Aug 15 and Sep 1."""
+    from fastapi.testclient import TestClient
+    from services.agribrain.app import main as main_mod
+    from services.agribrain.layer0.archive.raster_store import RasterStore
+    from services.agribrain.layer0.asmae_scene_products import scene_product_store as sps_mod
+    from services.agribrain.layer05_asmae.history.world_model_contracts import canonical_domain_cache_path
+
+    artifacts_dir = tmp_path / "artifacts_v41_bitemp"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("AGRIBRAIN_ARTIFACTS_DIR", str(artifacts_dir))
+    main_mod._HIST_INTEL_RESPONSE_CACHE.clear()
+
+    class _IsolatedSceneProductStore:
+        def __init__(self, pid: str, run_id: str | None = None, provider_product_id: str | None = None):
+            self.plot_id = pid
+            self.run_id = run_id
+            self.provider_product_id = provider_product_id
+            self.base_dir = str(artifacts_dir / "real_scenes" / pid)
+            Path(self.base_dir).mkdir(parents=True, exist_ok=True)
+            self.raster_store = RasterStore()
+
+    monkeypatch.setattr(sps_mod, "SceneProductStore", _IsolatedSceneProductStore)
+
+    tenant_id = "tenant_v41_bitemp"
+    farm_id = "farm_v41_bitemp"
+    plot_id = "plot_v41_bitemp"
+    poly = _make_test_polygon()
+    geom_hash = compute_geometry_hash(poly)
+
+    wl = CanonicalWorldlineService(root=artifacts_dir / "historical_intelligence_worldlines", require_durable_anchor=False)
+    store = _IsolatedSceneProductStore(plot_id)
+    _write_s2_scene(store, scene_id="S2_BT_01", acq_iso="2026-08-01T10:30:00+00:00", base_ndvi=0.56)
+    _write_s2_scene(store, scene_id="S2_BT_02", acq_iso="2026-08-20T10:30:00+00:00", base_ndvi=0.60)
+    wx = _build_weather("2026-07-01", 75)
+
+    # Seed worldline with 2 observations: Aug 1 committed Aug 1, Aug 20 committed Aug 20
+    for sid, acq, ndvi in [
+        ("S2_BT_01", "2026-08-01T10:30:00+00:00", 0.56),
+        ("S2_BT_02", "2026-08-20T10:30:00+00:00", 0.60),
+    ]:
+        h_val = f"sha256:{hashlib.sha256(sid.encode()).hexdigest()}"
+        wl.commit_proposal(
+            plot_id=plot_id,
+            proposal=WorldlineEventProposal(
+                event_type="OBSERVATION_QUALIFIED",
+                geometry_version=geom_hash[:32],
+                evidence_set_hash=h_val,
+                payload={"observation_qualified": {
+                    "schema_version": "observation_qualified_v1",
+                    "observation_role": "qualified_satellite_observation",
+                    "geometry_hash": geom_hash,
+                    "scene_id": sid,
+                    "source": "sentinel2",
+                    "product_level": "L2A",
+                    "acquisition_time": acq,
+                    "cloud_score": 0.05,
+                    "quality_score": 0.95,
+                    "valid_pixel_fraction": 0.98,
+                    "raw_resolution_m": 10.0,
+                    "crs": "EPSG:4326",
+                    "source_content_hash": h_val,
+                    "metrics": {"ndvi_mean": ndvi},
+                }},
+                model_version="asmae_archive_observation_v1",
+                calibration_version="unassimilated_observation_v1",
+                authority_contract_version="auth_v41_test",
+                authority_ref="verified_scene_store:sentinel2",
+                state_schema_version="observation_qualified_v1",
+                observation_or_valid_time=acq,
+            ),
+            tenant_id=tenant_id,
+            effective_at=acq,
+        )
+
+    # Scoped report + domain cache with crop confirmed on 2026-08-22 (AFTER K=2026-08-15, BEFORE T=2026-09-01!)
+    rpt_dir = artifacts_dir / "archive_pilot_reports" / tenant_id / farm_id / plot_id
+    rpt_dir.mkdir(parents=True, exist_ok=True)
+    (rpt_dir / "historical_state_intelligence_summary.json").write_text(
+        json.dumps({
+            "tenant_id": tenant_id,
+            "farm_id": farm_id,
+            "plot_id": plot_id,
+            "geometry_hash": geom_hash,
+            "polygon_geojson": poly,
+            "domain_identity": {
+                "crop_identity_verified": True,
+                "resolved_crop_code": "citrus",
+                "crop_confirmed_at": "2026-08-22T12:00:00+00:00",
+                "crop_declared_at": "2026-08-22T12:00:00+00:00",
+            },
+        }),
+        encoding="utf-8",
+    )
+    (rpt_dir / "historical_weather_cache.json").write_text(
+        json.dumps({
+            "scope_binding": {"tenant_id": tenant_id, "farm_id": farm_id, "plot_id": plot_id, "geometry_hash": geom_hash},
+            "daily_weather": wx,
+        }),
+        encoding="utf-8",
+    )
+    dom_path = canonical_domain_cache_path(
+        artifacts_dir,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        plot_id=plot_id,
+        geometry_hash=geom_hash,
+    )
+    dom_path.parent.mkdir(parents=True, exist_ok=True)
+    dom_path.write_text(
+        json.dumps({
+            "scope_binding": {"tenant_id": tenant_id, "farm_id": farm_id, "plot_id": plot_id, "geometry_hash": geom_hash},
+            "plot_doc": {"_id": plot_id, "geometry": poly["geometry"], "soilType": "loam"},
+            "soil_analyses": [],
+            "crop_cycles": [{
+                "cropCode": "citrus",
+                "status": "active",
+                "plantingDate": "2026-03-01T00:00:00+00:00",
+                "declaredAt": "2026-08-22T12:00:00+00:00",
+                "createdAt": "2026-08-22T12:00:00+00:00",
+                "confirmed": True,
+                "labelSource": "farmer_confirmed",
+            }],
+            "sensor_readings": [],
+            "crop_observations": [],
+            "crop_tasks": [],
+        }),
+        encoding="utf-8",
+    )
+
+    client = TestClient(main_mod.app)
+    path_hi = f"/v2/plots/{plot_id}/historical-intelligence"
+    q_pairs = [("as_of", "2026-09-01"), ("knowledge_cutoff", "2026-08-15")]
+    resp = client.get(
+        f"{path_hi}?as_of=2026-09-01&knowledge_cutoff=2026-08-15",
+        headers=_signed_v41_headers("GET", path_hi, plot_id, tenant_id, farm_id, query_pairs=q_pairs),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    cq = body["continuous_prospective_qualification"]
+    # K=2026-08-15 MUST be propagated (NOT T=2026-09-01!)
+    assert str(cq.get("knowledge_cutoff_K") or "").startswith("2026-08-15")
+    eff_cut = cq.get("effective_cutoff")
+    if isinstance(eff_cut, dict):
+        assert str(eff_cut.get("valid_cutoff") or "").startswith("2026-08-15")
+        assert str(eff_cut.get("knowledge_cutoff") or "").startswith("2026-08-15")
+    else:
+        assert str(eff_cut or "").startswith("2026-08-15")
+    assert cq["crop_identity_verified"] is False
+    assert cq["qualification_passed"] is False

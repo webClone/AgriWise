@@ -1,30 +1,51 @@
-"""Causal Event & Intervention Intelligence Evaluator (ASMAE V4-C).
+"""Causal Event & Intervention Intelligence Evaluator (ASMAE V4-C / V4.1).
 
 Evaluates confirmed agronomic management interventions, meteorological forcing shocks,
-and unexplained biophysical state anomalies under strict bitemporal causality
+and unexplained biophysical state anomalies under strict fail-closed bitemporal causality
 (``<= min(valid_time_T, knowledge_cutoff_K)``), counterfactual no-intervention
-baselines, confounder auditing, and rigorous epistemic discipline.
+baselines, confounder auditing, and rigorous 5-level epistemic discipline.
 
-Key scientific guarantees:
-  - Zero future leakage: all trajectory steps, weather records, management logs, and
-    post-event follow-up windows are strictly bounded by ``<= min(T, K)``.
-  - Explicit counterfactual baseline: estimates expected no-intervention drift from
-    ERA5 water balance (``precip - et0``) and damped pre-event slope.
-  - Explicit confounder auditing: flags co-occurring rainfall (>= 8 mm), sensor
-    modality shifts, steep seasonal phenology trends, and absence of an untreated
-    control plot counterfactual.
-  - Observational consistency is NEVER misrepresented as causal proof
-    (``causal_proof_claimed=False``, ``consistency_is_not_proof=True`` unless explicit
-    randomized control trial evidence is provided).
+Key scientific guarantees (V4-P1-05):
+  - Zero future leakage & fail-closed timestamps: under ``strict_bitemporal=True``
+    (default), trajectory steps require explicit ``committed_at <= K``, weather records
+    require explicit ``available_at <= K``, and management events require explicit
+    knowledge timestamps (``knowledge_time`` / ``known_from`` / ``recorded_at`` /
+    ``createdAt`` ``<= K``) — never falling back to physical event dates.
+  - Explicit confirmation required: missing/blank or unconfirmed management statuses
+    are NEVER defaulted to ``"applied"``; they are routed transparently to
+    ``unconfirmed_or_inferred_events`` with ``epistemic_classification="inferred"``.
+  - Explicit 5-level epistemic taxonomy on every record:
+    ``detected`` | ``inferred`` | ``consistent`` | ``confirmed`` | ``causally_validated``.
+  - Verified experimental identification required for causal proof: a bare
+    ``is_randomized_control_trial=True`` boolean is rejected with
+    ``"unverified_rct_flag_rejected"`` unless complete audited RCT protocol metadata
+    is verified and no active confounders exist.
 """
 
 from __future__ import annotations
 
 import math
+import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 CONTRACT_VERSION = "asmae_intervention_intelligence_v4"
+
+EPISTEMIC_TAXONOMY: Tuple[str, ...] = (
+    "detected",
+    "inferred",
+    "consistent",
+    "confirmed",
+    "causally_validated",
+)
+
+_CONFIRMED_MGMT_STATUSES: frozenset[str] = frozenset({
+    "applied",
+    "confirmed",
+    "completed",
+    "executed",
+    "verified",
+})
 
 _IGNORED_MGMT_STATUSES: frozenset[str] = frozenset({
     "planned",
@@ -35,6 +56,25 @@ _IGNORED_MGMT_STATUSES: frozenset[str] = frozenset({
     "pending",
     "failed",
 })
+
+_DISALLOWED_RCT_TOKENS: frozenset[str] = frozenset({
+    "mock",
+    "fake",
+    "stub",
+    "synthetic",
+    "dummy",
+    "placeholder",
+    "todo",
+    "none",
+    "null",
+    "unverified",
+})
+
+_HEX_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
+_SHA256_RE = re.compile(r"^(?:sha256:)?[0-9a-fA-F]{64}$")
+_SIGNED_TOKEN_RE = re.compile(
+    r"^(?:sig|ed25519|ecdsa|hmac-sha256|rsa-sha256):[A-Za-z0-9_\-+=/]{16,}$"
+)
 
 _PRIMARY_CHANNELS: Tuple[str, ...] = ("ndvi", "ndmi", "sar_vv")
 
@@ -192,8 +232,67 @@ def _extract_state_means(step: Mapping[str, Any]) -> Dict[str, float]:
     return {}
 
 
+def _has_disallowed_rct_token(val: str) -> bool:
+    low = val.strip().lower()
+    if not low:
+        return True
+    parts = re.split(r"[^a-z0-9]+", low)
+    return any(p in _DISALLOWED_RCT_TOKENS for p in parts if p)
+
+
+def _is_valid_rct_assignment_hash(raw: Any) -> bool:
+    if not isinstance(raw, str):
+        return False
+    clean = raw.strip()
+    if not clean or _has_disallowed_rct_token(clean):
+        return False
+    if _SHA256_RE.match(clean) or _HEX_RE.match(clean) or _SIGNED_TOKEN_RE.match(clean):
+        return True
+    return False
+
+
+def _verify_rct_identification(
+    control_plot_data: Optional[Mapping[str, Any]],
+) -> Tuple[bool, bool, List[str]]:
+    """Verify full audited experimental RCT identification metadata (V4-P1-05).
+
+    Returns ``(rct_verified, bare_flag_rejected, reasons)``.
+    A bare ``is_randomized_control_trial=True`` boolean without complete verified
+    protocol metadata is ALWAYS rejected with ``bare_flag_rejected=True``.
+    """
+    if not isinstance(control_plot_data, Mapping):
+        return False, False, []
+    if control_plot_data.get("is_randomized_control_trial") is not True:
+        return False, False, []
+
+    reasons: List[str] = []
+
+    protocol_id = str(control_plot_data.get("rct_protocol_id") or "").strip()
+    if not protocol_id or _has_disallowed_rct_token(protocol_id):
+        reasons.append("missing_or_invalid_rct_protocol_id")
+
+    assign_hash = control_plot_data.get("randomization_assignment_hash")
+    if not _is_valid_rct_assignment_hash(assign_hash):
+        reasons.append("missing_or_invalid_randomization_assignment_hash")
+
+    control_plot_id = str(control_plot_data.get("untreated_control_plot_id") or "").strip()
+    if not control_plot_id or _has_disallowed_rct_token(control_plot_id):
+        reasons.append("missing_or_invalid_untreated_control_plot_id")
+
+    if control_plot_data.get("control_worldline_verified") is not True:
+        reasons.append("control_worldline_not_verified")
+
+    audit_ref = str(control_plot_data.get("independent_audit_ref") or "").strip()
+    if not audit_ref or _has_disallowed_rct_token(audit_ref):
+        reasons.append("missing_or_invalid_independent_audit_ref")
+
+    if reasons:
+        return False, True, reasons
+    return True, False, []
+
+
 class CausalInterventionEvaluator:
-    """Bitemporal causal event, intervention counterfactual & confounder auditor (V4-C)."""
+    """Bitemporal causal event, intervention counterfactual & confounder auditor (V4-C / V4.1)."""
 
     def __init__(
         self,
@@ -229,6 +328,7 @@ class CausalInterventionEvaluator:
         event_memory: Optional[Mapping[str, Any]] = None,
         soil_context: Optional[Mapping[str, Any]] = None,
         control_plot_data: Optional[Mapping[str, Any]] = None,
+        strict_bitemporal: bool = True,
     ) -> Dict[str, Any]:
         """Evaluate interventions, forcing shocks, and state anomalies causally up to min(T, K)."""
         t_dt = _parse_utc(valid_time_T)
@@ -237,12 +337,20 @@ class CausalInterventionEvaluator:
             raise ValueError("Both valid_time_T and knowledge_cutoff_K must be valid UTC timestamps")
         eff_cutoff = min(t_dt, k_dt)
         eff_cutoff_day = eff_cutoff.date()
+        strict = bool(strict_bitemporal)
 
-        # 1. Strictly bitemporal filtering (<= min(T, K), and knowledge timestamps <= K)
-        filtered_traj = self._filter_trajectory(trajectory, eff_cutoff=eff_cutoff, k_dt=k_dt)
-        filtered_weather = self._filter_weather(daily_weather, eff_cutoff_day=eff_cutoff_day, k_dt=k_dt)
-        confirmed_mgmt = self._filter_management_events(
-            management_events, eff_cutoff=eff_cutoff, k_dt=k_dt
+        # 1. Strictly fail-closed bitemporal filtering (<= min(T, K), knowledge timestamps <= K)
+        filtered_traj, traj_excluded = self._filter_trajectory(
+            trajectory, eff_cutoff=eff_cutoff, k_dt=k_dt, strict_bitemporal=strict
+        )
+        filtered_weather, weather_excluded = self._filter_weather(
+            daily_weather, eff_cutoff_day=eff_cutoff_day, k_dt=k_dt, strict_bitemporal=strict
+        )
+        confirmed_mgmt, unconfirmed_or_inferred_events, mgmt_excluded = self._filter_management_events(
+            management_events, eff_cutoff=eff_cutoff, k_dt=k_dt, strict_bitemporal=strict
+        )
+        excluded_bitemporal_events: List[Dict[str, Any]] = (
+            traj_excluded + weather_excluded + mgmt_excluded
         )
         filtered_memory_events = self._filter_event_memory(event_memory, eff_cutoff=eff_cutoff)
 
@@ -279,7 +387,7 @@ class CausalInterventionEvaluator:
             filtered_weather=filtered_weather,
         )
 
-        # 5. Summary counts
+        # 5. Summary counts & 5-level epistemic taxonomy breakdown
         verdict_counts: Dict[str, int] = {}
         confounded_count = 0
         for item in evaluated_interventions:
@@ -287,7 +395,7 @@ class CausalInterventionEvaluator:
             verdict_counts[v] = verdict_counts.get(v, 0) + 1
             active_confs = [
                 c for c in item.get("confounders_detected") or []
-                if c != "no_untreated_control_plot_counterfactual"
+                if c not in ("no_untreated_control_plot_counterfactual", "unverified_rct_flag_rejected")
             ]
             if active_confs:
                 confounded_count += 1
@@ -302,6 +410,17 @@ class CausalInterventionEvaluator:
             at = str(an.get("anomaly_type") or "unknown")
             anomaly_counts[at] = anomaly_counts.get(at, 0) + 1
 
+        by_epistemic_classification: Dict[str, int] = {lvl: 0 for lvl in EPISTEMIC_TAXONOMY}
+        for rec in (
+            evaluated_interventions
+            + unconfirmed_or_inferred_events
+            + meteo_shocks
+            + detected_anomalies
+        ):
+            cls_val = str(rec.get("epistemic_classification") or "")
+            if cls_val in by_epistemic_classification:
+                by_epistemic_classification[cls_val] += 1
+
         summary_counts = {
             "filtered_trajectory_steps": len(filtered_traj),
             "filtered_weather_days": len(filtered_weather),
@@ -310,6 +429,8 @@ class CausalInterventionEvaluator:
             "meteorological_shocks_count": len(meteo_shocks),
             "unexplained_anomalies_count": len(detected_anomalies),
             "event_memory_causal_events_count": len(filtered_memory_events),
+            "excluded_bitemporal_count": len(excluded_bitemporal_events),
+            "excluded_unconfirmed_count": len(unconfirmed_or_inferred_events),
             "by_verdict": verdict_counts,
             "by_shock_type": shock_counts,
             "by_anomaly_type": anomaly_counts,
@@ -317,15 +438,21 @@ class CausalInterventionEvaluator:
                 "agronomic_event_confirmed": len(evaluated_interventions),
                 "meteorological_forcing_reanalysis": len(meteo_shocks),
                 "model_hypothesis": len(detected_anomalies),
+                "unconfirmed_management_record": len(unconfirmed_or_inferred_events),
             },
+            "by_epistemic_classification": by_epistemic_classification,
         }
 
         return {
             "contract_version": CONTRACT_VERSION,
+            "strict_bitemporal": strict,
+            "epistemic_taxonomy": list(EPISTEMIC_TAXONOMY),
             "as_of_T": t_dt.isoformat(),
             "knowledge_cutoff_K": k_dt.isoformat(),
             "effective_cutoff": eff_cutoff.isoformat(),
             "evaluated_interventions": evaluated_interventions,
+            "unconfirmed_or_inferred_events": unconfirmed_or_inferred_events,
+            "excluded_bitemporal_events": excluded_bitemporal_events,
             "meteorological_shocks": meteo_shocks,
             "detected_anomalies": detected_anomalies,
             "summary_counts": summary_counts,
@@ -338,23 +465,63 @@ class CausalInterventionEvaluator:
         *,
         eff_cutoff: datetime,
         k_dt: datetime,
-    ) -> List[Dict[str, Any]]:
+        strict_bitemporal: bool = True,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         rows: List[Tuple[datetime, Dict[str, Any]]] = []
-        for step in trajectory or ():
+        excluded: List[Dict[str, Any]] = []
+        for idx, step in enumerate(trajectory or ()):
             if not isinstance(step, Mapping):
                 continue
+            scene_id = str(step.get("scene_id") or f"traj_step_{idx:03d}")
             acq_dt = _parse_utc(
                 step.get("acquisition_time")
                 or step.get("timestamp")
                 or step.get("valid_time")
                 or step.get("date")
             )
-            if acq_dt is None or acq_dt > eff_cutoff:
+            if acq_dt is None:
+                excluded.append({
+                    "record_type": "trajectory_step",
+                    "scene_id": scene_id,
+                    "reason": "missing_or_invalid_acquisition_time",
+                })
+                continue
+            if acq_dt > eff_cutoff:
+                excluded.append({
+                    "record_type": "trajectory_step",
+                    "scene_id": scene_id,
+                    "acquisition_time": acq_dt.isoformat(),
+                    "reason": "after_effective_cutoff",
+                })
                 continue
             comm_raw = step.get("committed_at")
-            if comm_raw:
+            has_comm = comm_raw is not None and str(comm_raw).strip() != ""
+            if strict_bitemporal and not has_comm:
+                excluded.append({
+                    "record_type": "trajectory_step",
+                    "scene_id": scene_id,
+                    "acquisition_time": acq_dt.isoformat(),
+                    "reason": "missing_committed_at",
+                })
+                continue
+            if has_comm:
                 comm_dt = _parse_utc(comm_raw)
-                if comm_dt is None or comm_dt > k_dt:
+                if comm_dt is None:
+                    excluded.append({
+                        "record_type": "trajectory_step",
+                        "scene_id": scene_id,
+                        "acquisition_time": acq_dt.isoformat(),
+                        "reason": "invalid_committed_at",
+                    })
+                    continue
+                if comm_dt > k_dt:
+                    excluded.append({
+                        "record_type": "trajectory_step",
+                        "scene_id": scene_id,
+                        "acquisition_time": acq_dt.isoformat(),
+                        "committed_at": comm_dt.isoformat(),
+                        "reason": "after_knowledge_cutoff_K",
+                    })
                     continue
             channels = _extract_obs_channels(step)
             state_means = _extract_state_means(step)
@@ -376,7 +543,7 @@ class CausalInterventionEvaluator:
                 },
             ))
         rows.sort(key=lambda item: (item[0], item[1]["scene_id"]))
-        return [item[1] for item in rows]
+        return [item[1] for item in rows], excluded
 
     @staticmethod
     def _filter_weather(
@@ -384,22 +551,50 @@ class CausalInterventionEvaluator:
         *,
         eff_cutoff_day: date,
         k_dt: datetime,
-    ) -> Dict[str, Dict[str, Any]]:
+        strict_bitemporal: bool = True,
+    ) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
         out: Dict[str, Dict[str, Any]] = {}
+        excluded: List[Dict[str, Any]] = []
         cutoff_str = eff_cutoff_day.isoformat()
         for d_key, w in (daily_weather or {}).items():
             if not isinstance(w, Mapping):
                 continue
             d_clean = str(d_key)[:10]
             if len(d_clean) != 10 or d_clean > cutoff_str:
+                excluded.append({
+                    "record_type": "weather_day",
+                    "date": d_clean,
+                    "reason": "after_effective_cutoff",
+                })
                 continue
             avail_raw = w.get("available_at")
-            if avail_raw is not None and str(avail_raw).strip():
+            has_avail = avail_raw is not None and str(avail_raw).strip() != ""
+            if strict_bitemporal and not has_avail:
+                excluded.append({
+                    "record_type": "weather_day",
+                    "date": d_clean,
+                    "reason": "missing_available_at",
+                })
+                continue
+            if has_avail:
                 avail_dt = _parse_utc(avail_raw)
-                if avail_dt is None or avail_dt > k_dt:
+                if avail_dt is None:
+                    excluded.append({
+                        "record_type": "weather_day",
+                        "date": d_clean,
+                        "reason": "invalid_available_at",
+                    })
+                    continue
+                if avail_dt > k_dt:
+                    excluded.append({
+                        "record_type": "weather_day",
+                        "date": d_clean,
+                        "available_at": avail_dt.isoformat(),
+                        "reason": "after_knowledge_cutoff_K",
+                    })
                     continue
             out[d_clean] = dict(w)
-        return out
+        return out, excluded
 
     @staticmethod
     def _filter_management_events(
@@ -407,17 +602,24 @@ class CausalInterventionEvaluator:
         *,
         eff_cutoff: datetime,
         k_dt: datetime,
-    ) -> List[Dict[str, Any]]:
-        out: List[Dict[str, Any]] = []
+        strict_bitemporal: bool = True,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+        confirmed: List[Dict[str, Any]] = []
+        unconfirmed: List[Dict[str, Any]] = []
+        excluded: List[Dict[str, Any]] = []
         for idx, ev in enumerate(management_events or ()):
             if isinstance(ev, Mapping):
                 raw_type = str(ev.get("type") or ev.get("event_type") or "")
-                status = str(
+                raw_status_val = (
                     ev.get("confirmationStatus")
-                    or ev.get("status")
-                    or ev.get("execution_status")
-                    or "applied"
-                ).strip().lower()
+                    if ev.get("confirmationStatus") is not None
+                    else (
+                        ev.get("status")
+                        if ev.get("status") is not None
+                        else ev.get("execution_status")
+                    )
+                )
+                status = str(raw_status_val or "").strip().lower()
                 raw_dt = (
                     ev.get("observedAt")
                     or ev.get("observed_at")
@@ -431,7 +633,6 @@ class CausalInterventionEvaluator:
                     or ev.get("known_from")
                     or ev.get("recorded_at")
                     or ev.get("createdAt")
-                    or raw_dt
                 )
                 amt = (
                     ev.get("amount_mm")
@@ -441,12 +642,16 @@ class CausalInterventionEvaluator:
                 ev_id = str(ev.get("event_id") or ev.get("id") or "")
             else:
                 raw_type = str(getattr(ev, "event_type", None) or getattr(ev, "type", "") or "")
-                status = str(
+                raw_status_val = (
                     getattr(ev, "confirmationStatus", None)
-                    or getattr(ev, "execution_status", None)
-                    or getattr(ev, "status", "applied")
-                    or "applied"
-                ).strip().lower()
+                    if getattr(ev, "confirmationStatus", None) is not None
+                    else (
+                        getattr(ev, "execution_status", None)
+                        if getattr(ev, "execution_status", None) is not None
+                        else getattr(ev, "status", None)
+                    )
+                )
+                status = str(raw_status_val or "").strip().lower()
                 raw_dt = (
                     getattr(ev, "observedAt", None)
                     or getattr(ev, "observed_at", None)
@@ -457,33 +662,114 @@ class CausalInterventionEvaluator:
                 raw_k = (
                     getattr(ev, "knowledge_time", None)
                     or getattr(ev, "known_from", None)
+                    or getattr(ev, "recorded_at", None)
                     or getattr(ev, "createdAt", None)
-                    or raw_dt
                 )
                 amt = getattr(ev, "amount_mm", None) or getattr(ev, "quantity", None)
                 ev_id = str(getattr(ev, "event_id", None) or getattr(ev, "id", "") or "")
 
-            if status in _IGNORED_MGMT_STATUSES:
-                continue
             norm_type = _normalize_management_type(raw_type)
             if norm_type is None:
                 continue
+
             ev_dt = _parse_utc(raw_dt)
-            if ev_dt is None or ev_dt > eff_cutoff:
+            fallback_id = ev_id or (
+                f"mgmt_{norm_type}_{ev_dt.strftime('%Y%m%d')}_{idx:02d}"
+                if ev_dt is not None
+                else f"mgmt_{norm_type}_{idx:02d}"
+            )
+            if ev_dt is None:
+                excluded.append({
+                    "record_type": "management_event",
+                    "event_id": fallback_id,
+                    "intervention_type": norm_type,
+                    "reason": "missing_or_invalid_event_time",
+                })
                 continue
-            ev_k = _parse_utc(raw_k) if raw_k is not None else ev_dt
-            if ev_k is None or ev_k > k_dt:
+            if ev_dt > eff_cutoff:
+                excluded.append({
+                    "record_type": "management_event",
+                    "event_id": fallback_id,
+                    "intervention_type": norm_type,
+                    "event_time": ev_dt.isoformat(),
+                    "reason": "after_effective_cutoff",
+                })
                 continue
-            out.append({
-                "event_id": ev_id or f"mgmt_{norm_type}_{ev_dt.strftime('%Y%m%d')}_{idx:02d}",
+
+            # Fail-closed knowledge timestamp check under strict_bitemporal=True
+            has_raw_k = raw_k is not None and str(raw_k).strip() != ""
+            if strict_bitemporal:
+                if not has_raw_k:
+                    excluded.append({
+                        "record_type": "management_event",
+                        "event_id": fallback_id,
+                        "intervention_type": norm_type,
+                        "event_time": ev_dt.isoformat(),
+                        "reason": "missing_knowledge_timestamp",
+                    })
+                    continue
+                ev_k = _parse_utc(raw_k)
+                if ev_k is None:
+                    excluded.append({
+                        "record_type": "management_event",
+                        "event_id": fallback_id,
+                        "intervention_type": norm_type,
+                        "event_time": ev_dt.isoformat(),
+                        "reason": "missing_knowledge_timestamp",
+                    })
+                    continue
+            else:
+                ev_k = _parse_utc(raw_k) if has_raw_k else ev_dt
+                if ev_k is None:
+                    excluded.append({
+                        "record_type": "management_event",
+                        "event_id": fallback_id,
+                        "intervention_type": norm_type,
+                        "event_time": ev_dt.isoformat(),
+                        "reason": "missing_knowledge_timestamp",
+                    })
+                    continue
+
+            if ev_k > k_dt:
+                excluded.append({
+                    "record_type": "management_event",
+                    "event_id": fallback_id,
+                    "intervention_type": norm_type,
+                    "event_time": ev_dt.isoformat(),
+                    "knowledge_time": ev_k.isoformat(),
+                    "reason": "after_knowledge_cutoff_K",
+                })
+                continue
+
+            # Explicit confirmation status gate: NEVER default missing status to "applied"
+            if not status or status not in _CONFIRMED_MGMT_STATUSES:
+                unconfirmed.append({
+                    "event_id": fallback_id,
+                    "intervention_type": norm_type,
+                    "status": status or None,
+                    "event_time": ev_dt.isoformat(),
+                    "knowledge_time": ev_k.isoformat(),
+                    "amount_mm": _finite_float(amt),
+                    "epistemic_class": "unconfirmed_management_record",
+                    "epistemic_classification": "inferred",
+                    "rejection_reason": "missing_or_unconfirmed_status",
+                    "causal_proof_claimed": False,
+                    "consistency_is_not_proof": True,
+                })
+                continue
+
+            confirmed.append({
+                "event_id": fallback_id,
                 "intervention_type": norm_type,
                 "status": status,
                 "event_dt": ev_dt,
                 "event_time": ev_dt.isoformat(),
+                "knowledge_time": ev_k.isoformat(),
                 "amount_mm": _finite_float(amt),
             })
-        out.sort(key=lambda item: (item["event_dt"], item["event_id"]))
-        return out
+        confirmed.sort(key=lambda item: (item["event_dt"], item["event_id"]))
+        unconfirmed.sort(key=lambda item: (item["event_time"], item["event_id"]))
+        return confirmed, unconfirmed, excluded
 
     @staticmethod
     def _filter_event_memory(
@@ -548,6 +834,9 @@ class CausalInterventionEvaluator:
                 "event_id": f"meteo_rain_{seq:03d}",
                 "shock_type": "heavy_rainfall_pulse",
                 "epistemic_class": "meteorological_forcing_reanalysis",
+                "epistemic_classification": "detected",
+                "causal_proof_claimed": False,
+                "consistency_is_not_proof": True,
                 "start_date": rain_start.isoformat(),
                 "end_date": rain_end.isoformat(),
                 "peak_date": rain_peak_day.isoformat(),
@@ -573,6 +862,9 @@ class CausalInterventionEvaluator:
                 "event_id": f"meteo_heat_{seq:03d}",
                 "shock_type": "heatwave_episode",
                 "epistemic_class": "meteorological_forcing_reanalysis",
+                "epistemic_classification": "detected",
+                "causal_proof_claimed": False,
+                "consistency_is_not_proof": True,
                 "start_date": heat_start.isoformat(),
                 "end_date": heat_end.isoformat(),
                 "duration_days": heat_days,
@@ -596,6 +888,9 @@ class CausalInterventionEvaluator:
                     "event_id": f"meteo_dry_{seq:03d}",
                     "shock_type": "extended_dry_spell",
                     "epistemic_class": "meteorological_forcing_reanalysis",
+                    "epistemic_classification": "detected",
+                    "causal_proof_claimed": False,
+                    "consistency_is_not_proof": True,
                     "start_date": dry_start.isoformat(),
                     "end_date": dry_end.isoformat(),
                     "duration_days": dry_days,
@@ -732,6 +1027,7 @@ class CausalInterventionEvaluator:
                     "event_id": f"anom_{anom_type}_{seq:03d}",
                     "anomaly_type": anom_type,
                     "epistemic_class": "model_hypothesis",
+                    "epistemic_classification": "detected",
                     "state_variable": state_var,
                     "prior_time": prev["acquisition_time"],
                     "detected_at": curr["acquisition_time"],
@@ -914,21 +1210,23 @@ class CausalInterventionEvaluator:
         if any(abs(s) >= 0.005 for s in pre_slopes.values()):
             confounders_detected.append("seasonal_phenology_trend_confounder")
 
-        # 4. Control plot counterfactual check
-        is_rct = bool(
-            isinstance(control_plot_data, Mapping)
-            and control_plot_data.get("is_randomized_control_trial") is True
+        # 4. Control plot counterfactual & verified experimental identification check (V4-P1-05)
+        rct_verified, bare_rct_rejected, rct_rejection_reasons = _verify_rct_identification(
+            control_plot_data
         )
-        if not is_rct:
+        if bare_rct_rejected:
+            confounders_detected.append("unverified_rct_flag_rejected")
+        if not rct_verified:
             confounders_detected.append("no_untreated_control_plot_counterfactual")
 
         active_confounders = [
-            c for c in confounders_detected if c != "no_untreated_control_plot_counterfactual"
+            c for c in confounders_detected
+            if c not in ("no_untreated_control_plot_counterfactual", "unverified_rct_flag_rejected")
         ]
 
-        # Strict epistemic discipline & hypothesis verdict
+        # Strict epistemic discipline, 5-level taxonomy & hypothesis verdict
         primary_ch = matched_channels[0] if matched_channels else None
-        causal_proof_claimed = bool(is_rct)
+        causal_proof_claimed = False
         consistency_is_not_proof = True
 
         if not matched_channels:
@@ -957,10 +1255,27 @@ class CausalInterventionEvaluator:
                     "consistent_with_positive_response" if detected_pos else "no_detectable_response"
                 )
 
+        if is_rainfall_pulse:
+            epistemic_classification = (
+                "consistent" if hypothesis_verdict == "consistent_with_positive_response" else "detected"
+            )
+            causal_proof_claimed = False
+        elif rct_verified and not active_confounders and matched_channels:
+            epistemic_classification = "causally_validated"
+            causal_proof_claimed = True
+            causal_evidence_tier = "EXPERIMENTAL_RCT_CAUSALLY_VALIDATED"
+        elif hypothesis_verdict == "consistent_with_positive_response":
+            epistemic_classification = "consistent"
+            causal_proof_claimed = False
+        else:
+            epistemic_classification = "confirmed"
+            causal_proof_claimed = False
+
         return {
             "event_id": event_id,
             "intervention_type": event_type,
             "epistemic_class": epistemic_class,
+            "epistemic_classification": epistemic_classification,
             "event_time": event_dt.isoformat(),
             "amount_mm": amount_mm,
             "evaluation_window_start": post_start.isoformat(),
@@ -974,6 +1289,8 @@ class CausalInterventionEvaluator:
             "observed_delta": observed_delta,
             "counterfactual_excess_delta": counterfactual_excess_delta,
             "confounders_detected": confounders_detected,
+            "rct_identification_verified": bool(rct_verified),
+            "rct_rejection_reasons": rct_rejection_reasons,
             "causal_evidence_tier": causal_evidence_tier,
             "causal_proof_claimed": causal_proof_claimed,
             "consistency_is_not_proof": consistency_is_not_proof,
@@ -984,5 +1301,6 @@ class CausalInterventionEvaluator:
 
 __all__ = [
     "CONTRACT_VERSION",
+    "EPISTEMIC_TAXONOMY",
     "CausalInterventionEvaluator",
 ]

@@ -1403,7 +1403,8 @@ export default function HistoricalIntelligencePanel({
               )}
               {wmView.controlledLearning && (
                 <div data-testid="hist-controlled-learning" style={{ fontSize: "9px", color: "#94a3b8" }}>
-                  Controlled Learning (V4): <strong style={{ color: "#cbd5e1" }}>{wmView.controlledLearning.status}</strong>
+                  Controlled Learning (V4.1): <strong style={{ color: "#cbd5e1" }}>{wmView.controlledLearning.status}</strong>
+                  {wmView.controlledLearning.executionMode ? ` · ${wmView.controlledLearning.executionMode}` : ""}
                   {wmView.controlledLearning.productionPromotionBlocked ? " · Production promotion blocked" : ""}
                   {wmView.controlledLearning.rollbackAvailable ? " · Rollback ready" : ""}
                 </div>

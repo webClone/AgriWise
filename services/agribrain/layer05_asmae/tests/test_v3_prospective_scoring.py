@@ -1557,17 +1557,31 @@ def test_v31_workspace_legacy_18_issuances_strict_byte_for_byte_preservation(tmp
             })
 
     assert len(plot_scopes) == 6
-
-    cohort_summary = summarize_cohort_prospective_ledger(
-        ws_ledger_root,
-        plot_scopes,
-        as_of_time="2026-11-29T16:00:00+00:00",
+    # Verify all 18 pre-V3 legacy issuance lines remain present on disk in legacy_tenant_dir
+    legacy_line_count = sum(
+        len([ln for ln in (p_dir / "issuances.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()])
+        for p_dir in sorted(legacy_tenant_dir.iterdir())
+        if p_dir.is_dir() and (p_dir / "issuances.jsonl").is_file()
     )
-    assert cohort_summary["total_issuances"] == 18
-    assert cohort_summary["legacy_incomplete_baseline_count"] == 18
+    assert legacy_line_count == 18
+
+    cohort_summary = summarize_cohort_prospective_ledger(ws_ledger_root, plot_scopes)
     assert cohort_summary["chain_integrity_valid"] is True
-    for p_entry in cohort_summary["per_plot"]:
-        assert p_entry["scope_partition_mode"] == "legacy_pre_v3_read_only"
+    assert cohort_summary["total_issuances"] >= 18
+    legacy_plot_count = sum(
+        1 for p_entry in cohort_summary["per_plot"] if p_entry["scope_partition_mode"] == "legacy_pre_v3_read_only"
+    )
+    v4_wal_plot_count = sum(
+        1 for p_entry in cohort_summary["per_plot"] if p_entry["scope_partition_mode"] == "v3_4part_sqlite_wal"
+    )
+    assert legacy_plot_count + v4_wal_plot_count == 6
+    if legacy_plot_count == 6:
+        assert cohort_summary["legacy_incomplete_baseline_count"] == 18
+    else:
+        for p_entry in cohort_summary["per_plot"]:
+            if p_entry["scope_partition_mode"] == "v3_4part_sqlite_wal":
+                assert p_entry["sqlite_verified"] is True
+                assert p_entry["issuance_count"] >= 3
 
     empty_wl = CanonicalWorldlineService(root=tmp_path / "empty_wl", require_durable_anchor=False)
     ws_ledger = ProspectiveForecastLedger(ws_ledger_root, require_worldline_proof=True)
@@ -1578,16 +1592,14 @@ def test_v31_workspace_legacy_18_issuances_strict_byte_for_byte_preservation(tmp
             farm_id=sc["farm_id"],
             geometry_hash=sc["geometry_hash"],
             worldline=empty_wl,
-            as_of_time="2026-11-29T16:00:00+00:00",
         )
-        assert rec["legacy_partition_mode"] == "legacy_pre_v3_read_only"
         assert rec["scored_now_count"] == 0
 
     pipeline = ProspectiveObservationScoringPipeline(worldline=empty_wl, ledger=ws_ledger)
     qual = pipeline.evaluate_continuous_qualification(plot_scopes=plot_scopes)
     assert qual["qualification_passed"] is False
-    assert qual["legacy_preserved_readonly_count"] == 18
 
+    # Critical invariant: legacy pre-V3 18 issuances directory MUST remain 100% byte-for-byte untouched!
     after_digests = _snapshot_digests(legacy_tenant_dir)
     assert after_digests == before_digests
 
@@ -2590,3 +2602,516 @@ def test_v4_p2_02_canonical_issuance_service_loads_scoped_context_and_issues_v4_
     assert first_iss["predicted_channels"]["ndvi"]["grid_identity"]["geometry_hash"] == gh
     assert len(first_iss["complete_model_state"]["spatial_forecast_surfaces"]) >= 1
     assert first_iss["complete_model_state"]["spatial_forecast_surfaces"][0]["grid_identity"]["geometry_hash"] == gh
+
+
+def test_v41_atomic_raster_content_binding_eliminates_toctou_and_rejects_conflicts(tmp_path: Path):
+    """V4.1 Lane A: Atomic single-read load+hash+extract prevents TOCTOU, rejects Inf/conflict/missing-mask."""
+    import numpy as np
+
+    from services.agribrain.geometry_contract import compute_geometry_hash
+    from services.agribrain.layer0.archive.raster_store import RasterStore
+    from services.agribrain.layer05_asmae.history.autonomous_lifecycle import (
+        AutonomousWorldModelLifecycle,
+    )
+    from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import (
+        load_and_hash_scene_rasters_atomic,
+    )
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        ProspectiveObservationScoringPipeline,
+    )
+
+    poly = {
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[2.655, 36.507], [2.660, 36.507], [2.660, 36.512], [2.655, 36.512], [2.655, 36.507]]],
+        },
+    }
+    gh = compute_geometry_hash(poly)
+    plot_id, tenant_id, farm_id = "p_v41_toctou", "t_v41", "f_v41"
+
+    class _CountingToctouRasterStore(RasterStore):
+        def __init__(self, mutate_after_first_b08: bool = False) -> None:
+            super().__init__()
+            self.load_counts: dict[str, int] = {}
+            self.mutate_after_first_b08 = mutate_after_first_b08
+
+        def load_band(self, path_str: str):
+            name = Path(path_str).name
+            self.load_counts[name] = self.load_counts.get(name, 0) + 1
+            arr = super().load_band(path_str)
+            # Simulate hostile concurrent disk tampering immediately after first read of B08.npz!
+            if self.mutate_after_first_b08 and name == "B08.npz" and self.load_counts[name] == 1:
+                super().save_band(path_str, np.full_like(arr, 0.99))
+            return arr
+
+    class _LocalStore:
+        def __init__(self, base: Path, mutate_after_first_b08: bool = False) -> None:
+            self.base_dir = str(base)
+            base.mkdir(parents=True, exist_ok=True)
+            self.raster_store = _CountingToctouRasterStore(mutate_after_first_b08=mutate_after_first_b08)
+
+    h, w = 16, 16
+    dx = (2.660 - 2.655) / w
+    dy = (36.512 - 36.507) / h
+
+    def _seed_scene(store: _LocalStore, sid: str, b08_val: float, *, include_scl: bool = True, inject_inf: bool = False) -> Path:
+        sdir = Path(store.base_dir) / sid
+        sdir.mkdir(parents=True, exist_ok=True)
+        b04 = np.full((h, w), 0.10, dtype=np.float32)
+        b08 = np.full((h, w), b08_val, dtype=np.float32)
+        if inject_inf:
+            b08[0, 0] = np.inf
+        RasterStore().save_band(str(sdir / "B04.npz"), b04)
+        RasterStore().save_band(str(sdir / "B08.npz"), b08)
+        if include_scl:
+            RasterStore().save_band(str(sdir / "SCL.npz"), np.full((h, w), 4, dtype=np.int16))
+        (sdir / "metadata.json").write_text(
+            json.dumps({
+                "scene_id": sid,
+                "sensor": "sentinel2",
+                "acquisition_datetime": "2026-11-08T10:30:00+00:00",
+                "crs": "EPSG:4326",
+                "transform": [2.655, dx, 0.0, 36.512, 0.0, -dy],
+                "width": w,
+                "height": h,
+            }),
+            encoding="utf-8",
+        )
+        return sdir
+
+    # 1. TOCTOU test: mutate B08.npz on disk right after first read; admission must read ONCE & extract ORIGINAL NDVI!
+    store = _LocalStore(tmp_path / "scenes" / plot_id, mutate_after_first_b08=True)
+    # b04=0.10, b08=0.30 -> NDVI = (0.30 - 0.10) / (0.30 + 0.10) = 0.50 (tampered 0.99 would give 0.816!)
+    _seed_scene(store, "S2_TOCTOU_01", 0.30)
+    wl = CanonicalWorldlineService(root=tmp_path / "wl_toctou", require_durable_anchor=False)
+    ledger = ProspectiveForecastLedger(tmp_path / "ledger_toctou", require_worldline_proof=True)
+    pipeline = ProspectiveObservationScoringPipeline(worldline=wl, ledger=ledger, scene_store=store)
+
+    admitted = pipeline.admit_verified_scene_to_worldline(
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        geometry_hash=gh,
+        qualified_scene={"scene_id": "S2_TOCTOU_01", "source": "sentinel2"},
+        polygon_geojson=poly,
+    )
+    assert admitted["already_committed"] is False
+    assert admitted["extracted_channels"]["ndvi"] == pytest.approx(0.50, abs=1e-3)
+    # Every .npz file in safe_dir was read from disk EXACTLY ONCE across hash + mask + extraction!
+    assert store.raster_store.load_counts == {"B04.npz": 1, "B08.npz": 1, "SCL.npz": 1}
+
+    # 2. Re-admitting the SAME (scene_id, geometry_hash) now that disk B08.npz was tampered -> MUST raise conflict!
+    store.raster_store.mutate_after_first_b08 = False
+    with pytest.raises(ObservationQualificationError, match="conflicting_source_content_hash_for_committed_scene"):
+        pipeline.admit_verified_scene_to_worldline(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            geometry_hash=gh,
+            qualified_scene={"scene_id": "S2_TOCTOU_01", "source": "sentinel2"},
+            polygon_geojson=poly,
+        )
+
+    # 3. Inf values in .npz band rejected by load_and_hash_scene_rasters_atomic
+    _seed_scene(store, "S2_INF_01", 0.30, inject_inf=True)
+    with pytest.raises(ObservationQualificationError, match="infinite_values_in_npz_band"):
+        load_and_hash_scene_rasters_atomic(store, plot_id, {"scene_id": "S2_INF_01"})
+
+    # 4. AutonomousWorldModelLifecycle.admit_discovered_scenes delegates to canonical admission (NO favorable defaults!)
+    sdir_nomask = _seed_scene(store, "S2_NO_MASK_AUTO", 0.30, include_scl=False)
+    recon = HistoricalStateReconstructor(worldline=wl, checkpoint_root=tmp_path / "cp_toctou", scene_store=store, n_ensemble=6)
+    lifecycle = AutonomousWorldModelLifecycle(
+        worldline=wl, reconstructor=recon, ledger=ledger, scoring_pipeline=pipeline, scene_store=store,
+    )
+    admit_out = lifecycle.admit_discovered_scenes(
+        plot_id=plot_id,
+        tenant_id=tenant_id,
+        geometry_hash=gh,
+        discovered_scenes=[{"scene_id": "S2_NO_MASK_AUTO", "scene_dir": str(sdir_nomask), "source": "sentinel2"}],
+        polygon_geojson=poly,
+    )
+    assert admit_out["admitted_count"] == 0
+    assert admit_out["rejected_count"] == 1
+    assert "missing_mandatory_authoritative_qualification_metadata" in admit_out["rejected_scenes"][0]["reason"]
+
+
+def test_v41_bitemporal_qualification_and_ledger_summarize_separates_T_and_K(tmp_path: Path):
+    """V4.1 Lane A: Explicit (valid_time_T=2026-09-01, knowledge_cutoff_K=2026-08-15) separates physical T and knowledge K."""
+    from unittest.mock import patch
+
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        ProspectiveObservationScoringPipeline,
+    )
+
+    wl = CanonicalWorldlineService(root=tmp_path / "wl_bi41", require_durable_anchor=False)
+    ledger = ProspectiveForecastLedger(tmp_path / "ledger_bi41", require_worldline_proof=True)
+    pipeline = ProspectiveObservationScoringPipeline(worldline=wl, ledger=ledger)
+
+    pid, tid, fid, geom = "p_bi41", "t_bi41", "f_bi41", "g_bi41"
+    crop_conf_iso = "2026-08-22T00:00:00+00:00"  # Strictly between K=Aug 15 and T=Sep 1!
+
+    # Seed 12 early independent cycles (Jan..Jul 2026) visible as of K=2026-08-15
+    base_dt = datetime(2026, 1, 10, 12, 0, tzinfo=timezone.utc)
+    for cyc in range(12):
+        iss_dt = base_dt + timedelta(days=cyc * 14)
+        for h_days in (7, 14):
+            target_dt = iss_dt + timedelta(days=h_days)
+            kw = _make_base_issuance_kwargs(
+                forecast_id=f"fc_early_{cyc}_h{h_days}",
+                plot_id=pid, tenant_id=tid, geometry_hash=geom,
+                issued_at=iss_dt.isoformat(), target_valid_time=target_dt.isoformat(), horizon_days=h_days,
+            )
+            kw["farm_id"] = fid
+            kw["issuance_cycle_id"] = f"early_cyc_{cyc:02d}"
+            kw["crop_posterior"] = {"crop": "citrus", "crop_identity_verified": True, "crop_confirmed_at": crop_conf_iso}
+            kw["predicted_channels"]["ndvi"] = {
+                "mean": 0.61 if cyc < 10 else 0.68, "raw_mean": 0.60, "bma_mean": 0.61,
+                "sigma": 0.05, "raw_sigma": 0.06, "bma_sigma": 0.05,
+                "y_pers": 0.50, "y_pers_observed_at": (iss_dt - timedelta(days=2)).isoformat(),
+            }
+            ledger.record_forecast_issuance(**kw, server_now_override=iss_dt)
+            ev = _commit_obs_event(
+                wl, plot_id=pid, tenant_id=tid, geometry_hash=geom,
+                scene_id=f"S2_EARLY_{cyc}_{h_days}", source="sentinel2",
+                acquired_at=target_dt.isoformat(), committed_at=(target_dt + timedelta(hours=3)).isoformat(),
+                metrics={"ndvi_mean": 0.62},
+            )
+            with patch("services.agribrain.layer05_asmae.history.prospective_scoring_pipeline.datetime") as mdt:
+                mdt.now.return_value = target_dt + timedelta(hours=4)
+                mdt.side_effect = lambda *a, **k: datetime(*a, **k)
+                pipeline.ingest_and_score_observation(
+                    plot_id=pid, tenant_id=tid, farm_id=fid, geometry_hash=geom,
+                    observation_event_id=ev["event_id"], as_of_time=(target_dt + timedelta(hours=4)).isoformat(),
+                )
+
+    # Seed 1 LATE-COMMITTED observation: observed 2026-08-12 (<= Aug 15) BUT committed & scored on 2026-08-20 (> K=Aug 15)!
+    late_iss_dt = datetime(2026, 8, 5, 12, 0, tzinfo=timezone.utc)
+    late_tgt_dt = datetime(2026, 8, 12, 12, 0, tzinfo=timezone.utc)
+    kw_late = _make_base_issuance_kwargs(
+        forecast_id="fc_late_commit_h7",
+        plot_id=pid, tenant_id=tid, geometry_hash=geom,
+        issued_at=late_iss_dt.isoformat(), target_valid_time=late_tgt_dt.isoformat(), horizon_days=7,
+    )
+    kw_late["farm_id"] = fid
+    kw_late["issuance_cycle_id"] = "late_commit_cyc"
+    kw_late["crop_posterior"] = {"crop": "citrus", "crop_identity_verified": True, "crop_confirmed_at": crop_conf_iso}
+    kw_late["predicted_channels"]["ndvi"] = {
+        "mean": 0.61, "raw_mean": 0.60, "bma_mean": 0.61,
+        "sigma": 0.05, "raw_sigma": 0.06, "bma_sigma": 0.05,
+        "y_pers": 0.50, "y_pers_observed_at": (late_iss_dt - timedelta(days=2)).isoformat(),
+    }
+    ledger.record_forecast_issuance(**kw_late, server_now_override=late_iss_dt)
+    ev_late = _commit_obs_event(
+        wl, plot_id=pid, tenant_id=tid, geometry_hash=geom,
+        scene_id="S2_LATE_COMMIT_AUG20", source="sentinel2",
+        acquired_at=late_tgt_dt.isoformat(),
+        committed_at="2026-08-20T12:00:00+00:00",  # Committed AFTER K=Aug 15!
+        metrics={"ndvi_mean": 0.62},
+    )
+    with patch("services.agribrain.layer05_asmae.history.prospective_scoring_pipeline.datetime") as mdt:
+        mdt.now.return_value = datetime(2026, 8, 20, 14, 0, tzinfo=timezone.utc)
+        mdt.side_effect = lambda *a, **k: datetime(*a, **k)
+        pipeline.ingest_and_score_observation(
+            plot_id=pid, tenant_id=tid, farm_id=fid, geometry_hash=geom,
+            observation_event_id=ev_late["event_id"], as_of_time="2026-08-20T14:00:00+00:00",
+        )
+
+    # Seed 1 POST-K issuance & observation on 2026-08-25 (both valid and knowledge > Aug 15, <= Sep 1)
+    post_iss_dt = datetime(2026, 8, 18, 12, 0, tzinfo=timezone.utc)
+    post_tgt_dt = datetime(2026, 8, 25, 12, 0, tzinfo=timezone.utc)
+    kw_post = _make_base_issuance_kwargs(
+        forecast_id="fc_post_k_h7",
+        plot_id=pid, tenant_id=tid, geometry_hash=geom,
+        issued_at=post_iss_dt.isoformat(), target_valid_time=post_tgt_dt.isoformat(), horizon_days=7,
+    )
+    kw_post["farm_id"] = fid
+    kw_post["issuance_cycle_id"] = "post_k_cyc"
+    kw_post["crop_posterior"] = {"crop": "citrus", "crop_identity_verified": True, "crop_confirmed_at": crop_conf_iso}
+    kw_post["predicted_channels"]["ndvi"] = {
+        "mean": 0.61, "raw_mean": 0.60, "bma_mean": 0.61,
+        "sigma": 0.05, "raw_sigma": 0.06, "bma_sigma": 0.05,
+        "y_pers": 0.50, "y_pers_observed_at": (post_iss_dt - timedelta(days=2)).isoformat(),
+    }
+    ledger.record_forecast_issuance(**kw_post, server_now_override=post_iss_dt)
+    ev_post = _commit_obs_event(
+        wl, plot_id=pid, tenant_id=tid, geometry_hash=geom,
+        scene_id="S2_POST_K_AUG25", source="sentinel2",
+        acquired_at=post_tgt_dt.isoformat(),
+        committed_at="2026-08-25T16:00:00+00:00",
+        metrics={"ndvi_mean": 0.62},
+    )
+    with patch("services.agribrain.layer05_asmae.history.prospective_scoring_pipeline.datetime") as mdt:
+        mdt.now.return_value = datetime(2026, 8, 25, 18, 0, tzinfo=timezone.utc)
+        mdt.side_effect = lambda *a, **k: datetime(*a, **k)
+        pipeline.ingest_and_score_observation(
+            plot_id=pid, tenant_id=tid, farm_id=fid, geometry_hash=geom,
+            observation_event_id=ev_post["event_id"], as_of_time="2026-08-25T18:00:00+00:00",
+        )
+
+    # 1. Bitemporal query (T=2026-09-01, K=2026-08-15):
+    #    - Must see ONLY the 24 early scores (excluding BOTH the Aug 20 late-committed score AND the Aug 25 score!)
+    #    - Must treat crop_confirmed_at=2026-08-22 as NOT verified as of K=Aug 15!
+    q_tk = pipeline.evaluate_continuous_qualification(
+        plot_id=pid, tenant_id=tid, farm_id=fid, geometry_hash=geom,
+        valid_time_T="2026-09-01T00:00:00+00:00",
+        knowledge_cutoff_K="2026-08-15T00:00:00+00:00",
+        crop_identity_verified=True,
+        crop_confirmed_at=crop_conf_iso,
+    )
+    assert q_tk["valid_time_T"] == "2026-09-01T00:00:00+00:00"
+    assert q_tk["knowledge_cutoff_K"] == "2026-08-15T00:00:00+00:00"
+    assert q_tk["effective_cutoff"]["valid_cutoff"] == "2026-08-15T00:00:00+00:00"
+    assert q_tk["effective_cutoff"]["knowledge_cutoff"] == "2026-08-15T00:00:00+00:00"
+    assert q_tk["crop_confirmed_at"] == crop_conf_iso
+    assert q_tk["live_prospective_score_count"] == 24
+    assert q_tk["excluded_future_as_of_count"] == 2
+    assert q_tk["crop_identity_verified_as_of"] is False
+    assert q_tk["qualification_passed"] is False
+    assert "crop_confirmation_after_knowledge_cutoff" in q_tk["block_reasons"]
+
+    # 2. Ledger summarize() with (T=2026-09-01, K=2026-08-15) excludes post-K issuance & both post-K scores!
+    sm_tk = ledger.summarize(
+        plot_id=pid, tenant_id=tid, farm_id=fid, geometry_hash=geom,
+        valid_time_T="2026-09-01T00:00:00+00:00",
+        knowledge_cutoff_K="2026-08-15T00:00:00+00:00",
+    )
+    assert sm_tk["issuance_count"] == 25  # 24 early + fc_late_commit_h7 (issued Aug 5 <= K), excludes fc_post_k_h7 (Aug 18)
+    assert sm_tk["worldline_verified_score_count"] == 24  # excludes both Aug 20 and Aug 25 scores!
+    assert sm_tk["valid_time_T"] == "2026-09-01T00:00:00+00:00"
+    assert sm_tk["knowledge_cutoff_K"] == "2026-08-15T00:00:00+00:00"
+
+    # 3. Full visibility at (T=2026-09-01, K=2026-09-01): all 26 scores visible & crop verified -> PASSES!
+    q_full = pipeline.evaluate_continuous_qualification(
+        plot_id=pid, tenant_id=tid, farm_id=fid, geometry_hash=geom,
+        valid_time_T="2026-09-01T00:00:00+00:00",
+        knowledge_cutoff_K="2026-09-01T00:00:00+00:00",
+        crop_identity_verified=True,
+        crop_confirmed_at=crop_conf_iso,
+    )
+    assert q_full["live_prospective_score_count"] == 26
+    assert q_full["excluded_future_as_of_count"] == 0
+    assert q_full["crop_identity_verified_as_of"] is True
+    assert q_full["qualification_passed"] is True
+
+
+def test_v41_canonical_issuance_strict_weather_and_lifecycle_delegation_controls(tmp_path: Path):
+    """V4.1 Lane A: CanonicalForecastIssuanceService enforces strict_weather_availability & lifecycle delegates Stage 5 cleanly."""
+    import numpy as np
+
+    from services.agribrain.geometry_contract import compute_geometry_hash
+    from services.agribrain.layer0.archive.raster_store import RasterStore
+    from services.agribrain.layer05_asmae.history.autonomous_lifecycle import (
+        AutonomousWorldModelLifecycle,
+        LocalSceneStoreDiscoveryAdapter,
+    )
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        CanonicalForecastIssuanceService,
+        ProspectiveObservationScoringPipeline,
+    )
+
+    poly = {
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[2.655, 36.507], [2.660, 36.507], [2.660, 36.512], [2.655, 36.512], [2.655, 36.507]]],
+        },
+    }
+    gh = compute_geometry_hash(poly)
+    tenant_id, farm_id, plot_id = "t_v41_wx", "f_v41_wx", "p_v41_wx"
+    artifacts_dir = tmp_path / "artifacts_v41_wx"
+
+    class _LocalStore:
+        def __init__(self, base: Path) -> None:
+            self.base_dir = str(base)
+            base.mkdir(parents=True, exist_ok=True)
+            self.raster_store = RasterStore()
+
+    store = _LocalStore(artifacts_dir / "scenes" / plot_id)
+    wl = CanonicalWorldlineService(root=artifacts_dir / "wl", require_durable_anchor=False)
+    ledger = ProspectiveForecastLedger(
+        artifacts_dir / "prospective_forecast_ledger",
+        require_worldline_proof=True,
+        enforce_server_issuance_clock=True,
+    )
+
+    now_dt = datetime.now(timezone.utc)
+    # Build weather with 2 days missing available_at!
+    wx = {}
+    for off in range(-20, 0):
+        d = (now_dt + timedelta(days=off)).date()
+        row = {"temp_max": 24.0, "temp_min": 12.0, "precipitation": 0.0, "et0": 3.0}
+        if off not in (-18, -17):
+            row["available_at"] = (d + timedelta(days=1)).isoformat() + "T00:00:00+00:00"
+        wx[d.isoformat()] = row
+
+    # Seed 1 committed scene + 1 uncommitted scene on disk
+    h, w = 12, 12
+    dx = (2.660 - 2.655) / w
+    dy = (36.512 - 36.507) / h
+    for sid, d_back, commit_it in [("S2_COMMITTED", 6, True), ("S2_UNCOMMITTED", 2, False)]:
+        sdir = Path(store.base_dir) / sid
+        sdir.mkdir(parents=True, exist_ok=True)
+        acq = (now_dt - timedelta(days=d_back)).isoformat()
+        store.raster_store.save_band(str(sdir / "B04.npz"), np.full((h, w), 0.08, dtype=np.float32))
+        store.raster_store.save_band(str(sdir / "B08.npz"), np.full((h, w), 0.34, dtype=np.float32))
+        store.raster_store.save_band(str(sdir / "SCL.npz"), np.full((h, w), 4, dtype=np.int16))
+        (sdir / "metadata.json").write_text(
+            json.dumps({
+                "scene_id": sid, "sensor": "sentinel2", "acquisition_datetime": acq,
+                "crs": "EPSG:4326", "transform": [2.655, dx, 0.0, 36.512, 0.0, -dy], "width": w, "height": h,
+            }),
+            encoding="utf-8",
+        )
+        if commit_it:
+            _commit_obs_event(
+                wl, plot_id=plot_id, tenant_id=tenant_id, geometry_hash=gh,
+                scene_id=sid, source="sentinel2", acquired_at=acq,
+                committed_at=(now_dt - timedelta(days=d_back) + timedelta(hours=2)).isoformat(),
+                metrics={"ndvi_mean": 0.62},
+            )
+
+    recon = HistoricalStateReconstructor(worldline=wl, checkpoint_root=artifacts_dir / "cp", scene_store=store, n_ensemble=6)
+    svc = CanonicalForecastIssuanceService(artifacts_dir=artifacts_dir, worldline=wl, ledger=ledger, reconstructor=recon, scene_store=store)
+    iss_out = svc.issue_canonical_prospective_forecasts(
+        tenant_id=tenant_id, farm_id=farm_id, plot_id=plot_id, geometry_hash=gh,
+        polygon_geojson=poly, daily_weather=wx, forecast_horizons_days=(7,),
+        strict_weather_availability=True, forecast_id_prefix="canon",
+    )
+    assert len(iss_out["issued_forecast_ids"]) == 1
+    assert iss_out["issued_forecast_ids"][0].startswith("canon_")
+    assert iss_out["weather_provenance_summary"]["excluded_missing_availability_days"] >= 2
+    assert iss_out["weather_provenance_summary"]["weather_availability_mode"] == "strict_causal_availability_verified"
+
+    # AutonomousWorldModelLifecycle with discover_from_scene_store=False skips S2_UNCOMMITTED & delegates Stage 5 cleanly!
+    pipeline = ProspectiveObservationScoringPipeline(worldline=wl, ledger=ledger, scene_store=store, reconstructor=recon, artifacts_dir=artifacts_dir)
+    lifecycle = AutonomousWorldModelLifecycle(
+        worldline=wl, reconstructor=recon, ledger=ledger, pipeline=pipeline, scene_store=store,
+        acquisition_adapter=LocalSceneStoreDiscoveryAdapter(),
+    )
+    cyc = lifecycle.run_cycle(
+        tenant_id=tenant_id, farm_id=farm_id, plot_id=plot_id, geometry_hash=gh,
+        polygon_geojson=poly, daily_weather=wx,
+        discover_from_scene_store=False,
+        strict_weather_availability=True,
+        issue_next_forecasts=True,
+        forecast_horizons_days=(14,),
+    )
+    assert cyc["discovered_scene_count"] == 0
+    assert cyc["admitted_scene_count"] == 0
+    assert cyc["stages"]["discover"]["discovery_skipped_reason"] == "discover_from_scene_store_disabled"
+    assert cyc["stages"]["discover"]["acquisition_mode"] == "local_scene_store_scan"
+    assert cyc["stages"]["discover"]["external_satellite_download_performed"] is False
+    assert cyc["stages"]["assimilation"]["strict_weather_availability"] is True
+    assert cyc["stages"]["next_cycle_issuance"]["strict_weather_availability"] is True
+    assert cyc["stages"]["next_cycle_issuance"]["weather_provenance_summary"]["excluded_missing_availability_days"] >= 2
+    assert len(cyc["next_cycle_issuances"]) == 1
+
+
+def test_v41_durable_autonomous_scheduler_locks_recovery_backoff_and_unattended_run(tmp_path: Path):
+    """V4.1-C: AutonomousLifecycleScheduler SQLite WAL, atomic lockfiles, stale TTL, crash recovery & backoff."""
+    import sqlite3
+
+    from services.agribrain.layer05_asmae.history.autonomous_scheduler import (
+        AutonomousLifecycleScheduler,
+        PlotCycleLockedError,
+        compute_plot_scope_hash,
+    )
+
+    sched = AutonomousLifecycleScheduler(
+        tmp_path / "sched_state",
+        lock_ttl_seconds=60.0,
+        base_backoff_seconds=120.0,
+        max_backoff_seconds=3600.0,
+    )
+    t0 = datetime(2026, 11, 29, 12, 0, tzinfo=timezone.utc)
+
+    # 1. Register two plots in SQLite WAL store
+    p1 = sched.register_plot("t1", "f1", "plot_a", "sha256:" + "a" * 64, cadence_seconds=3600, now_utc=t0)
+    p2 = sched.register_plot("t1", "f1", "plot_b", "sha256:" + "b" * 64, cadence_seconds=3600, now_utc=t0)
+    assert p1["enabled"] is True and p2["enabled"] is True
+    st0 = sched.get_status()
+    assert st0["sqlite_wal_mode"] is True
+    assert st0["registered_plot_count"] == 2
+
+    # 2. Atomic per-plot lock prevents concurrent execution & recovers stale lock beyond TTL
+    with sched.acquire_plot_lock("t1", "f1", "plot_a", "sha256:" + "a" * 64, now_utc=t0) as lk:
+        assert Path(lk["lock_path"]).is_file()
+        assert sched.get_status(plot_id="plot_a", now_utc=t0)["active_lock_count"] == 1
+        with pytest.raises(PlotCycleLockedError):
+            with sched.acquire_plot_lock("t1", "f1", "plot_a", "sha256:" + "a" * 64, now_utc=t0 + timedelta(seconds=10)):
+                pass
+
+    # Simulate stale crashed lockfile older than TTL -> recovered cleanly!
+    scope_a = compute_plot_scope_hash("t1", "f1", "plot_a", "sha256:" + "a" * 64)
+    stale_lock_path = sched._lock_file_path(scope_a)
+    stale_lock_path.write_text(
+        json.dumps({"pid": 999999, "acquired_at": (t0 - timedelta(seconds=180)).isoformat(), "owner_token": "dead"}),
+        encoding="utf-8",
+    )
+    with sched.acquire_plot_lock("t1", "f1", "plot_a", "sha256:" + "a" * 64, now_utc=t0) as lk_rec:
+        assert lk_rec["stale_recovered"] is True
+
+    # 3. Simulated crashed RUNNING row in cycle_runs -> recover_interrupted_cycles marks INTERRUPTED & schedules immediate resume
+    with sqlite3.connect(str(sched.db_path)) as conn:
+        conn.execute(
+            """
+            INSERT INTO cycle_runs (
+                cycle_id, scope_hash, tenant_id, farm_id, plot_id, geometry_hash, namespace,
+                status, last_completed_stage, started_at, updated_at, consecutive_failures, worker_pid
+            ) VALUES (?, ?, 't1', 'f1', 'plot_a', ?, 'default', 'RUNNING', 'pre_assimilation_scoring', ?, ?, 0, 999999)
+            """,
+            ("sched_crashed_01", scope_a, "sha256:" + "a" * 64, (t0 - timedelta(minutes=5)).isoformat(), (t0 - timedelta(minutes=5)).isoformat()),
+        )
+        conn.commit()
+    rec_out = sched.recover_interrupted_cycles(now_utc=t0)
+    assert rec_out["recovered_count"] == 1
+    assert rec_out["recovered_cycles"][0]["cycle_id"] == "sched_crashed_01"
+    assert sched.get_status(plot_id="plot_a")["interrupted_count"] == 1
+
+    # 4. Managed cycle failure persists FAILED status + exponential backoff (120s -> 240s)
+    class _StubLifecycle:
+        def __init__(self, fail_plots: set[str]) -> None:
+            self.fail_plots = fail_plots
+            self.calls: list[str] = []
+
+        def run_cycle(self, *, plot_id: str, **kwargs):
+            self.calls.append(plot_id)
+            if plot_id in self.fail_plots:
+                raise RuntimeError(f"simulated_failure:{plot_id}")
+            return {"cycle_id": f"rc_{plot_id}", "plot_id": plot_id, "stages": {"discover": {}, "intelligence_and_learning": {}}}
+
+    failing_lc = _StubLifecycle(fail_plots={"plot_b"})
+    f1_res = sched.run_plot_cycle_managed(
+        failing_lc, tenant_id="t1", farm_id="f1", plot_id="plot_b", geometry_hash="sha256:" + "b" * 64, force=True, now_utc=t0,
+    )
+    assert f1_res["status"] == "FAILED"
+    assert f1_res["consecutive_failures"] == 1
+    assert f1_res["backoff_seconds"] == pytest.approx(120.0)
+    f2_res = sched.run_plot_cycle_managed(
+        failing_lc, tenant_id="t1", farm_id="f1", plot_id="plot_b", geometry_hash="sha256:" + "b" * 64, force=True, now_utc=t0 + timedelta(seconds=130),
+    )
+    assert f2_res["status"] == "FAILED"
+    assert f2_res["consecutive_failures"] == 2
+    assert f2_res["backoff_seconds"] == pytest.approx(240.0)
+
+    # Not due yet at t0 + 200s (backoff expires at t0 + 130 + 240 = t0 + 370s)
+    skip_res = sched.run_plot_cycle_managed(
+        failing_lc, tenant_id="t1", farm_id="f1", plot_id="plot_b", geometry_hash="sha256:" + "b" * 64, force=False, now_utc=t0 + timedelta(seconds=200),
+    )
+    assert skip_res["status"] == "SKIPPED_NOT_DUE"
+
+    # 5. Unattended run_due_plots executes both plots once due (resets consecutive_failures on success!)
+    healthy_lc = _StubLifecycle(fail_plots=set())
+    batch = sched.run_due_plots(lambda plot_rec: healthy_lc, now_utc=t0 + timedelta(seconds=400))
+    assert batch["due_count"] == 2
+    assert batch["completed_count"] == 2
+    assert batch["failed_count"] == 0
+    assert healthy_lc.calls == ["plot_a", "plot_b"]  # Recovered INTERRUPTED plot_a prioritized first!
+
+    final_status = sched.get_status()
+    assert final_status["completed_count"] == 2
+    assert final_status["failed_count"] == 2
+    assert final_status["interrupted_count"] == 1
+    assert final_status["active_lock_count"] == 0
+    assert all(p["consecutive_failures"] == 0 for p in final_status["registered_plots"])

@@ -1530,7 +1530,9 @@ def api_v2_historical_intelligence(
         tenant_id=namespace.tenant_id,
         farm_id=namespace.farm_id,
         geometry_hash=geometry_hash,
-        as_of_time=target_T,
+        as_of_time=effective_cutoff_dt.isoformat(),
+        valid_time_T=t_dt.isoformat(),
+        knowledge_cutoff_K=k_dt.isoformat(),
     )
 
     from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
@@ -1542,6 +1544,20 @@ def api_v2_historical_intelligence(
     from services.agribrain.layer05_asmae.history.controlled_learning import (
         ControlledScientificLearner,
     )
+
+    crop_confirmed_at_api: Optional[str] = (
+        (dom_identity_api or {}).get("crop_confirmed_at")
+        or (dom_identity_api or {}).get("crop_declared_at")
+    )
+    if not crop_confirmed_at_api and dom_chronology_api is not None:
+        confirmed_iv_dts = [
+            str(getattr(iv, "known_from", None) or getattr(iv, "declared_at", None) or "")
+            for iv in (getattr(dom_chronology_api, "crop_intervals", None) or ())
+            if bool(getattr(iv, "is_confirmed", False) or getattr(iv, "crop_identity_verified", False))
+            and (getattr(iv, "known_from", None) or getattr(iv, "declared_at", None))
+        ]
+        if confirmed_iv_dts:
+            crop_confirmed_at_api = max(confirmed_iv_dts)
 
     scoring_pipeline = ProspectiveObservationScoringPipeline(
         worldline=worldline,
@@ -1555,7 +1571,10 @@ def api_v2_historical_intelligence(
         farm_id=namespace.farm_id,
         geometry_hash=geometry_hash,
         crop_identity_verified=bool((dom_identity_api or {}).get("crop_identity_verified")),
-        as_of_time=target_T,
+        crop_confirmed_at=crop_confirmed_at_api,
+        as_of_time=effective_cutoff_dt.isoformat(),
+        valid_time_T=t_dt.isoformat(),
+        knowledge_cutoff_K=k_dt.isoformat(),
     )
 
     spatial_surfaces_out = q_res.get("spatial_surfaces") or []
@@ -1609,6 +1628,8 @@ def api_v2_historical_intelligence(
         prospective_score_receipts=(),
         historical_walkforward_residuals=(),
         plot_qualified=bool((causal_retro.get("qualification") or {}).get("passed") and continuous_prospective_qualification.get("qualification_passed")),
+        as_of_time=effective_cutoff_dt.isoformat(),
+        knowledge_cutoff_K=k_dt.isoformat(),
     )
 
     payload = {
@@ -1970,17 +1991,23 @@ def api_v2_plot_worldline_head(
 def api_v2_plot_prospective_qualification(
     plot_id: str,
     as_of: Optional[str] = Query(default=None),
+    valid_time_T: Optional[str] = Query(default=None),
+    knowledge_cutoff_K: Optional[str] = Query(default=None),
     namespace: PlotNamespace = Depends(require_internal_service_request),
 ):
     """Continuous scientific qualification & prospective forecast ledger status for a plot."""
     ctx = _resolve_plot_world_model_runtime(plot_id, namespace)
+    dom_ctx = ctx.get("canonical_domain_ctx") or {}
     qual = ctx["pipeline"].evaluate_continuous_qualification(
         plot_id=plot_id,
         tenant_id=namespace.tenant_id,
         farm_id=namespace.farm_id,
         geometry_hash=ctx["geometry_hash"],
         crop_identity_verified=ctx["crop_identity_verified"],
+        crop_confirmed_at=dom_ctx.get("crop_confirmed_at"),
         as_of_time=as_of,
+        valid_time_T=valid_time_T,
+        knowledge_cutoff_K=knowledge_cutoff_K,
     )
     summary = ctx["ledger"].summarize(
         plot_id=plot_id,
@@ -1988,6 +2015,8 @@ def api_v2_plot_prospective_qualification(
         farm_id=namespace.farm_id,
         geometry_hash=ctx["geometry_hash"],
         as_of_time=as_of,
+        valid_time_T=valid_time_T,
+        knowledge_cutoff_K=knowledge_cutoff_K,
     )
     return {
         "plot_id": plot_id,
@@ -2124,9 +2153,13 @@ async def api_v2_run_autonomous_world_model_cycle(
     request: Request,
     namespace: PlotNamespace = Depends(require_internal_service_request),
 ):
-    """Execute one autonomous V4 lifecycle cycle (discover -> admit -> pre-assimilation score -> assimilate -> forecast -> audit)."""
+    """Execute one autonomous V4.1 lifecycle cycle under durable per-plot lock & WAL journal."""
     from services.agribrain.layer05_asmae.history.autonomous_lifecycle import (
         AutonomousWorldModelLifecycle,
+    )
+    from services.agribrain.layer05_asmae.history.autonomous_scheduler import (
+        AutonomousLifecycleScheduler,
+        PlotCycleLockedError,
     )
     from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import (
         ProspectiveLedgerError,
@@ -2151,29 +2184,67 @@ async def api_v2_run_autonomous_world_model_cycle(
         scene_store=ctx["scene_store"],
         pipeline=ctx["pipeline"],
     )
+    scheduler = AutonomousLifecycleScheduler(
+        state_dir=ctx["artifacts_dir"] / "autonomous_scheduler",
+    )
     try:
-        receipt = lifecycle.run_cycle(
-            plot_id=plot_id,
+        managed = scheduler.run_plot_cycle_managed(
+            lifecycle,
             tenant_id=namespace.tenant_id,
             farm_id=namespace.farm_id,
+            plot_id=plot_id,
             geometry_hash=ctx["geometry_hash"],
-            polygon_geojson=ctx["polygon_geojson"],
             namespace=ctx["ns_name"],
+            force=True,
+            raise_on_error=True,
+            polygon_geojson=ctx["polygon_geojson"],
             daily_weather=dom_ctx.get("daily_weather"),
             crop_context=dom_ctx.get("crop_context"),
             soil_context=dom_ctx.get("soil_context"),
-            management_events=dom_ctx.get("management_events"),
+            management_events=dom_ctx.get("confirmed_management") or dom_ctx.get("management_events"),
             crop_fusion=dom_ctx.get("crop_fusion"),
             domain_chronology=dom_ctx.get("domain_chronology"),
             issue_next_forecasts=bool(body_dict.get("issue_next_forecasts", True)),
             discover_from_scene_store=bool(body_dict.get("discover_from_scene_store", True)),
+            strict_weather_availability=bool(body_dict.get("strict_weather_availability", True)),
             crop_identity_verified=ctx["crop_identity_verified"],
+            crop_confirmed_at=dom_ctx.get("crop_confirmed_at"),
         )
-    except (ProspectiveLedgerError, ValueError) as exc:
+    except PlotCycleLockedError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except (ProspectiveLedgerError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     _invalidate_hist_intel_cache_for_plot(namespace.stable_key(), plot_id)
-    return receipt.to_dict() if hasattr(receipt, "to_dict") else dict(receipt)
+    raw_receipt = managed.get("receipt") if isinstance(managed, dict) else managed
+    out = raw_receipt.to_dict() if hasattr(raw_receipt, "to_dict") else dict(raw_receipt or {})
+    if isinstance(managed, dict):
+        out["scheduler_cycle_id"] = managed.get("cycle_id")
+        out["scheduler_status"] = managed.get("status")
+        out["scheduler_next_due_at"] = managed.get("next_due_at")
+    return out
+
+
+@app.get("/v2/asmae/scheduler/status")
+def api_v2_asmae_scheduler_status(
+    plot_id: Optional[str] = Query(default=None),
+    recent_limit: int = Query(default=20, ge=1, le=100),
+    namespace: PlotNamespace = Depends(require_internal_service_request),
+):
+    """Inspect durable SQLite WAL autonomous scheduler status scoped to the authenticated tenant."""
+    from services.agribrain.layer05_asmae.history.autonomous_scheduler import (
+        AutonomousLifecycleScheduler,
+    )
+
+    artifacts_dir = Path(
+        os.environ.get("AGRIBRAIN_ARTIFACTS_DIR") or (Path(__file__).resolve().parents[1] / "artifacts")
+    )
+    scheduler = AutonomousLifecycleScheduler(state_dir=artifacts_dir / "autonomous_scheduler")
+    return scheduler.get_status(
+        plot_id=plot_id,
+        tenant_id=namespace.tenant_id,
+        recent_limit=recent_limit,
+    )
 
 
 _SENSITIVE_BENCHMARK_KEYS = {

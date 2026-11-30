@@ -34,6 +34,7 @@ from services.agribrain.layer05_asmae.assimilation.filter import (
     select_ensemble_size,
     update_step_ht,
     update_step_proxy,
+    verify_spatial_tile_partition_invariance,
 )
 from services.agribrain.layer05_asmae.bma.posterior import run_bma
 from services.agribrain.layer05_asmae.config import (
@@ -902,5 +903,81 @@ def test_benchmark_enkf_production_workloads_up_to_67k():
             else:
                 assert tier["dict_reference_compared"] is False
                 assert tier["dict_reference_equivalence"] is None
+    finally:
+        gc.collect()
+
+
+def test_v41_spatial_tile_partition_invariance_and_benchmark_workload_labeling():
+    """V4.1: Prove exact tile-partition numerical invariance (local + halo-coupled) and clean benchmark workload separation."""
+    try:
+        # 1. Local diagonal operator (halo_radius=0): exact invariance across 400, 100, 50 tile sizes
+        inv_local = verify_spatial_tile_partition_invariance(
+            n_nodes=400,
+            tile_sizes=(400, 100, 50),
+            n_members=20,
+            halo_radius=0,
+            seed=42,
+        )
+        assert isinstance(json.dumps(inv_local), str)
+        assert inv_local["all_partitions_equivalent"] is True
+        assert inv_local["max_abs_mean_diff"] < 1e-10
+        assert inv_local["max_abs_std_diff"] < 1e-10
+        assert len(inv_local["partitions"]) == 3
+        for part in inv_local["partitions"]:
+            assert part["numerically_equivalent"] is True
+            assert part["max_abs_mean_diff"] < 1e-10
+            assert part["max_abs_std_diff"] < 1e-10
+        assert "nonlocal_operator_halo_requirement" in inv_local["halo_coupling_requirements"]
+        assert "nonlocal_covariance_and_graph_reg_requirement" in inv_local["halo_coupling_requirements"]
+
+        # 2. Non-local coupled band-stencil operator (halo_radius=2): halo-extended tiling preserves exact continuity
+        inv_halo = verify_spatial_tile_partition_invariance(
+            n_nodes=200,
+            tile_sizes=(200, 64, 50),
+            n_members=16,
+            halo_radius=2,
+            seed=99,
+        )
+        assert inv_halo["halo_radius"] == 2
+        assert inv_halo["state_halo_width"] >= 4
+        assert inv_halo["all_partitions_equivalent"] is True
+        assert inv_halo["max_abs_mean_diff"] < 1e-10
+        assert inv_halo["max_abs_std_diff"] < 1e-10
+
+        # 3. Benchmark workload classification cleanly separates streaming independent tile stress vs 1,000-node concurrent plot throughput
+        report = benchmark_enkf_production_workloads(
+            n_ensemble=8,
+            include_100k=False,
+            include_500k_stress=True,
+            concurrent_plots=2,
+            concurrent_plot_shape=(25, 40),
+        )
+        assert isinstance(json.dumps(report), str)
+
+        conc = report["concurrent_plot_throughput"]
+        assert conc["nodes_per_plot"] == 1000
+        assert conc["n_nodes_per_plot"] == 1000
+        assert conc["workload_classification"] == "concurrent_small_parcel_throughput"
+        assert conc["equivalent_to_500k_node_plots_per_sec"] is False
+
+        scope_sep = report["benchmark_scope_separation"]
+        assert scope_sep["concurrent_plot_throughput_nodes_per_plot"] == 1000
+        assert "stress_500k_chunked" in scope_sep["streaming_independent_tile_stress_tiers"]
+        assert "comprehensive_67614" in scope_sep["materialized_parcel_tiers"]
+
+        stress_tiers = [t for t in report["tiers"] if t["tier"] == "stress_500k_chunked"]
+        assert len(stress_tiers) == 1
+        stress = stress_tiers[0]
+        assert stress["n_nodes"] == 500_000
+        assert stress["workload_classification"] == "streaming_independent_tile_stress"
+        assert stress["full_coupled_spatial_ensemble_materialized"] is False
+        assert stress["equivalent_to_concurrent_plot_throughput"] is False
+        assert stress["streaming_tile_chunked"] is True
+
+        for tier in report["tiers"]:
+            if tier["tier"] != "stress_500k_chunked":
+                assert tier["workload_classification"] == "full_parcel_materialized_enkf"
+                assert tier["full_coupled_spatial_ensemble_materialized"] is True
+                assert tier["equivalent_to_concurrent_plot_throughput"] is False
     finally:
         gc.collect()

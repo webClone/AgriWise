@@ -48,12 +48,14 @@ from .prospective_forecast_ledger import (
     ObservationQualificationError,
     ProspectiveForecastLedger,
     ProspectiveLedgerError,
+    _AtomicPreloadedSceneStore,
     _finite_float_or_none,
     _is_valid_sha256_hex,
     _LedgerProcessLock,
     _norm_utc_iso,
     _strip_sha256_prefix,
     compute_scene_raster_content_hash,
+    load_and_hash_scene_rasters_atomic,
 )
 from .world_model_contracts import canonical_domain_cache_path
 
@@ -78,13 +80,17 @@ def _resolve_authoritative_scene_metadata(
     safe_dir: Path,
     scene_store: Any,
     qualified_scene: Mapping[str, Any],
+    *,
+    preloaded_bands: Optional[Mapping[str, np.ndarray]] = None,
 ) -> Dict[str, Any]:
-    """Derive authoritative product metadata and quality masks directly from disk (P1-03).
+    """Derive authoritative product metadata and quality masks directly from disk/preloaded arrays (P1-03).
 
     NEVER defaults missing ``cloud_score`` to ``0.0``, ``quality_score`` to ``1.0``,
     or ``valid_pixel_fraction`` to ``1.0``. Rejects missing mandatory fields and any
     caller-supplied ``source`` / ``acquisition_time`` / ``scene_id`` that contradicts
-    authoritative on-disk ``metadata.json``.
+    authoritative on-disk ``metadata.json``. When ``preloaded_bands`` is supplied from
+    ``load_and_hash_scene_rasters_atomic``, derives all masks from those exact verified
+    in-memory arrays without a second racy disk read.
     """
     meta_path = safe_dir / "metadata.json"
     if not meta_path.is_file():
@@ -146,53 +152,64 @@ def _resolve_authoritative_scene_metadata(
                 f"acquisition_time:{caller_acq_dt.isoformat()}!={auth_acq_dt.isoformat()}"
             )
 
-    # 4. Compute valid_pixel_fraction affirmatively from on-disk band arrays + DATAMASK + SCL
+    # 4. Compute valid_pixel_fraction affirmatively from verified preloaded or on-disk band arrays + DATAMASK + SCL
     rs = getattr(scene_store, "raster_store", None)
-    if rs is None:
+    if preloaded_bands is None and rs is None:
         raise ObservationQualificationError("scene_store_with_raster_store_required_for_qualified_scene")
+
+    def _has_band(fname: str) -> bool:
+        if preloaded_bands is not None:
+            return fname in preloaded_bands
+        return (safe_dir / fname).is_file()
+
+    def _get_band(fname: str) -> np.ndarray:
+        if preloaded_bands is not None:
+            return np.asarray(preloaded_bands[fname], dtype=np.float64)
+        return np.asarray(rs.load_band(str(safe_dir / fname)), dtype=np.float64)
 
     band_valid: Optional[np.ndarray] = None
     if source_norm == "sentinel2":
-        b04_p = safe_dir / "B04.npz"
-        b08_p = safe_dir / "B08.npz"
-        if not b04_p.is_file() or not b08_p.is_file():
+        if not _has_band("B04.npz") or not _has_band("B08.npz"):
             raise ObservationQualificationError(f"missing_required_s2_npz_bands:{auth_scene_id}")
-        b04 = np.asarray(rs.load_band(str(b04_p)), dtype=np.float64)
-        b08 = np.asarray(rs.load_band(str(b08_p)), dtype=np.float64)
+        b04 = _get_band("B04.npz")
+        b08 = _get_band("B08.npz")
         if b04.shape != b08.shape or b04.size == 0:
             raise ObservationQualificationError(f"invalid_s2_band_shape:{auth_scene_id}")
         band_valid = np.isfinite(b04) & np.isfinite(b08) & ((b08 + b04) > 1e-6)
     elif source_norm == "sentinel1":
-        vv_p = safe_dir / "VV.npz"
-        if not vv_p.is_file():
+        if not _has_band("VV.npz"):
             raise ObservationQualificationError(f"missing_required_s1_vv_npz_band:{auth_scene_id}")
-        vv = np.asarray(rs.load_band(str(vv_p)), dtype=np.float64)
+        vv = _get_band("VV.npz")
         if vv.size == 0:
             raise ObservationQualificationError(f"invalid_s1_band_shape:{auth_scene_id}")
         band_valid = np.isfinite(vv)
     else:
-        npz_cands = sorted(safe_dir.glob("*.npz"), key=lambda p: p.name)
-        if not npz_cands:
-            raise ObservationQualificationError(f"no_npz_band_files_found_in_scene_store:{auth_scene_id}")
-        first_arr = np.asarray(rs.load_band(str(npz_cands[0])), dtype=np.float64)
+        if preloaded_bands is not None:
+            band_names = sorted(preloaded_bands.keys())
+            if not band_names:
+                raise ObservationQualificationError(f"no_npz_band_files_found_in_scene_store:{auth_scene_id}")
+            first_name = band_names[0]
+            first_arr = _get_band(first_name)
+        else:
+            npz_cands = sorted(safe_dir.glob("*.npz"), key=lambda p: p.name)
+            if not npz_cands:
+                raise ObservationQualificationError(f"no_npz_band_files_found_in_scene_store:{auth_scene_id}")
+            first_name = npz_cands[0].name
+            first_arr = _get_band(first_name)
         if first_arr.size == 0:
-            raise ObservationQualificationError(f"empty_or_all_nan_npz_band:{npz_cands[0].name}")
+            raise ObservationQualificationError(f"empty_or_all_nan_npz_band:{first_name}")
         band_valid = np.isfinite(first_arr)
 
-    dm_p = safe_dir / "DATAMASK.npz"
-    if not dm_p.is_file():
-        dm_p = safe_dir / "dataMask.npz"
-    if dm_p.is_file():
-        dm_arr = np.asarray(rs.load_band(str(dm_p)), dtype=np.float64)
+    dm_name = "DATAMASK.npz" if _has_band("DATAMASK.npz") else ("dataMask.npz" if _has_band("dataMask.npz") else None)
+    if dm_name is not None:
+        dm_arr = _get_band(dm_name)
         if dm_arr.shape == band_valid.shape:
             band_valid = band_valid & (dm_arr > 0)
 
-    scl_p = safe_dir / "SCL.npz"
-    clm_p = safe_dir / "CLM.npz"
     auth_cloud: Optional[float] = None
     clear_valid = band_valid.copy()
-    if scl_p.is_file():
-        scl_arr = np.rint(np.asarray(rs.load_band(str(scl_p)), dtype=np.float64)).astype(np.int32)
+    if _has_band("SCL.npz"):
+        scl_arr = np.rint(_get_band("SCL.npz")).astype(np.int32)
         if scl_arr.shape == band_valid.shape:
             non_nodata = band_valid & (~np.isin(scl_arr, [-9999, 0, 1]))
             cloud_mask = np.isin(scl_arr, [3, 8, 9, 10])
@@ -202,8 +219,8 @@ def _resolve_authoritative_scene_metadata(
                 float(np.mean(cloud_mask[denom_mask])) if np.any(denom_mask) else 1.0,
                 6,
             )
-    if auth_cloud is None and clm_p.is_file():
-        clm_arr = np.asarray(rs.load_band(str(clm_p)), dtype=np.float64)
+    if auth_cloud is None and _has_band("CLM.npz"):
+        clm_arr = _get_band("CLM.npz")
         if clm_arr.shape == band_valid.shape:
             clm_cloud = np.isfinite(clm_arr) & (clm_arr > 0)
             clear_valid = clear_valid & (~clm_cloud)
@@ -211,17 +228,23 @@ def _resolve_authoritative_scene_metadata(
                 float(np.mean(clm_cloud[band_valid])) if np.any(band_valid) else 1.0,
                 6,
             )
-    if auth_cloud is None:
-        meta_cloud = _finite_float_or_none(meta.get("cloud_score"))
-        if meta_cloud is not None:
-            auth_cloud = round(max(0.0, min(1.0, meta_cloud)), 6)
+
+    meta_cloud = _finite_float_or_none(meta.get("cloud_score"))
+    if meta_cloud is not None:
+        clamped_meta_cloud = round(max(0.0, min(1.0, meta_cloud)), 6)
+        if auth_cloud is None:
+            auth_cloud = clamped_meta_cloud
         elif _is_optical_source(source_norm):
+            # Conservative fail-closed fusion: retain higher cloud contamination signal from either mask or metadata.json
+            auth_cloud = max(auth_cloud, clamped_meta_cloud)
+
+    if auth_cloud is None:
+        if _is_optical_source(source_norm):
             raise ObservationQualificationError(
                 "missing_mandatory_authoritative_qualification_metadata:optical_cloud_score_or_scl_clm_mask"
             )
-        else:
-            # Active microwave SAR penetrates cloud cover; radar scenes carry zero optical cloud occlusion.
-            auth_cloud = 0.0
+        # Active microwave SAR penetrates cloud cover; radar scenes carry zero optical cloud occlusion.
+        auth_cloud = 0.0
 
     disk_valid_frac = round(float(np.mean(clear_valid)), 6)
     meta_valid_frac = _finite_float_or_none(meta.get("valid_pixel_fraction"))
@@ -244,6 +267,8 @@ def _resolve_authoritative_scene_metadata(
         "scene_id": auth_scene_id,
         "source": source_norm,
         "acquisition_time": auth_acq_dt.isoformat(),
+        "geometry_hash": str(meta.get("geometry_hash") or "").strip() or None,
+        "observation_role": str(meta.get("observation_role") or "").strip() or None,
         "crs": str(meta.get("crs") or qualified_scene.get("crs") or "EPSG:4326"),
         "transform": meta.get("transform"),
         "width": meta.get("width") if meta.get("width") is not None else int(band_valid.shape[1]),
@@ -569,6 +594,10 @@ class CanonicalForecastIssuanceService:
         crop_fusion: Optional[Dict[str, Any]] = None,
         domain_chronology: Optional[Any] = None,
         server_now_override: Optional[datetime] = None,
+        strict_weather_availability: bool = True,
+        enforce_weather_publication_lag: bool = True,
+        forecast_id_prefix: str = "canon",
+        skip_reconstruct_if_fresh: bool = False,
     ) -> Dict[str, Any]:
         """Load canonical scoped context, run strict-causal reconstruction, and record V4 issuances."""
         p_id = str(plot_id or "").strip()
@@ -604,25 +633,26 @@ class CanonicalForecastIssuanceService:
         eff_fusion = crop_fusion if crop_fusion is not None else canon_ctx["crop_fusion"]
         eff_chron = domain_chronology if domain_chronology is not None else canon_ctx["domain_chronology"]
 
-        # P1-04: Live prospective forecasts enforce both publication lag and strict `available_at`
-        self.reconstructor.reconstruct(
-            plot_id=p_id,
-            geometry_hash=g_hash,
-            tenant_id=t_id,
-            namespace=namespace,
-            valid_time_T=issue_iso,
-            knowledge_cutoff_K=issue_iso,
-            daily_weather=eff_weather,
-            crop_context=eff_crop,
-            soil_context=eff_soil,
-            management_events=eff_mgmt,
-            polygon_geojson=eff_poly,
-            emit_worldline_posterior=False,
-            crop_fusion=eff_fusion,
-            domain_chronology=eff_chron,
-            enforce_weather_publication_lag=True,
-            strict_weather_availability=True,
-        )
+        # P1-04 / V4-P1-03: Live prospective forecasts enforce both publication lag and strict `available_at`
+        if not skip_reconstruct_if_fresh:
+            self.reconstructor.reconstruct(
+                plot_id=p_id,
+                geometry_hash=g_hash,
+                tenant_id=t_id,
+                namespace=namespace,
+                valid_time_T=issue_iso,
+                knowledge_cutoff_K=issue_iso,
+                daily_weather=eff_weather,
+                crop_context=eff_crop,
+                soil_context=eff_soil,
+                management_events=eff_mgmt,
+                polygon_geojson=eff_poly,
+                emit_worldline_posterior=False,
+                crop_fusion=eff_fusion,
+                domain_chronology=eff_chron,
+                enforce_weather_publication_lag=bool(enforce_weather_publication_lag),
+                strict_weather_availability=bool(strict_weather_availability),
+            )
         q_out = self.reconstructor.query_as_of(
             plot_id=p_id,
             geometry_hash=g_hash,
@@ -638,11 +668,12 @@ class CanonicalForecastIssuanceService:
             forecast_horizons_days=forecast_horizons_days,
             crop_fusion=eff_fusion,
             domain_chronology=eff_chron,
-            enforce_weather_publication_lag=True,
-            strict_weather_availability=True,
+            enforce_weather_publication_lag=bool(enforce_weather_publication_lag),
+            strict_weather_availability=bool(strict_weather_availability),
         )
 
         cycle_id = f"{p_id}_{issue_dt.strftime('%Y%m%dT%H%M%SZ')}"
+        prefix_clean = str(forecast_id_prefix or "canon").strip() or "canon"
         issued_ids: List[str] = []
         duplicate_ids: List[str] = []
         crop_post_payload = dict(q_out.get("crop_context_as_of") or {})
@@ -654,7 +685,7 @@ class CanonicalForecastIssuanceService:
             target_iso = str(fc_entry.get("target_valid_time") or "")
             if h_days < 1 or not target_iso:
                 continue
-            fid = f"prosp_{p_id}_{issue_dt.strftime('%Y%m%dT%H%M%SZ')}_h{h_days}"
+            fid = f"{prefix_clean}_{p_id}_{issue_dt.strftime('%Y%m%dT%H%M%SZ')}_h{h_days}"
             try:
                 self.ledger.record_forecast_issuance(
                     forecast_id=fid,
@@ -817,8 +848,8 @@ class ProspectiveObservationScoringPipeline:
             if not _is_valid_sha256_hex(_strip_sha256_prefix(caller_hash_raw)):
                 raise ObservationQualificationError(f"malformed_source_content_hash:{caller_hash_raw}")
 
-        computed_hash, safe_dir = compute_scene_raster_content_hash(
-            scene_store, plot_id, qualified_scene, source_raw,
+        computed_hash, safe_dir, _ = load_and_hash_scene_rasters_atomic(
+            scene_store, plot_id, qualified_scene, source_raw=source_raw,
         )
         computed_hex = _strip_sha256_prefix(computed_hash)
         if caller_hash_raw and _strip_sha256_prefix(caller_hash_raw) != computed_hex:
@@ -826,6 +857,259 @@ class ProspectiveObservationScoringPipeline:
                 f"source_content_hash_mismatch_against_on_disk_rasters:{caller_hash_raw}!={computed_hash}"
             )
         return computed_hash, safe_dir
+
+    def admit_verified_scene_to_worldline(
+        self,
+        *,
+        plot_id: str,
+        tenant_id: str,
+        geometry_hash: str,
+        qualified_scene: Mapping[str, Any],
+        polygon_geojson: Optional[Dict[str, Any]] = None,
+        namespace: str = "default",
+        scene_store: Any = None,
+    ) -> Dict[str, Any]:
+        """Single canonical physical observation qualification, atomic raster binding, and worldline commit (V4-P1-02)."""
+        forbidden_caller_keys = {"y_obs", "forged_y_obs", "obs_committed_at", "committed_at"}
+        if not isinstance(qualified_scene, Mapping):
+            raise ObservationQualificationError("qualified_scene_must_be_mapping")
+        bad_scene_keys = forbidden_caller_keys.intersection(qualified_scene.keys())
+        if bad_scene_keys:
+            raise ObservationQualificationError(
+                f"caller_forged_y_obs_or_commit_time_rejected:{sorted(bad_scene_keys)}"
+            )
+
+        p_id = str(plot_id or "").strip()
+        t_id = str(tenant_id or "").strip()
+        g_hash = str(geometry_hash or "").strip()
+        if not p_id or not t_id or not g_hash:
+            raise ProspectiveLedgerError(
+                f"complete_scope_required_for_admission:tenant_id={t_id},plot_id={p_id},geometry_hash={g_hash}"
+            )
+
+        if polygon_geojson is not None and g_hash.startswith("sha256:") and _is_valid_sha256_hex(g_hash[7:]):
+            computed_geom = compute_geometry_hash(polygon_geojson)
+            if computed_geom != g_hash:
+                raise ObservationQualificationError(
+                    f"polygon_geojson_hash_mismatch:{computed_geom}!={g_hash}"
+                )
+
+        sc_geom = str(qualified_scene.get("geometry_hash") or "").strip()
+        if sc_geom and sc_geom != g_hash:
+            raise ObservationQualificationError(f"geometry_hash_mismatch:{sc_geom}!={g_hash}")
+
+        caller_sid = str(qualified_scene.get("scene_id") or "").strip()
+        if not caller_sid:
+            raise ObservationQualificationError("qualified_scene_missing_scene_id")
+
+        # Reject synthetic/mock sources or roles immediately
+        caller_src_raw = str(qualified_scene.get("source") or qualified_scene.get("sensor") or "").strip().lower()
+        caller_role_raw = str(qualified_scene.get("observation_role") or "").strip().lower()
+        if any(bad in caller_src_raw for bad in _DISALLOWED_SYNTHETIC_SOURCES) or any(
+            bad in caller_role_raw for bad in _DISALLOWED_SYNTHETIC_SOURCES
+        ):
+            raise ObservationQualificationError(
+                f"synthetic_or_disallowed_source:{caller_src_raw or caller_role_raw}"
+            )
+
+        # Reject mock / malformed caller hash immediately
+        caller_hash_raw = str(
+            qualified_scene.get("source_content_hash")
+            or qualified_scene.get("content_hash")
+            or ""
+        ).strip()
+        if caller_hash_raw:
+            lower_h = caller_hash_raw.lower()
+            if lower_h in {"hash_mock", "mock", "unverified"} or "mock" in lower_h:
+                raise ObservationQualificationError(f"rejected_mock_source_content_hash:{caller_hash_raw}")
+            if not _is_valid_sha256_hex(_strip_sha256_prefix(caller_hash_raw)):
+                raise ObservationQualificationError(f"malformed_source_content_hash:{caller_hash_raw}")
+
+        eff_scene_store = scene_store if scene_store is not None else self.scene_store
+        if eff_scene_store is None and self.reconstructor is not None:
+            eff_scene_store = self.reconstructor.scene_store
+        if (
+            eff_scene_store is None
+            or not hasattr(eff_scene_store, "base_dir")
+            or not hasattr(eff_scene_store, "raster_store")
+        ):
+            raise ObservationQualificationError("scene_store_with_raster_store_required_for_qualified_scene")
+
+        # P1-02 / V4.1: Atomically load & hash all on-disk .npz bands ONCE (zero TOCTOU)
+        computed_hash, safe_dir, loaded_bands = load_and_hash_scene_rasters_atomic(
+            eff_scene_store,
+            p_id,
+            dict(qualified_scene),
+        )
+        computed_hex = _strip_sha256_prefix(computed_hash)
+        if caller_hash_raw and _strip_sha256_prefix(caller_hash_raw) != computed_hex:
+            raise ObservationQualificationError(
+                f"source_content_hash_mismatch_against_on_disk_rasters:{caller_hash_raw}!={computed_hash}"
+            )
+
+        # P1-03: Derive authoritative metadata & masks directly from metadata.json + verified in-memory bands
+        auth_meta = _resolve_authoritative_scene_metadata(
+            safe_dir,
+            eff_scene_store,
+            qualified_scene,
+            preloaded_bands=loaded_bands,
+        )
+        disk_geom = str(auth_meta.get("geometry_hash") or "").strip()
+        if disk_geom and disk_geom != g_hash:
+            raise ObservationQualificationError(f"geometry_hash_mismatch:{disk_geom}!={g_hash}")
+
+        source_raw, cloud, valid_frac, qual = self._validate_physical_source_and_quality(
+            auth_meta,
+            require_mandatory_metrics=True,
+        )
+        acq_iso = auth_meta["acquisition_time"]
+        scene_id = auth_meta["scene_id"]
+
+        # Re-verify required physical sensor bands are present in the atomically hashed band map
+        if _sensor_family(source_raw) == "sentinel2":
+            if "B04.npz" not in loaded_bands or "B08.npz" not in loaded_bands:
+                raise ObservationQualificationError(f"missing_required_s2_npz_bands:{scene_id}")
+        elif _sensor_family(source_raw) == "sentinel1":
+            if "VV.npz" not in loaded_bands:
+                raise ObservationQualificationError(f"missing_required_s1_vv_npz_band:{scene_id}")
+
+        # Extract physical channel values strictly from the verified in-memory band arrays (metrics={})
+        can_grid = build_canonical_parcel_grid(polygon_geojson) if polygon_geojson else None
+        atomic_store = _AtomicPreloadedSceneStore(
+            base_dir=eff_scene_store.base_dir,
+            loaded_bands=loaded_bands,
+            safe_dir=safe_dir,
+        )
+        raster_probe_record = {
+            "scene_id": scene_id,
+            "provider_product_id": auth_meta.get("provider_product_id") or safe_dir.name,
+            "catalog_item_id": auth_meta.get("catalog_item_id"),
+            "source": source_raw,
+            "acquisition_time": acq_iso,
+            "source_content_hash": computed_hash,
+            "metrics": {},
+        }
+        extracted_raw, _ = _load_scene_raster_observations(
+            raster_probe_record,
+            atomic_store,
+            p_id,
+            polygon_geojson,
+            canonical_grid=can_grid,
+            return_grids=True,
+        )
+        extracted_channels = {
+            str(k): float(v)
+            for k, v in (extracted_raw or {}).items()
+            if _finite_float_or_none(v) is not None
+        }
+        if not extracted_channels:
+            raise ObservationQualificationError(
+                f"no_valid_physical_raster_observations_extracted:{scene_id}"
+            )
+
+        # Worldline idempotency on (scene_id, geometry_hash, source_content_hash) + conflict detection
+        existing_events = self.worldline.load_all_events(
+            plot_id=p_id,
+            tenant_id=t_id,
+            namespace=namespace,
+            fail_on_corrupt=True,
+        )
+        matched_existing: Optional[Dict[str, Any]] = None
+        for ev in existing_events:
+            if str(ev.get("event_type") or "") != "OBSERVATION_QUALIFIED":
+                continue
+            oq_ev = (ev.get("payload") or {}).get("observation_qualified") or {}
+            ev_sid = str(oq_ev.get("scene_id") or "").strip()
+            ev_gh = str(oq_ev.get("geometry_hash") or "").strip()
+            if ev_sid == scene_id and ev_gh == g_hash:
+                ev_ch_raw = str(oq_ev.get("source_content_hash") or ev.get("evidence_set_hash") or "").strip()
+                ev_ch_hex = _strip_sha256_prefix(ev_ch_raw)
+                if ev_ch_hex and ev_ch_hex != computed_hex:
+                    raise ObservationQualificationError(
+                        f"conflicting_source_content_hash_for_committed_scene:{scene_id}:"
+                        f"existing={ev_ch_raw},new={computed_hash}"
+                    )
+                matched_existing = ev
+                break
+
+        if matched_existing is not None:
+            already_committed = True
+            committed_event = matched_existing
+        else:
+            already_committed = False
+            assert cloud is not None and qual is not None and valid_frac is not None
+            verified_metrics = {f"{ch}_mean": round(val, 6) for ch, val in sorted(extracted_channels.items())}
+            oq_payload = {
+                "schema_version": "observation_qualified_v1",
+                "observation_role": "qualified_satellite_observation",
+                "geometry_hash": g_hash,
+                "scene_id": scene_id,
+                "source": source_raw,
+                "product_level": str(auth_meta["product_level"]),
+                "acquisition_time": acq_iso,
+                "cloud_score": float(cloud),
+                "quality_score": float(qual),
+                "valid_pixel_fraction": float(valid_frac),
+                "raw_resolution_m": float(auth_meta["resolution_m"]),
+                "crs": str(auth_meta["crs"]),
+                "authoritative_metadata_verified": True,
+                "source_content_hash": computed_hash,
+                "metrics": verified_metrics,
+            }
+            proposal = WorldlineEventProposal(
+                event_type="OBSERVATION_QUALIFIED",
+                geometry_version=g_hash[:32],
+                evidence_set_hash=computed_hash,
+                payload={"observation_qualified": oq_payload},
+                model_version="asmae_archive_observation_v1",
+                calibration_version="unassimilated_observation_v1",
+                authority_contract_version="auth_prospective_pipeline_v4",
+                authority_ref=f"verified_scene_store:{source_raw}",
+                state_schema_version="observation_qualified_v1",
+                observation_or_valid_time=acq_iso,
+            )
+            committed_event = self.worldline.commit_proposal(
+                plot_id=p_id,
+                proposal=proposal,
+                tenant_id=t_id,
+                namespace=namespace,
+                effective_at=acq_iso,
+            )
+
+        return {
+            "event_id": str(committed_event.get("event_id") or ""),
+            "committed_event": committed_event,
+            "committed_at": str(committed_event.get("committed_at") or ""),
+            "already_committed": already_committed,
+            "scene_id": scene_id,
+            "source": source_raw,
+            "acquisition_time": acq_iso,
+            "source_content_hash": computed_hash,
+            "extracted_channels": extracted_channels,
+            "authoritative_metadata": auth_meta,
+        }
+
+    def commit_verified_observation(
+        self,
+        *,
+        plot_id: str,
+        tenant_id: str,
+        geometry_hash: str,
+        qualified_scene: Mapping[str, Any],
+        polygon_geojson: Optional[Dict[str, Any]] = None,
+        namespace: str = "default",
+        scene_store: Any = None,
+    ) -> Dict[str, Any]:
+        """Delegate verified observation admission to the single canonical admit_verified_scene_to_worldline path."""
+        return self.admit_verified_scene_to_worldline(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            geometry_hash=geometry_hash,
+            qualified_scene=qualified_scene,
+            polygon_geojson=polygon_geojson,
+            namespace=namespace,
+            scene_store=scene_store,
+        )
 
     def ingest_and_score_observation(
         self,
@@ -852,6 +1136,8 @@ class ProspectiveObservationScoringPipeline:
         forecast_horizons_days: Sequence[int] = (7, 14, 30),
         crop_identity_verified: Optional[bool] = None,
         crop_confirmed_at: Optional[str] = None,
+        strict_weather_availability: bool = True,
+        enforce_weather_publication_lag: bool = True,
         **extra_kwargs: Any,
     ) -> Dict[str, Any]:
         """Authoritatively ingest/verify a physical observation, score matching forecasts, and update qualification."""
@@ -895,158 +1181,19 @@ class ProspectiveObservationScoringPipeline:
         extracted_channels: Dict[str, float] = {}
 
         if qualified_scene is not None:
-            if not isinstance(qualified_scene, Mapping):
-                raise ObservationQualificationError("qualified_scene_must_be_mapping")
-            bad_scene_keys = forbidden_caller_keys.intersection(qualified_scene.keys())
-            if bad_scene_keys:
-                raise ObservationQualificationError(
-                    f"caller_forged_y_obs_or_commit_time_rejected:{sorted(bad_scene_keys)}"
-                )
-
-            sc_geom = str(qualified_scene.get("geometry_hash") or "").strip()
-            if sc_geom and sc_geom != g_hash:
-                raise ObservationQualificationError(
-                    f"geometry_hash_mismatch:{sc_geom}!={g_hash}"
-                )
-
-            if eff_scene_store is None or not hasattr(eff_scene_store, "base_dir") or not hasattr(eff_scene_store, "raster_store"):
-                raise ObservationQualificationError("scene_store_with_raster_store_required_for_qualified_scene")
-
-            caller_sid = str(qualified_scene.get("scene_id") or "").strip()
-            if not caller_sid:
-                raise ObservationQualificationError("qualified_scene_missing_scene_id")
-
-            # Reject mock / malformed caller hash immediately
-            caller_hash_raw = str(
-                qualified_scene.get("source_content_hash")
-                or qualified_scene.get("content_hash")
-                or ""
-            ).strip()
-            if caller_hash_raw:
-                lower_h = caller_hash_raw.lower()
-                if lower_h in {"hash_mock", "mock", "unverified"} or "mock" in lower_h:
-                    raise ObservationQualificationError(f"rejected_mock_source_content_hash:{caller_hash_raw}")
-                if not _is_valid_sha256_hex(_strip_sha256_prefix(caller_hash_raw)):
-                    raise ObservationQualificationError(f"malformed_source_content_hash:{caller_hash_raw}")
-
-            store_base = Path(str(eff_scene_store.base_dir))
-            safe_dir = _resolve_safe_dir(store_base, p_id, dict(qualified_scene))
-            if safe_dir is None or not safe_dir.is_dir() or not (safe_dir / "metadata.json").is_file():
-                raise ObservationQualificationError(
-                    f"missing_scene_raster_directory_or_metadata:{p_id}:{caller_sid}"
-                )
-
-            # P1-03: Derive authoritative metadata & masks from disk, rejecting missing metadata or contradictions
-            auth_meta = _resolve_authoritative_scene_metadata(safe_dir, eff_scene_store, qualified_scene)
-            source_raw, cloud, valid_frac, qual = self._validate_physical_source_and_quality(
-                auth_meta, require_mandatory_metrics=True,
-            )
-            acq_iso = auth_meta["acquisition_time"]
-            scene_id = auth_meta["scene_id"]
-
-            # P1-02: Compute canonical SHA-256 directly over on-disk .npz bands
-            hash_probe = {
-                **auth_meta,
-                "source_content_hash": qualified_scene.get("source_content_hash"),
-                "content_hash": qualified_scene.get("content_hash"),
-            }
-            computed_hash, _ = self._verify_and_hash_scene_rasters(
-                qualified_scene=hash_probe,
-                scene_store=eff_scene_store,
-                plot_id=p_id,
-                source_raw=source_raw,
-            )
-
-            can_grid = build_canonical_parcel_grid(polygon_geojson) if polygon_geojson else None
-            # Strip any caller-supplied scalar metrics so extraction comes 100% from on-disk .npz rasters
-            raster_probe_record = {
-                "scene_id": scene_id,
-                "provider_product_id": auth_meta.get("provider_product_id"),
-                "catalog_item_id": auth_meta.get("catalog_item_id"),
-                "source": source_raw,
-                "acquisition_time": acq_iso,
-                "source_content_hash": computed_hash,
-                "metrics": {},
-            }
-            extracted_raw, _ = _load_scene_raster_observations(
-                raster_probe_record,
-                eff_scene_store,
-                p_id,
-                polygon_geojson,
-                canonical_grid=can_grid,
-                return_grids=True,
-            )
-            extracted_channels = {
-                str(k): float(v)
-                for k, v in (extracted_raw or {}).items()
-                if _finite_float_or_none(v) is not None
-            }
-            if not extracted_channels:
-                raise ObservationQualificationError(
-                    f"no_valid_physical_raster_observations_extracted:{scene_id}"
-                )
-
-            existing_events = self.worldline.load_all_events(
+            admitted = self.admit_verified_scene_to_worldline(
                 plot_id=p_id,
                 tenant_id=t_id,
+                geometry_hash=g_hash,
+                qualified_scene=qualified_scene,
+                polygon_geojson=polygon_geojson,
                 namespace=namespace,
-                fail_on_corrupt=True,
+                scene_store=eff_scene_store,
             )
-            matched_existing: Optional[Dict[str, Any]] = None
-            for ev in existing_events:
-                if str(ev.get("event_type") or "") != "OBSERVATION_QUALIFIED":
-                    continue
-                oq_ev = (ev.get("payload") or {}).get("observation_qualified") or {}
-                ev_sid = str(oq_ev.get("scene_id") or "").strip()
-                ev_gh = str(oq_ev.get("geometry_hash") or "").strip()
-                ev_ch = _strip_sha256_prefix(str(oq_ev.get("source_content_hash") or ""))
-                if ev_sid == scene_id and ev_gh == g_hash and ev_ch == _strip_sha256_prefix(computed_hash):
-                    matched_existing = ev
-                    break
-
-            if matched_existing is not None:
-                already_committed = True
-                committed_event = matched_existing
-            else:
-                assert cloud is not None and qual is not None and valid_frac is not None
-                verified_metrics = {f"{ch}_mean": round(val, 6) for ch, val in sorted(extracted_channels.items())}
-                oq_payload = {
-                    "schema_version": "observation_qualified_v1",
-                    "observation_role": "qualified_satellite_observation",
-                    "geometry_hash": g_hash,
-                    "scene_id": scene_id,
-                    "source": source_raw,
-                    "product_level": str(auth_meta["product_level"]),
-                    "acquisition_time": acq_iso,
-                    "cloud_score": float(cloud),
-                    "quality_score": float(qual),
-                    "valid_pixel_fraction": float(valid_frac),
-                    "raw_resolution_m": float(auth_meta["resolution_m"]),
-                    "crs": str(auth_meta["crs"]),
-                    "authoritative_metadata_verified": True,
-                    "source_content_hash": computed_hash,
-                    "metrics": verified_metrics,
-                }
-                proposal = WorldlineEventProposal(
-                    event_type="OBSERVATION_QUALIFIED",
-                    geometry_version=g_hash[:32],
-                    evidence_set_hash=computed_hash,
-                    payload={"observation_qualified": oq_payload},
-                    model_version="asmae_archive_observation_v1",
-                    calibration_version="unassimilated_observation_v1",
-                    authority_contract_version="auth_prospective_pipeline_v4",
-                    authority_ref=f"verified_scene_store:{source_raw}",
-                    state_schema_version="observation_qualified_v1",
-                    observation_or_valid_time=acq_iso,
-                )
-                committed_event = self.worldline.commit_proposal(
-                    plot_id=p_id,
-                    proposal=proposal,
-                    tenant_id=t_id,
-                    namespace=namespace,
-                    effective_at=acq_iso,
-                )
-            content_hash_out = computed_hash
+            already_committed = bool(admitted["already_committed"])
+            committed_event = admitted["committed_event"]
+            extracted_channels = dict(admitted["extracted_channels"])
+            content_hash_out = str(admitted["source_content_hash"])
         else:
             ev_id_clean = str(observation_event_id or "").strip()
             if not ev_id_clean:
@@ -1119,6 +1266,8 @@ class ProspectiveObservationScoringPipeline:
             crop_fusion=crop_fusion,
             domain_chronology=domain_chronology,
             forecast_horizons_days=forecast_horizons_days,
+            strict_weather_availability=strict_weather_availability,
+            enforce_weather_publication_lag=enforce_weather_publication_lag,
         )
 
         qualification = self.evaluate_continuous_qualification(
@@ -1164,8 +1313,12 @@ class ProspectiveObservationScoringPipeline:
         domain_chronology: Optional[Any] = None,
         reconstructor: Optional[HistoricalStateReconstructor] = None,
         server_now_override: Optional[datetime] = None,
+        strict_weather_availability: bool = True,
+        enforce_weather_publication_lag: bool = True,
+        forecast_id_prefix: str = "canon",
+        skip_reconstruct_if_fresh: bool = False,
     ) -> Dict[str, Any]:
-        """Delegate live prospective forecast issuance to CanonicalForecastIssuanceService (P2-02)."""
+        """Delegate live prospective forecast issuance to CanonicalForecastIssuanceService (P2-02 / V4-P1-03)."""
         eff_recon = reconstructor or self.reconstructor
         if eff_recon is None:
             raise ProspectiveLedgerError("reconstructor_required_when_issue_next_forecasts_is_true")
@@ -1191,6 +1344,10 @@ class ProspectiveObservationScoringPipeline:
             crop_fusion=crop_fusion,
             domain_chronology=domain_chronology,
             server_now_override=server_now_override,
+            strict_weather_availability=strict_weather_availability,
+            enforce_weather_publication_lag=enforce_weather_publication_lag,
+            forecast_id_prefix=forecast_id_prefix,
+            skip_reconstruct_if_fresh=skip_reconstruct_if_fresh,
         )
 
     def reconcile_plot_prospective_scores(
@@ -1214,6 +1371,8 @@ class ProspectiveObservationScoringPipeline:
         crop_fusion: Optional[Dict[str, Any]] = None,
         domain_chronology: Optional[Any] = None,
         forecast_horizons_days: Sequence[int] = (7, 14, 30),
+        strict_weather_availability: bool = True,
+        enforce_weather_publication_lag: bool = True,
     ) -> Dict[str, Any]:
         """Idempotently match & score pending forecasts in the 4-part scope, optionally issuing the next cycle."""
         p_id = str(plot_id or "").strip()
@@ -1260,6 +1419,8 @@ class ProspectiveObservationScoringPipeline:
                 crop_fusion=crop_fusion,
                 domain_chronology=domain_chronology,
                 reconstructor=reconstructor,
+                strict_weather_availability=strict_weather_availability,
+                enforce_weather_publication_lag=enforce_weather_publication_lag,
             )
             next_cycle_ids = list(issue_out.get("issued_forecast_ids") or [])
 
@@ -1279,10 +1440,12 @@ class ProspectiveObservationScoringPipeline:
         crop_identity_verified: Optional[bool] = None,
         crop_confirmed_at: Optional[str] = None,
         as_of_time: Optional[str] = None,
+        valid_time_T: Optional[str] = None,
+        knowledge_cutoff_K: Optional[str] = None,
         allow_simulation_audit: bool = False,
         min_observation_separation_days: float = 5.0,
     ) -> Dict[str, Any]:
-        """Evaluate scientific world-model qualification with bitemporal cutoffs & independent samples (P1-05 / P1-06)."""
+        """Evaluate scientific world-model qualification with bitemporal (T, K) cutoffs & independent samples (P1-05 / P1-06 / V4-P1-04)."""
         scopes_list: List[Dict[str, Any]] = []
         if plot_scopes is not None:
             for sc in plot_scopes:
@@ -1298,14 +1461,41 @@ class ProspectiveObservationScoringPipeline:
         else:
             raise ProspectiveLedgerError("Either (plot_id, tenant_id) or plot_scopes must be provided")
 
-        cutoff_dt: Optional[datetime] = (
+        as_of_dt: Optional[datetime] = (
             _norm_utc_iso(as_of_time, field_name="as_of_time")
             if as_of_time is not None and str(as_of_time).strip() != ""
             else None
         )
-        qualification_scope = (
-            "historical_as_of_cutoff" if cutoff_dt is not None else "current_live_qualification"
+        t_param_dt: Optional[datetime] = (
+            _norm_utc_iso(valid_time_T, field_name="valid_time_T")
+            if valid_time_T is not None and str(valid_time_T).strip() != ""
+            else None
         )
+        k_param_dt: Optional[datetime] = (
+            _norm_utc_iso(knowledge_cutoff_K, field_name="knowledge_cutoff_K")
+            if knowledge_cutoff_K is not None and str(knowledge_cutoff_K).strip() != ""
+            else None
+        )
+        explicit_bitemporal = (t_param_dt is not None) or (k_param_dt is not None)
+        if explicit_bitemporal:
+            t_cutoff: Optional[datetime] = t_param_dt or k_param_dt or as_of_dt
+            k_cutoff: Optional[datetime] = k_param_dt or t_param_dt or as_of_dt
+            assert t_cutoff is not None and k_cutoff is not None
+            eff_valid_cutoff: Optional[datetime] = min(t_cutoff, k_cutoff)
+            eff_knowledge_cutoff: Optional[datetime] = k_cutoff
+            qualification_scope = "historical_bitemporal_cutoff"
+        elif as_of_dt is not None:
+            t_cutoff = as_of_dt
+            k_cutoff = as_of_dt
+            eff_valid_cutoff = as_of_dt
+            eff_knowledge_cutoff = as_of_dt
+            qualification_scope = "historical_as_of_cutoff"
+        else:
+            t_cutoff = None
+            k_cutoff = None
+            eff_valid_cutoff = None
+            eff_knowledge_cutoff = None
+            qualification_scope = "current_live_qualification"
 
         visible_verified_count = 0
         excluded_future_as_of_count = 0
@@ -1345,14 +1535,14 @@ class ProspectiveObservationScoringPipeline:
             for iss_r in issuances:
                 if str(iss_r.get("ledger_schema_version") or "") == "asmae_prospective_issuance_v1":
                     legacy_preserved_readonly_count += 1
-                if cutoff_dt is not None:
+                if eff_knowledge_cutoff is not None:
                     iss_dt_raw = _parse_utc_iso(str(iss_r.get("issued_at") or ""))
-                    if iss_dt_raw is not None and iss_dt_raw.astimezone(timezone.utc) > cutoff_dt:
+                    if iss_dt_raw is not None and iss_dt_raw.astimezone(timezone.utc) > eff_knowledge_cutoff:
                         continue
                     srv_rec_raw = iss_r.get("server_recorded_at")
                     if srv_rec_raw:
                         srv_dt = _parse_utc_iso(str(srv_rec_raw))
-                        if srv_dt is not None and srv_dt.astimezone(timezone.utc) > cutoff_dt:
+                        if srv_dt is not None and srv_dt.astimezone(timezone.utc) > eff_knowledge_cutoff:
                             continue
                 eligible_iss_by_id[str(iss_r.get("forecast_id"))] = iss_r
 
@@ -1369,20 +1559,33 @@ class ProspectiveObservationScoringPipeline:
 
                 iss_match = eligible_iss_by_id.get(str(s.get("forecast_id") or ""))
                 if iss_match is None:
-                    if cutoff_dt is not None:
+                    if eff_knowledge_cutoff is not None or eff_valid_cutoff is not None:
                         excluded_future_as_of_count += 1
                     continue
 
-                # P1-05: Strict bitemporal cutoff on score receipt timestamps
-                if cutoff_dt is not None:
+                # P1-05 / V4-P1-04: Strict bitemporal cutoff separating physical valid time (<= min(T, K)) and knowledge time (<= K)
+                if eff_valid_cutoff is not None and eff_knowledge_cutoff is not None:
                     is_future_score = False
-                    for ts_field in ("obs_committed_at", "observed_at", "scored_at"):
-                        ts_val = s.get(ts_field)
-                        if ts_val:
-                            ts_dt = _parse_utc_iso(str(ts_val))
-                            if ts_dt is not None and ts_dt.astimezone(timezone.utc) > cutoff_dt:
+                    # Physical/target/observed timestamps must satisfy <= eff_valid_cutoff = min(T, K)
+                    for valid_ts_val in (
+                        s.get("observed_at"),
+                        s.get("acquisition_time"),
+                        iss_match.get("target_valid_time"),
+                    ):
+                        if valid_ts_val:
+                            v_dt = _parse_utc_iso(str(valid_ts_val))
+                            if v_dt is not None and v_dt.astimezone(timezone.utc) > eff_valid_cutoff:
                                 is_future_score = True
                                 break
+                    # Knowledge timestamps must satisfy <= eff_knowledge_cutoff = K
+                    if not is_future_score:
+                        for know_ts_field in ("obs_committed_at", "scored_at"):
+                            ts_val = s.get(know_ts_field)
+                            if ts_val:
+                                ts_dt = _parse_utc_iso(str(ts_val))
+                                if ts_dt is not None and ts_dt.astimezone(timezone.utc) > eff_knowledge_cutoff:
+                                    is_future_score = True
+                                    break
                     if is_future_score:
                         excluded_future_as_of_count += 1
                         continue
@@ -1536,19 +1739,28 @@ class ProspectiveObservationScoringPipeline:
         spatial_verified_score_count = len(spatial_rmses)
         mean_spatial_rmse = round(sum(spatial_rmses) / len(spatial_rmses), 6) if spatial_rmses else None
 
-        # P1-05: Crop identity verification strictly as of `as_of_time`
+        # P1-05 / V4-P1-04: Crop identity verification strictly as of `eff_knowledge_cutoff` (K)
         if crop_identity_verified is not None:
             crop_verified_bool = bool(crop_identity_verified)
         else:
             crop_verified_bool = bool(inferred_crop_verified_flags) and all(inferred_crop_verified_flags)
+
+        resolved_crop_confirmed_iso: Optional[str] = None
+        if crop_confirmed_at is not None and str(crop_confirmed_at).strip() != "":
+            resolved_crop_confirmed_iso = _norm_utc_iso(
+                crop_confirmed_at, field_name="crop_confirmed_at"
+            ).isoformat()
+        elif issuance_crop_confirmed_dts:
+            resolved_crop_confirmed_iso = max(issuance_crop_confirmed_dts).isoformat()
+
         crop_confirmed_after_cutoff = False
-        if cutoff_dt is not None and crop_verified_bool:
+        if eff_knowledge_cutoff is not None and crop_verified_bool:
             if crop_confirmed_at is not None and str(crop_confirmed_at).strip() != "":
                 cc_param_dt = _norm_utc_iso(crop_confirmed_at, field_name="crop_confirmed_at")
-                if cc_param_dt > cutoff_dt:
+                if cc_param_dt > eff_knowledge_cutoff:
                     crop_verified_bool = False
                     crop_confirmed_after_cutoff = True
-            if any(cc_dt > cutoff_dt for cc_dt in issuance_crop_confirmed_dts):
+            if any(cc_dt > eff_knowledge_cutoff for cc_dt in issuance_crop_confirmed_dts):
                 crop_verified_bool = False
                 crop_confirmed_after_cutoff = True
 
@@ -1593,6 +1805,7 @@ class ProspectiveObservationScoringPipeline:
             )
         if not crop_verified_bool:
             if crop_confirmed_after_cutoff:
+                block_reasons.append("crop_confirmation_after_knowledge_cutoff")
                 block_reasons.append("crop_confirmed_after_as_of_cutoff")
             else:
                 block_reasons.append("unverified_crop_identity")
@@ -1626,7 +1839,22 @@ class ProspectiveObservationScoringPipeline:
             "qualification_passed": qualification_passed,
             "qualification_status": qualification_status,
             "qualification_scope": qualification_scope,
-            "as_of_time": cutoff_dt.isoformat() if cutoff_dt is not None else None,
+            "as_of_time": (
+                as_of_dt.isoformat()
+                if as_of_dt is not None
+                else (eff_valid_cutoff.isoformat() if eff_valid_cutoff is not None else None)
+            ),
+            "valid_time_T": t_cutoff.isoformat() if t_cutoff is not None else None,
+            "knowledge_cutoff_K": k_cutoff.isoformat() if k_cutoff is not None else None,
+            "effective_cutoff": (
+                {
+                    "valid_cutoff": eff_valid_cutoff.isoformat(),
+                    "knowledge_cutoff": eff_knowledge_cutoff.isoformat(),
+                }
+                if eff_valid_cutoff is not None and eff_knowledge_cutoff is not None
+                else None
+            ),
+            "crop_confirmed_at": resolved_crop_confirmed_iso,
             "block_reasons": block_reasons,
             "verified_score_count": visible_verified_count,
             "live_prospective_score_count": live_prospective_score_count,
