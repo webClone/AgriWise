@@ -755,7 +755,7 @@ def test_v4e_underdispersed_gain_shadow_mode_bounded_step_and_rollback():
     )
     assert bad_rb["rollback_verified"] is False
 
-    # 2. plot_qualified=True -> APPROVED_DIAGNOSTIC_CANDIDATE with production_promotion_blocked=False
+    # 2. plot_qualified=True with explicit Tier-1 allowance -> APPROVED_DIAGNOSTIC_CANDIDATE
     approved_res = learner.propose_controlled_update(
         current_bma_weights=init_weights,
         current_q_scale=1.0,
@@ -765,11 +765,28 @@ def test_v4e_underdispersed_gain_shadow_mode_bounded_step_and_rollback():
         max_relative_step=0.15,
         heldout_validation_fraction=0.30,
         plot_qualified=True,
+        require_production_grid_qualification=False,
     )
     assert approved_res["status"] == "APPROVED_DIAGNOSTIC_CANDIDATE"
     assert approved_res["parameters_updated"] is True
     assert approved_res["production_promotion_blocked"] is False
     assert approved_res["block_reasons"] == []
+
+    # 3. Default require_production_grid_qualification=True blocks Tier-1 promotion even when plot_qualified=True
+    tier4_gated_res = learner.propose_controlled_update(
+        current_bma_weights=init_weights,
+        current_q_scale=1.0,
+        current_r_scale=1.0,
+        prospective_score_receipts=scores,
+        min_verified_samples=15,
+        max_relative_step=0.15,
+        heldout_validation_fraction=0.30,
+        plot_qualified=True,
+    )
+    assert tier4_gated_res["status"] == "CANDIDATE_SHADOW_ONLY"
+    assert tier4_gated_res["production_promotion_blocked"] is True
+    assert tier4_gated_res["promotion_blocked_reason"] == "tier4_production_grid_qualification_required"
+    assert "tier4_production_grid_qualification_required" in tier4_gated_res["block_reasons"]
 
 
 def test_v4e_degrading_update_rejected_on_heldout_tail():
@@ -1514,13 +1531,16 @@ def test_v42_p1_01_p1_02_e2e_real_ledger_scores_flow_to_13state_replay_and_persi
     assert m1["fencing_generation"] == 1
     assert len(m1["checkpointed_stages"]) == 6
     lp1 = m1["receipt"]["learning_proposal"]
-    # REAL ledger scores were admitted (NOT rejected for missing model_version!) and evaluated via Tier-3 spatial replay!
+    # REAL ledger scores were admitted (NOT rejected for missing model_version!) and evaluated via Tier-4 production-grid spatial replay!
     assert lp1["eligible_sample_count"] >= 16
-    assert lp1["execution_mode"] == "TIER3_FULL_SPATIAL_ASMAE_ENKF_KNKF_BMA_REPLAY"
-    assert lp1["learning_tier"] == 3
+    assert lp1["execution_mode"] == "TIER4_PRODUCTION_PARCEL_GRID_ASMAE_ENKF_KNKF_BMA_REPLAY"
+    assert lp1["learning_tier"] == 4
     assert lp1["kalman_replay_diagnostics"]["is_full_spatial_ensemble_replay"] is True
+    assert lp1["kalman_replay_diagnostics"]["is_production_grid_replay"] is True
+    assert lp1["kalman_replay_diagnostics"]["synthetic_heterogeneity_used"] is False
     assert lp1["kalman_replay_diagnostics"]["n_states"] == 13
-    assert lp1["kalman_replay_diagnostics"]["n_spatial_nodes"] >= 4
+    assert lp1["kalman_replay_diagnostics"]["active_interior_cells"] >= 100
+    assert lp1["kalman_replay_diagnostics"]["n_spatial_nodes"] >= 100
     assert len(lp1["validation_observation_ids"]) >= 2
 
     # Second cycle MUST automatically receive persisted previously_used_validation_obs_ids from SQLite WAL!
@@ -1750,10 +1770,14 @@ def test_v43_p1_04_p1_05_causal_init_simultaneous_multichannel_zero_dt_and_event
     )
     assert res["execution_mode"] == "TIER3_FULL_SPATIAL_ASMAE_ENKF_KNKF_BMA_REPLAY"
     assert res["learning_tier"] == 3
+    assert res["production_promotion_blocked"] is True
     diag = res["kalman_replay_diagnostics"]
     assert diag["is_full_spatial_ensemble_replay"] is True
+    assert diag["is_production_grid_replay"] is False
+    assert diag["screening_only"] is True
+    assert diag["can_qualify_production_spatial_promotion"] is False
     assert diag["n_spatial_nodes"] >= 4
-    assert diag["causal_initialization_mode"] == "uninformative_physical_prior_no_prior_step"
+    assert diag["causal_initialization_mode"] == "uninformative_physical_prior_no_provenanced_checkpoint"
     assert diag["weather_days_excluded_causal_availability"] >= 1
     # Simultaneous multi-channel proof: 12 events -> <= 11 physical propagations for 24 channel updates!
     assert diag["channel_updates_executed"] == 24
@@ -1858,3 +1882,747 @@ def test_v43_p1_03_p1_07_fenced_reconstructor_and_persistent_event_history_http(
     ev_body = r_ev.json()
     assert ev_body["revision_count"] == 1
     assert ev_body["event_hypothesis_revisions"][0]["event_key"] == "rapid_vigor_drop:2026-11-05"
+
+
+# ===========================================================================
+# 7. V4.4 Strict Provenance, Tier-4 Production-Grid Replay & Fencing Tests
+# ===========================================================================
+
+def test_v44_p1_03_affirmative_temporal_provenance_rejects_missing_committed_at_and_preserves_metadata() -> None:
+    """V43-P1-03: Trajectory initialization requires present, non-null, parseable committed_at <= first_ts and records provenance."""
+    from services.agribrain.layer05_asmae.history.controlled_learning import (
+        ASMAECandidateModelExecutor,
+    )
+
+    first_dt = datetime(2026, 4, 1, 10, 30, tzinfo=timezone.utc)
+    first_ts = first_dt.timestamp()
+
+    # 1. Missing committed_at, null committed_at, unparseable committed_at, and post-first_ts committed_at MUST all be rejected!
+    unprovenanced_traj = [
+        {
+            "acquisition_time": "2026-03-20T10:30:00+00:00",
+            "checkpoint_id": "cp_missing_comm",
+            "posterior_state_means": {"vigor": 0.91},
+        },
+        {
+            "acquisition_time": "2026-03-21T10:30:00+00:00",
+            "committed_at": None,
+            "checkpoint_id": "cp_null_comm",
+            "posterior_state_means": {"vigor": 0.92},
+        },
+        {
+            "acquisition_time": "2026-03-22T10:30:00+00:00",
+            "committed_at": "not-a-timestamp",
+            "checkpoint_id": "cp_bad_comm",
+            "posterior_state_means": {"vigor": 0.93},
+        },
+        {
+            "acquisition_time": "2026-03-25T10:30:00+00:00",
+            "committed_at": "2026-04-02T12:00:00+00:00",
+            "checkpoint_id": "cp_future_comm",
+            "posterior_state_means": {"vigor": 0.94},
+        },
+    ]
+    exec_rej = ASMAECandidateModelExecutor(trajectory=unprovenanced_traj)
+    init_post = exec_rej._initial_posterior_from_trajectory(first_ts)
+    assert init_post is None
+    assert exec_rej._last_causal_init_mode == "uninformative_physical_prior_no_provenanced_checkpoint"
+    assert exec_rej._last_init_provenance["mode"] == "uninformative_physical_prior_no_provenanced_checkpoint"
+    assert exec_rej._last_init_provenance["rejected_unprovenanced_count"] == 4
+
+    # 2. Affirmative provenance via knowledge_committed_at / committed_at <= first_ts succeeds & preserves metadata
+    provenanced_traj = unprovenanced_traj + [
+        {
+            "acquisition_time": "2026-03-24T10:30:00+00:00",
+            "knowledge_committed_at": "2026-03-24T14:00:00+00:00",
+            "checkpoint_id": "cp_valid_prov_01",
+            "event_id": "ev_valid_01",
+            "input_manifest_hash": "sha256:" + ("c" * 64),
+            "model_config_id": "asmae_v44_cfg",
+            "posterior_state_means": {"vigor": 0.67, "lai": 2.8},
+            "posterior_state_stds": {"vigor": 0.04, "lai": 0.25},
+        }
+    ]
+    exec_ok = ASMAECandidateModelExecutor(trajectory=provenanced_traj)
+    init_ok = exec_ok._initial_posterior_from_trajectory(first_ts)
+    assert init_ok is not None
+    assert init_ok["vigor"]["mean"] == pytest.approx(0.67)
+    assert exec_ok._last_causal_init_mode == "strictly_prior_causal_checkpoint"
+    prov = exec_ok._last_init_provenance
+    assert prov["checkpoint_id"] == "cp_valid_prov_01"
+    assert prov["event_id"] == "ev_valid_01"
+    assert prov["committed_at"] == "2026-03-24T14:00:00+00:00"
+    assert prov["input_manifest_hash"] == "sha256:" + ("c" * 64)
+    assert prov["model_config_id"] == "asmae_v44_cfg"
+    assert prov["rejected_unprovenanced_count"] == 4
+
+
+def test_v44_p1_04_tier4_production_grid_replay_afroun_mask_frozen_checkpoint_and_promotion_gate() -> None:
+    """V43-P1-04 & V4.4-E: Tier-4 operates on real 34x79 (2136 active cells) canonical grid, frozen checkpoints, native support masks, and blocks Tier-3 promotion."""
+    import time
+    from services.agribrain.layer05_asmae.history.controlled_learning import (
+        ASMAECandidateModelExecutor,
+        ASMAEProductionGridCandidateModelExecutor,
+        ASMAESpatialCandidateModelExecutor,
+    )
+
+    # Build Afroun-scale 34x79 irregular parcel mask with exactly 2,136 active interior cells
+    H, W = 34, 79
+    yy, xx = np.mgrid[0:H, 0:W]
+    # Elliptical + notched boundary tuned deterministically to 2,136 active interior pixels
+    norm_r = ((yy - (H - 1) / 2.0) / (H / 2.05)) ** 2 + ((xx - (W - 1) / 2.0) / (W / 2.05)) ** 2
+    inside_mask = norm_r <= 1.05
+    # Trim deterministic boundary pixels so exact interior count == 2136
+    cur_count = int(np.sum(inside_mask))
+    if cur_count > 2136:
+        pts = np.argwhere(inside_mask)
+        # Remove outermost pixels by norm_r
+        order = np.argsort(norm_r[pts[:, 0], pts[:, 1]])[::-1]
+        for idx_drop in order[: cur_count - 2136]:
+            r_d, c_d = pts[idx_drop]
+            inside_mask[r_d, c_d] = False
+    elif cur_count < 2136:
+        pts = np.argwhere(~inside_mask)
+        order = np.argsort(norm_r[pts[:, 0], pts[:, 1]])
+        for idx_add in order[: 2136 - cur_count]:
+            r_a, c_a = pts[idx_add]
+            inside_mask[r_a, c_a] = True
+    assert int(np.sum(inside_mask)) == 2136
+
+    # Native support masks: 10m fine interior for ndvi; 40m (4x4) coarse eastern half support for ndmi
+    ndvi_support = inside_mask.astype(np.float64)
+    ndmi_support = np.zeros((H, W), dtype=np.float64)
+    ndmi_support[:, W // 2 :] = inside_mask[:, W // 2 :].astype(np.float64)
+
+    canonical_grid = {
+        "grid_id": "afroun_34x79_canonical_v44",
+        "crs": "EPSG:4326",
+        "height": H,
+        "width": W,
+        "transform": [2.655, 0.0001, 0.0, 36.512, 0.0, -0.0001],
+        "inside_mask": inside_mask,
+        "cell_area_m2": 100.0,
+        "resolution_m": 10.0,
+    }
+
+    # Build 12 acquisition events (24 records: ndvi + ndmi) starting 2026-04-01
+    records: List[Dict[str, Any]] = []
+    err_pattern = [0.036, -0.042, 0.030, -0.048, 0.062, -0.040, 0.028, -0.064, 0.035, -0.044]
+    for ev_i in range(12):
+        ts_dt = datetime(2026, 4, 1, 10, 30, tzinfo=timezone.utc) + timedelta(days=ev_i * 5)
+        obs_id = f"obs_v44_{ev_i:02d}"
+        base_err = err_pattern[ev_i % len(err_pattern)]
+        for ch, base_y in [("ndvi", 0.58), ("ndmi", 0.19)]:
+            rec = _make_verified_score(
+                ev_i * 2 + (0 if ch == "ndvi" else 1),
+                y_obs=base_y,
+                y_pred=base_y + base_err,
+                pred_sigma=0.030,
+                channel=ch,
+                observation_event_id=obs_id,
+                expert_errors={
+                    "asmae_causal_calibrated": base_err * 0.45,
+                    "water_balance": base_err * 1.35,
+                    "phenology_memory": base_err * 1.45,
+                },
+            )
+            rec["observed_at"] = ts_dt.isoformat()
+            rec["obs_committed_at"] = (ts_dt + timedelta(hours=2)).isoformat()
+            rec["scored_at"] = (ts_dt + timedelta(hours=3)).isoformat()
+            records.append(rec)
+
+    wx = _build_weather("2026-03-15", 90)
+    base_p = {
+        "bma_weights": {"asmae_causal_calibrated": 0.40, "water_balance": 0.30, "phenology_memory": 0.30},
+        "q_scale": 1.0,
+        "r_scale": 1.0,
+        "knkf_blend_weight": 0.0,
+    }
+    cand_p = {
+        "bma_weights": {"asmae_causal_calibrated": 0.55, "water_balance": 0.25, "phenology_memory": 0.20},
+        "q_scale": 1.12,
+        "r_scale": 1.06,
+        "knkf_blend_weight": 0.10,
+    }
+
+    # 1. Without provenanced frozen checkpoint (only unprovenanced one missing committed_at) -> uniform prior, zero rng.gauss
+    unprov_cp = {
+        "checkpoint_id": "cp_unprov_missing_comm",
+        "cutoff_valid_time": "2026-03-25T10:30:00+00:00",
+        "state_means": {"vigor": 0.85},
+        "spatial_delta": np.full((10, H, W), 0.10, dtype=np.float32),
+    }
+    exec_unprov = ASMAEProductionGridCandidateModelExecutor(
+        canonical_grid=canonical_grid,
+        frozen_checkpoints=[unprov_cp],
+        daily_weather=wx,
+        native_support_masks={"ndvi": ndvi_support, "ndmi": ndmi_support},
+        n_ensemble=8,
+    )
+    res_unprov = exec_unprov.run_episode(
+        train_records=records[:16],
+        heldout_records=records[16:],
+        baseline_params=base_p,
+        candidate_params=cand_p,
+    )
+    assert res_unprov["learning_tier"] == 4
+    assert res_unprov["is_production_grid_replay"] is True
+    assert res_unprov["synthetic_heterogeneity_used"] is False
+    assert res_unprov["grid_shape"] == [34, 79]
+    assert res_unprov["active_interior_cells"] == 2136
+    assert res_unprov["observation_supported_covariance_used"] is False
+    assert res_unprov["frozen_checkpoint_id"] is None
+    assert res_unprov["init_provenance"]["mode"] == "uninformative_physical_prior_no_provenanced_checkpoint"
+    assert res_unprov["init_provenance"]["rejected_unprovenanced_count"] == 1
+
+    # 2. With provenanced frozen checkpoint + spatial anomalies & 13x13 observation-supported covariance
+    sp_delta = np.zeros((10, H, W), dtype=np.float32)
+    sp_delta[0, :, :] = (0.04 * (xx - W / 2.0) / W).astype(np.float32)
+    sp_var = np.full((10, H, W), 0.0025, dtype=np.float32)
+    state_cov = np.eye(13, dtype=np.float64) * 0.0025
+    state_cov[0, 1] = state_cov[1, 0] = 0.0010
+    prov_cp = {
+        "checkpoint_id": "cp_afroun_prior_01",
+        "cutoff_valid_time": "2026-03-25T10:30:00+00:00",
+        "committed_at": "2026-03-25T13:00:00+00:00",
+        "input_manifest_hash": "sha256:" + ("d" * 64),
+        "model_config_id": "asmae_hist_cross_layer_v5",
+        "state_means": {"vigor": 0.56, "lai": 2.2, "canopy_water": 0.35},
+        "state_stds": {"vigor": 0.05, "lai": 0.3, "canopy_water": 0.05},
+        "spatial_delta": sp_delta,
+        "spatial_var": sp_var,
+        "state_covariance": state_cov,
+    }
+    exec_t4 = ASMAEProductionGridCandidateModelExecutor(
+        canonical_grid=canonical_grid,
+        frozen_checkpoints=[unprov_cp, prov_cp],
+        daily_weather=wx,
+        native_support_masks={"ndvi": ndvi_support, "ndmi": ndmi_support},
+        n_ensemble=8,
+    )
+    t0 = time.perf_counter()
+    res_t4 = exec_t4.run_episode(
+        train_records=records[:16],
+        heldout_records=records[16:],
+        baseline_params=base_p,
+        candidate_params=cand_p,
+    )
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 10.0
+    assert res_t4["execution_mode"] == "TIER4_PRODUCTION_PARCEL_GRID_ASMAE_ENKF_KNKF_BMA_REPLAY"
+    assert res_t4["learning_tier"] == 4
+    assert res_t4["is_production_grid_replay"] is True
+    assert res_t4["can_qualify_production_spatial_promotion"] is True
+    assert res_t4["synthetic_heterogeneity_used"] is False
+    assert res_t4["grid_id"] == "afroun_34x79_canonical_v44"
+    assert res_t4["grid_shape"] == [34, 79]
+    assert res_t4["active_interior_cells"] == 2136
+    assert res_t4["cell_area_m2"] == 100.0
+    assert res_t4["native_support_channels"] == ["ndmi", "ndvi"]
+    assert res_t4["frozen_checkpoint_id"] == "cp_afroun_prior_01"
+    assert res_t4["frozen_checkpoint_committed_at"] == "2026-03-25T13:00:00+00:00"
+    assert res_t4["frozen_checkpoint_manifest_hash"] == "sha256:" + ("d" * 64)
+    assert res_t4["observation_supported_covariance_used"] is True
+    assert res_t4["init_provenance"]["rejected_unprovenanced_count"] == 1
+
+    # 3. Tier-4 qualification gate in ControlledScientificLearner blocks Tier-2 & Tier-3 even when plot_qualified=True
+    learner = ControlledScientificLearner()
+    init_w = {"asmae_causal_calibrated": 0.40, "water_balance": 0.30, "phenology_memory": 0.30}
+    obs_pattern = [0.58, 0.61, 0.55, 0.64, 0.59, 0.63, 0.54, 0.65, 0.57, 0.62]
+
+    def _build_calibrated_gate_records(obs_sig: float, pred_sig: float) -> List[Dict[str, Any]]:
+        out_recs: List[Dict[str, Any]] = []
+        for idx_r in range(20):
+            be = err_pattern[idx_r % len(err_pattern)]
+            yo = obs_pattern[idx_r % len(obs_pattern)]
+            ee = {
+                "asmae_causal_calibrated": be * 0.45,
+                "water_balance": be * 1.35,
+                "phenology_memory": be * 1.45,
+            }
+            bm = sum(init_w[k] * ee[k] for k in init_w)
+            rec_i = _make_verified_score(idx_r, y_obs=yo, y_pred=yo + bm, pred_sigma=pred_sig, expert_errors=ee)
+            rec_i["obs_sigma"] = obs_sig
+            out_recs.append(rec_i)
+        return out_recs
+
+    wx_gate = _build_weather("2025-12-20", 140)
+    tier3_exec = ASMAESpatialCandidateModelExecutor(
+        daily_weather=wx_gate,
+        polygon_geojson=_make_test_polygon(),
+    )
+    assert tier3_exec.is_production_grid_replay is False
+    assert tier3_exec.screening_only is True
+    assert tier3_exec.can_qualify_production_spatial_promotion is False
+    res_t3_gate = learner.propose_controlled_update(
+        current_bma_weights=init_w,
+        prospective_score_receipts=_build_calibrated_gate_records(0.015, 0.022),
+        min_verified_samples=15,
+        candidate_model_executor=tier3_exec,
+        require_tier3_spatial_qualification=True,
+        plot_qualified=True,
+    )
+    assert res_t3_gate["learning_tier"] == 3
+    assert res_t3_gate["status"] == "CANDIDATE_SHADOW_ONLY"
+    assert res_t3_gate["production_promotion_blocked"] is True
+    assert res_t3_gate["promotion_blocked_reason"] == "tier4_production_grid_qualification_required"
+
+    tier2_exec = ASMAECandidateModelExecutor(daily_weather=wx_gate)
+    assert tier2_exec.can_qualify_production_spatial_promotion is False
+    res_t2_gate = learner.propose_controlled_update(
+        current_bma_weights=init_w,
+        prospective_score_receipts=_build_calibrated_gate_records(0.022, 0.025),
+        min_verified_samples=15,
+        candidate_model_executor=tier2_exec,
+        plot_qualified=True,
+    )
+    assert res_t2_gate["learning_tier"] == 2
+    assert res_t2_gate["status"] == "CANDIDATE_SHADOW_ONLY"
+    assert res_t2_gate["production_promotion_blocked"] is True
+    assert res_t2_gate["promotion_blocked_reason"] == "tier4_production_grid_qualification_required"
+
+    # Tier-4 executor CAN qualify for production promotion when plot_qualified=True and held-out CRPS improves!
+    exec_t4_gate = ASMAEProductionGridCandidateModelExecutor(
+        canonical_grid=canonical_grid,
+        frozen_checkpoints=[prov_cp],
+        daily_weather=wx_gate,
+        native_support_masks={"ndvi": ndvi_support, "ndmi": ndmi_support},
+        n_ensemble=8,
+    )
+    res_t4_gate = learner.propose_controlled_update(
+        current_bma_weights=init_w,
+        prospective_score_receipts=_build_calibrated_gate_records(0.030, 0.032),
+        min_verified_samples=15,
+        candidate_model_executor=exec_t4_gate,
+        require_tier3_spatial_qualification=True,
+        require_production_grid_qualification=True,
+        plot_qualified=True,
+    )
+    assert res_t4_gate["learning_tier"] == 4
+    assert res_t4_gate["execution_mode"] == "TIER4_PRODUCTION_PARCEL_GRID_ASMAE_ENKF_KNKF_BMA_REPLAY"
+    assert res_t4_gate["status"] == "APPROVED_DIAGNOSTIC_CANDIDATE"
+    assert res_t4_gate["production_promotion_blocked"] is False
+    assert res_t4_gate["promotion_blocked_reason"] is None
+
+
+def test_v44_p1_02_lifecycle_propagates_fencing_guard_and_generation_to_reconcile(
+    tmp_path: Path,
+) -> None:
+    """V43-P1-02: AutonomousWorldModelLifecycle propagates fencing_guard & fencing_generation to ledger.reconcile_with_worldline."""
+    poly = _make_test_polygon()
+    geom_hash = compute_geometry_hash(poly)
+    tenant_id = "tenant_v44_fence"
+    farm_id = "farm_v44_fence"
+    plot_id = "plot_v44_fence"
+
+    scene_store = _LocalSceneStore(tmp_path / "scenes" / plot_id)
+    wl = CanonicalWorldlineService(root=tmp_path / "wl", require_durable_anchor=False)
+    recon = HistoricalStateReconstructor(
+        worldline=wl, checkpoint_root=tmp_path / "cp", scene_store=scene_store, n_ensemble=6,
+    )
+    ledger = ProspectiveForecastLedger(tmp_path / "ledger", require_worldline_proof=True)
+    _write_s2_scene(scene_store, scene_id="S2_V44_FENCE_01", acq_iso="2026-11-01T10:30:00+00:00", base_ndvi=0.56)
+
+    captured_kwargs: Dict[str, Any] = {}
+    orig_reconcile = ledger.reconcile_with_worldline
+
+    def _fenced_reconcile(
+        *,
+        fencing_guard: Any = None,
+        fencing_generation: Any = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        captured_kwargs["fencing_guard"] = fencing_guard
+        captured_kwargs["fencing_generation"] = fencing_generation
+        if fencing_guard is not None:
+            fencing_guard()
+        return orig_reconcile(**kwargs)
+
+    guard_calls: List[int] = []
+
+    def _guard() -> None:
+        guard_calls.append(1)
+
+    lifecycle = AutonomousWorldModelLifecycle(
+        worldline=wl, reconstructor=recon, ledger=ledger, scene_store=scene_store,
+    )
+    with patch.object(ledger, "reconcile_with_worldline", side_effect=_fenced_reconcile):
+        res = lifecycle.run_cycle(
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            plot_id=plot_id,
+            geometry_hash=geom_hash,
+            polygon_geojson=poly,
+            daily_weather=_build_weather("2026-10-20", 30),
+            issue_next_forecasts=False,
+            fencing_guard=_guard,
+            fencing_generation=42,
+        )
+
+    assert captured_kwargs["fencing_guard"] is _guard
+    assert captured_kwargs["fencing_generation"] == 42
+    assert len(guard_calls) >= 1
+    assert res["stages"]["intelligence_and_learning"]["fencing_generation"] == 42
+
+
+def test_v44f_late_arriving_observation_a_dec1_committed_dec10_cannot_influence_dec5_prediction() -> None:
+    """V44-F: Late-arriving Obs A (Dec 1, committed Dec 10) CANNOT influence Dec 5 forecast C, DOES assimilate at/after Dec 10, and retrospective mode NEVER promotes."""
+    from services.agribrain.layer05_asmae.history.controlled_learning import (
+        ASMAECandidateModelExecutor,
+        ASMAEProductionGridCandidateModelExecutor,
+        ASMAESpatialCandidateModelExecutor,
+        LEARNING_MODE_CAUSAL_FORECASTING_REPLAY,
+        LEARNING_MODE_RETROSPECTIVE_RECONSTRUCTION,
+        LearningDatasetAdmissionContract,
+    )
+
+    def _make_bitemp_record(
+        *,
+        idx: int,
+        obs_id: str,
+        forecast_id: str,
+        obs_iso: str,
+        comm_iso: str,
+        y_obs: float,
+        y_pred: float,
+        issued_iso: str | None = None,
+        scored_iso: str | None = None,
+    ) -> Dict[str, Any]:
+        rec: Dict[str, Any] = {
+            "score_id": f"sc_v44f_{idx:02d}",
+            "forecast_id": forecast_id,
+            "observation_event_id": obs_id,
+            "model_version": "asmae_v44f",
+            "channel": "ndvi",
+            "crop_season_id": "citrus_2026",
+            "observed_at": obs_iso,
+            "acquisition_time": obs_iso,
+            "obs_committed_at": comm_iso,
+            "scored_at": scored_iso or comm_iso,
+            "worldline_verified": True,
+            "prospective_qualification_eligible": True,
+            "issuance_authority_mode": "LIVE_SERVER_CLOCK_PROSPECTIVE",
+            "baseline_frozen_at_issuance": True,
+            "verification_mode": "canonical_worldline_verified",
+            "observation_source": "sentinel2",
+            "y_obs": y_obs,
+            "y_pred": y_pred,
+            "pred_sigma": 0.030,
+            "obs_sigma": 0.020,
+            "y_pers": 0.50,
+        }
+        if issued_iso is not None:
+            rec["issued_at"] = issued_iso
+        return rec
+
+    # 1. Verify LearningDatasetAdmissionContract preserves all bitemporal timestamps
+    rec_a_low = _make_bitemp_record(
+        idx=1,
+        obs_id="obs_A_dec01",
+        forecast_id="fc_A",
+        obs_iso="2026-12-01T10:30:00+00:00",
+        comm_iso="2026-12-10T10:30:00+00:00",
+        y_obs=0.15,
+        y_pred=0.52,
+    )
+    rec_a_high = dict(rec_a_low, y_obs=0.90)
+    rec_b = _make_bitemp_record(
+        idx=2,
+        obs_id="obs_B_dec03",
+        forecast_id="fc_B",
+        obs_iso="2026-12-03T10:30:00+00:00",
+        comm_iso="2026-12-03T10:30:00+00:00",
+        y_obs=0.55,
+        y_pred=0.54,
+    )
+    rec_c = _make_bitemp_record(
+        idx=3,
+        obs_id="obs_C_dec12",
+        forecast_id="fc_C_dec05",
+        obs_iso="2026-12-12T10:30:00+00:00",
+        comm_iso="2026-12-12T10:30:00+00:00",
+        issued_iso="2026-12-05T10:30:00+00:00",
+        y_obs=0.58,
+        y_pred=0.56,
+    )
+    rec_d = _make_bitemp_record(
+        idx=4,
+        obs_id="obs_D_dec15",
+        forecast_id="fc_D_dec11",
+        obs_iso="2026-12-15T10:30:00+00:00",
+        comm_iso="2026-12-15T10:30:00+00:00",
+        issued_iso="2026-12-11T10:30:00+00:00",
+        y_obs=0.60,
+        y_pred=0.57,
+    )
+
+    admitted, _ = LearningDatasetAdmissionContract().admit_records(
+        prospective_score_receipts=[rec_a_low, rec_b, rec_c, rec_d],
+        historical_walkforward_residuals=[],
+    )
+    assert len(admitted) == 4
+    by_obs = {r["obs_id"]: r for r in admitted}
+    for key in (
+        "obs_committed_at",
+        "obs_committed_ts",
+        "observed_at",
+        "observed_ts",
+        "issued_at",
+        "issued_ts",
+        "scored_at",
+        "acquisition_time",
+    ):
+        assert key in by_obs["obs_C_dec12"]
+    assert by_obs["obs_A_dec01"]["obs_committed_at"] == "2026-12-10T10:30:00+00:00"
+    assert by_obs["obs_A_dec01"]["obs_committed_ts"] > by_obs["obs_C_dec12"]["issued_ts"]
+
+    wx = _build_weather("2026-11-20", 40)
+    grid_8x8 = {
+        "grid_id": "v44f_8x8_grid",
+        "crs": "EPSG:4326",
+        "height": 8,
+        "width": 8,
+        "inside_mask": np.ones((8, 8), dtype=bool),
+        "resolution_m": 10.0,
+    }
+    base_p = {"bma_weights": {}, "q_scale": 1.0, "r_scale": 1.0, "knkf_blend_weight": 0.0}
+    cand_p = {"bma_weights": {}, "q_scale": 1.05, "r_scale": 1.02, "knkf_blend_weight": 0.0}
+
+    # 2. Verify across Tier 2, Tier 3, and Tier 4 in CAUSAL_FORECASTING_REPLAY:
+    #    Changing A from 0.15 -> 0.90 MUST leave Dec 5 forecast C bit-for-bit identical,
+    #    while Dec 11 forecast D (>= Dec 10) MUST assimilate A and differ!
+    for exec_cls, extra_kw in [
+        (ASMAECandidateModelExecutor, {}),
+        (ASMAESpatialCandidateModelExecutor, {"polygon_geojson": _make_test_polygon()}),
+        (ASMAEProductionGridCandidateModelExecutor, {"canonical_grid": grid_8x8}),
+    ]:
+        ex_low = exec_cls(
+            daily_weather=wx,
+            n_ensemble=8,
+            learning_replay_mode=LEARNING_MODE_CAUSAL_FORECASTING_REPLAY,
+            **extra_kw,
+        )
+        ex_high = exec_cls(
+            daily_weather=wx,
+            n_ensemble=8,
+            learning_replay_mode=LEARNING_MODE_CAUSAL_FORECASTING_REPLAY,
+            **extra_kw,
+        )
+        res_low = ex_low(
+            train_records=[rec_a_low, rec_b],
+            heldout_records=[rec_c, rec_d],
+            baseline_params=base_p,
+            candidate_params=cand_p,
+        )
+        res_high = ex_high(
+            train_records=[rec_a_high, rec_b],
+            heldout_records=[rec_c, rec_d],
+            baseline_params=base_p,
+            candidate_params=cand_p,
+        )
+
+        diag_low = res_low["kalman_replay_diagnostics"]
+        diag_high = res_high["kalman_replay_diagnostics"]
+        assert diag_low["learning_replay_mode"] == LEARNING_MODE_CAUSAL_FORECASTING_REPLAY
+        assert diag_low["is_causal_forecasting_replay"] is True
+        assert diag_low["bitemporal_knowledge_causality_enforced"] is True
+        assert diag_low["late_arriving_observations_withheld_from_causal_predictions"] >= 1
+        assert "obs_A_dec01" in diag_low["late_arriving_observation_ids_withheld"]
+        assert diag_low["deferred_late_observations_assimilated_later_count"] >= 1
+
+        preds_low = {p["forecast_id"]: p for p in diag_low["heldout_predictions_candidate"]}
+        preds_high = {p["forecast_id"]: p for p in diag_high["heldout_predictions_candidate"]}
+
+        # Bit-for-bit identical Dec 5 causal prediction for C!
+        assert preds_low["fc_C_dec05"]["y_pred"] == preds_high["fc_C_dec05"]["y_pred"]
+        assert preds_low["fc_C_dec05"]["pred_sigma"] == preds_high["fc_C_dec05"]["pred_sigma"]
+        assert "obs_A_dec01" in preds_low["fc_C_dec05"]["deferred_obs_ids_at_prediction"]
+
+        # Post-Dec 10 forecast D (issued Dec 11) DOES assimilate A!
+        assert preds_low["fc_D_dec11"]["y_pred"] != preds_high["fc_D_dec11"]["y_pred"]
+        assert "obs_A_dec01" not in preds_low["fc_D_dec11"]["deferred_obs_ids_at_prediction"]
+
+    # 3. RETROSPECTIVE_PHYSICAL_RECONSTRUCTION uses A at Dec 1 retrospectively AND NEVER promotes!
+    retro_low = ASMAEProductionGridCandidateModelExecutor(
+        canonical_grid=grid_8x8,
+        daily_weather=wx,
+        n_ensemble=8,
+        learning_replay_mode=LEARNING_MODE_RETROSPECTIVE_RECONSTRUCTION,
+    )
+    retro_high = ASMAEProductionGridCandidateModelExecutor(
+        canonical_grid=grid_8x8,
+        daily_weather=wx,
+        n_ensemble=8,
+        learning_replay_mode=LEARNING_MODE_RETROSPECTIVE_RECONSTRUCTION,
+    )
+    r_low = retro_low.run_episode(
+        train_records=[rec_a_low, rec_b],
+        heldout_records=[rec_c, rec_d],
+        baseline_params=base_p,
+        candidate_params=cand_p,
+    )
+    r_high = retro_high.run_episode(
+        train_records=[rec_a_high, rec_b],
+        heldout_records=[rec_c, rec_d],
+        baseline_params=base_p,
+        candidate_params=cand_p,
+    )
+    assert r_low["is_causal_forecasting_replay"] is False
+    assert r_low["bitemporal_knowledge_causality_enforced"] is False
+    assert r_low["can_qualify_production_spatial_promotion"] is False
+    assert r_low["late_arriving_observations_withheld_from_causal_predictions"] == 0
+    r_preds_low = {p["forecast_id"]: p for p in r_low["heldout_predictions"]}
+    r_preds_high = {p["forecast_id"]: p for p in r_high["heldout_predictions"]}
+    assert r_preds_low["fc_C_dec05"]["y_pred"] != r_preds_high["fc_C_dec05"]["y_pred"]
+
+    # ControlledScientificLearner strictly blocks promotion in RETROSPECTIVE_PHYSICAL_RECONSTRUCTION
+    # even when plot_qualified=True AND require_production_grid_qualification=False!
+    learner = ControlledScientificLearner()
+    init_w = {"asmae_causal_calibrated": 0.40, "water_balance": 0.30, "phenology_memory": 0.30}
+    err_pattern = [0.036, -0.042, 0.030, -0.048, 0.062, -0.040, 0.028, -0.064, 0.035, -0.044]
+    gate_scores: List[Dict[str, Any]] = []
+    for idx_r in range(20):
+        be = err_pattern[idx_r % len(err_pattern)]
+        ee = {
+            "asmae_causal_calibrated": be * 0.45,
+            "water_balance": be * 1.35,
+            "phenology_memory": be * 1.45,
+        }
+        bm = sum(init_w[k] * ee[k] for k in init_w)
+        rec_i = _make_verified_score(idx_r, y_obs=0.60, y_pred=0.60 + bm, pred_sigma=0.032, expert_errors=ee)
+        rec_i["obs_sigma"] = 0.030
+        gate_scores.append(rec_i)
+
+    wx_gate = _build_weather("2025-12-20", 140)
+    retro_gate_exec = ASMAEProductionGridCandidateModelExecutor(
+        canonical_grid=grid_8x8,
+        daily_weather=wx_gate,
+        n_ensemble=8,
+        learning_replay_mode=LEARNING_MODE_RETROSPECTIVE_RECONSTRUCTION,
+    )
+    retro_prop = learner.propose_controlled_update(
+        current_bma_weights=init_w,
+        prospective_score_receipts=gate_scores,
+        min_verified_samples=15,
+        candidate_model_executor=retro_gate_exec,
+        require_production_grid_qualification=False,
+        plot_qualified=True,
+    )
+    assert retro_prop["approved"] is False
+    assert retro_prop["production_promotion_blocked"] is True
+    assert retro_prop["promotion_blocked_reason"] == "retrospective_reconstruction_mode_cannot_promote"
+    assert retro_prop["status"] != "APPROVED_DIAGNOSTIC_CANDIDATE"
+
+
+def test_v44_lifecycle_geometry_scoped_checkpoints_and_fencing_watermark_wiring(
+    tmp_path: Path,
+) -> None:
+    """V44-A/D: Lifecycle propagates geometry_hash to checkpoint loading & Stage 4, advances fencing watermarks, and wires CAUSAL_FORECASTING_REPLAY."""
+    from types import SimpleNamespace
+    from services.agribrain.layer05_asmae.history.controlled_learning import (
+        LEARNING_MODE_CAUSAL_FORECASTING_REPLAY,
+    )
+
+    poly = _make_test_polygon()
+    geom_hash = compute_geometry_hash(poly)
+    other_geom = "other_geom_" + ("f" * 53)
+    tenant_id = "tenant_v44_geom_wm"
+    farm_id = "farm_v44_geom_wm"
+    plot_id = "plot_v44_geom_wm"
+
+    scene_store = _LocalSceneStore(tmp_path / "scenes" / plot_id)
+    wl = CanonicalWorldlineService(root=tmp_path / "wl", require_durable_anchor=False)
+    recon = HistoricalStateReconstructor(
+        worldline=wl, checkpoint_root=tmp_path / "cp", scene_store=scene_store, n_ensemble=6,
+    )
+    ledger = ProspectiveForecastLedger(tmp_path / "ledger", require_worldline_proof=True)
+
+    wm_calls: List[tuple[str, int]] = []
+
+    def _attach_wm(obj: Any, name: str) -> None:
+        def _adv(*, fencing_generation: int, **_kw: Any) -> None:
+            wm_calls.append((name, int(fencing_generation)))
+
+        setattr(obj, "advance_fencing_watermark", _adv)
+
+    _attach_wm(wl, "worldline")
+    _attach_wm(recon, "reconstructor")
+    _attach_wm(ledger, "ledger")
+
+    _write_s2_scene(scene_store, scene_id="S2_V44_WM_01", acq_iso="2026-11-01T10:30:00+00:00", base_ndvi=0.56)
+
+    orig_recon = recon.reconstruct
+    captured_recon: Dict[str, Any] = {}
+
+    def _wrapped_recon(**kwargs: Any) -> Dict[str, Any]:
+        captured_recon.update(kwargs)
+        kwargs.pop("fencing_generation", None)
+        return orig_recon(**kwargs)
+
+    lifecycle = AutonomousWorldModelLifecycle(
+        worldline=wl, reconstructor=recon, ledger=ledger, scene_store=scene_store,
+    )
+    with patch.object(recon, "reconstruct", side_effect=_wrapped_recon):
+        res = lifecycle.run_cycle(
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            plot_id=plot_id,
+            geometry_hash=geom_hash,
+            polygon_geojson=poly,
+            daily_weather=_build_weather("2026-10-20", 30),
+            issue_next_forecasts=False,
+            fencing_generation=77,
+        )
+
+    assert ("worldline", 77) in wm_calls
+    assert ("reconstructor", 77) in wm_calls
+    assert ("ledger", 77) in wm_calls
+    assert captured_recon["geometry_hash"] == geom_hash
+    assert res["learning_proposal"]["kalman_replay_diagnostics"].get("learning_replay_mode", LEARNING_MODE_CAUSAL_FORECASTING_REPLAY) == LEARNING_MODE_CAUSAL_FORECASTING_REPLAY
+
+    # Geometry-scoped frozen checkpoint filtering
+    cp_match = SimpleNamespace(
+        checkpoint_id="cp_match",
+        geometry_hash=geom_hash,
+        cutoff_valid_time="2026-10-25T10:30:00+00:00",
+        last_obs_time="2026-10-25T10:30:00+00:00",
+        knowledge_cutoff_time="2026-10-25T12:00:00+00:00",
+        input_manifest_hash="sha256:" + ("a" * 64),
+        model_version="v44",
+        last_obs_event_id="ev_match",
+        state_means={"vigor": 0.55},
+        state_stds={"vigor": 0.05},
+        state_covariance=None,
+        per_node_means={},
+        per_node_stds={},
+        trajectory_segment=[{"committed_at": "2026-10-25T12:00:00+00:00"}],
+    )
+    cp_other = SimpleNamespace(
+        checkpoint_id="cp_other_geom",
+        geometry_hash=other_geom,
+        cutoff_valid_time="2026-10-26T10:30:00+00:00",
+        last_obs_time="2026-10-26T10:30:00+00:00",
+        knowledge_cutoff_time="2026-10-26T12:00:00+00:00",
+        input_manifest_hash="sha256:" + ("b" * 64),
+        model_version="v44",
+        last_obs_event_id="ev_other",
+        state_means={"vigor": 0.90},
+        state_stds={"vigor": 0.05},
+        state_covariance=None,
+        per_node_means={},
+        per_node_stds={},
+        trajectory_segment=[{"committed_at": "2026-10-26T12:00:00+00:00"}],
+    )
+    with (
+        patch.object(recon, "load_checkpoint_index", return_value={"active_chain": ["cp_match", "cp_other_geom"]}),
+        patch.object(recon, "load_checkpoint", side_effect=lambda _pid, cid, *_a, **_kw: cp_match if cid == "cp_match" else cp_other),
+    ):
+        _, loaded_cps = lifecycle._load_production_grid_and_frozen_checkpoints(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            namespace="default",
+            geometry_hash=geom_hash,
+            polygon_geojson=poly,
+            recon_out={},
+        )
+    assert [c["checkpoint_id"] for c in loaded_cps] == ["cp_match"]

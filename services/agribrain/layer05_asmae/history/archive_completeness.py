@@ -1674,6 +1674,28 @@ def _scan_local_scene_store(
     return plot_dir, all_local_dirs, discoverable
 
 
+def _invoke_download_fn(
+    fn: Callable[..., Any],
+    item: Mapping[str, Any],
+    target_root: Path,
+    *,
+    polygon_geojson: Any = None,
+    plot_id: str = "",
+    geometry_hash: str = "",
+) -> Any:
+    sig = inspect.signature(fn)
+    params = sig.parameters
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: Dict[str, Any] = {}
+    if has_varkw or "polygon_geojson" in params:
+        kwargs["polygon_geojson"] = polygon_geojson
+    if has_varkw or "plot_id" in params:
+        kwargs["plot_id"] = plot_id
+    if has_varkw or "geometry_hash" in params:
+        kwargs["geometry_hash"] = geometry_hash
+    return fn(item, target_root, **kwargs)
+
+
 class SatelliteCatalogueAcquisitionAdapter:
     """Real satellite catalogue & weather acquisition adapter conforming to ``ObservationAcquisitionAdapter``.
 
@@ -1697,6 +1719,10 @@ class SatelliteCatalogueAcquisitionAdapter:
         end_date: Optional[str] = None,
         default_refresh_weather: bool = True,
         weather_cache_path: Optional[Path] = None,
+        manifest_path: Optional[Path] = None,
+        acquisition_queue: Optional[Any] = None,
+        observation_store: Optional[Any] = None,
+        max_downloads_per_cycle: int = 8,
     ) -> None:
         self.catalogue_client = catalogue_client or CopernicusCDSECatalogueClient()
         self.weather_client = weather_client or OpenMeteoERA5RefreshClient()
@@ -1707,6 +1733,10 @@ class SatelliteCatalogueAcquisitionAdapter:
         self.default_end_date = end_date
         self._default_refresh_weather = bool(default_refresh_weather)
         self.weather_cache_path: Optional[Path] = Path(weather_cache_path) if weather_cache_path is not None else None
+        self.manifest_path: Optional[Path] = Path(manifest_path) if manifest_path is not None else None
+        self.acquisition_queue = acquisition_queue
+        self.observation_store = observation_store
+        self.max_downloads_per_cycle: int = max(0, int(max_downloads_per_cycle))
 
         # Protocol-required truthful operational state flags
         self.acquisition_mode: str = "local_scene_store_scan"
@@ -1715,6 +1745,9 @@ class SatelliteCatalogueAcquisitionAdapter:
         self.external_satellite_download_performed: bool = False
         self.weather_refreshed: bool = False
         self.weather_refresh_error: Optional[str] = None
+        self.used_persisted_manifest: bool = False
+        self.last_queue_summary: Optional[Dict[str, Any]] = None
+        self.last_deduplicated_hits: int = 0
 
     def acquire_uncommitted_scenes(
         self,
@@ -1752,12 +1785,21 @@ class SatelliteCatalogueAcquisitionAdapter:
                 download_fn=self.download_fn,
                 refresh_weather=self._default_refresh_weather,
                 weather_cache_path=self.weather_cache_path,
+                manifest_path=self.manifest_path,
+                acquisition_queue=self.acquisition_queue,
+                observation_store=self.observation_store,
+                max_downloads_per_cycle=self.max_downloads_per_cycle,
             )
             return {
                 "acquisition_mode": res["acquisition_mode"],
                 "external_catalogue_queried": res["external_catalogue_queried"],
                 "external_catalogue_succeeded": res["external_catalogue_succeeded"],
                 "external_satellite_download_performed": res["external_satellite_download_performed"],
+                "used_persisted_manifest": res["used_persisted_manifest"],
+                "queue_summary": res["queue_summary"],
+                "deduplicated_hits": res["deduplicated_hits"],
+                "downloaded_scene_ids": res["downloaded_scene_ids"],
+                "download_errors": res["download_errors"],
                 "weather_refreshed": res["weather_refreshed"],
                 "weather_refresh_error": res.get("weather_refresh_error"),
                 "weather_refresh_result": res.get("weather_refresh_result"),
@@ -1778,11 +1820,23 @@ class SatelliteCatalogueAcquisitionAdapter:
         self.external_satellite_download_performed = False
         self.weather_refreshed = False
         self.weather_refresh_error = None
+        self.used_persisted_manifest = False
+        self.last_deduplicated_hits = 0
+        self.last_queue_summary = (
+            self.acquisition_queue.get_queue_summary(plot_id=plot_id)
+            if self.acquisition_queue is not None
+            else None
+        )
         return {
             "acquisition_mode": self.acquisition_mode,
             "external_catalogue_queried": False,
             "external_catalogue_succeeded": False,
             "external_satellite_download_performed": False,
+            "used_persisted_manifest": False,
+            "queue_summary": self.last_queue_summary,
+            "deduplicated_hits": 0,
+            "downloaded_scene_ids": [],
+            "download_errors": [],
             "weather_refreshed": False,
             "weather_refresh_error": None,
             "scanned_dir": str(plot_dir) if plot_dir is not None else None,
@@ -1825,6 +1879,10 @@ class SatelliteCatalogueAcquisitionAdapter:
         weather_cache_path: Optional[str | Path] = None,
         rejected_scenes: Sequence[Mapping[str, Any]] = (),
         gap_threshold_days: int = 20,
+        manifest_path: Optional[str | Path] = None,
+        acquisition_queue: Optional[Any] = None,
+        observation_store: Optional[Any] = None,
+        max_downloads_per_cycle: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Query CDSE catalog (optional), invoke ``download_fn`` (optional), refresh weather (optional),
         scan local ``scene_store``, and return newly discoverable local scenes + full 6-state completeness report.
@@ -1854,16 +1912,36 @@ class SatelliteCatalogueAcquisitionAdapter:
             committed_keys=committed_keys,
         )
 
-        # 1. Optional external Copernicus CDSE STAC catalog query
+        # 1. Optional external Copernicus CDSE STAC catalog query or persisted exhaustive manifest
+        eff_manifest_path = Path(manifest_path) if manifest_path is not None else self.manifest_path
+        eff_queue = acquisition_queue if acquisition_queue is not None else self.acquisition_queue
+        eff_obs_store = observation_store if observation_store is not None else self.observation_store
+        eff_max_downloads = (
+            max(0, int(max_downloads_per_cycle))
+            if max_downloads_per_cycle is not None
+            else self.max_downloads_per_cycle
+        )
+
         provider_catalog_result: Optional[Dict[str, Any]] = None
         external_catalogue_queried = False
         external_catalogue_succeeded = False
+        used_persisted_manifest = False
         if query_external_catalog:
-            provider_catalog_result = self.catalogue_client.search_plot_archive(
-                polygon_geojson,
-                start_date=start_date,
-                end_date=end_date,
-            )
+            if eff_manifest_path is not None:
+                loaded_manifest = load_catalogue_manifest(eff_manifest_path)
+                if (
+                    isinstance(loaded_manifest, dict)
+                    and bool(loaded_manifest.get("query_succeeded", False))
+                    and bool(loaded_manifest.get("pagination_complete", False))
+                ):
+                    provider_catalog_result = loaded_manifest
+                    used_persisted_manifest = True
+            if provider_catalog_result is None:
+                provider_catalog_result = self.catalogue_client.search_plot_archive(
+                    polygon_geojson,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
             external_catalogue_queried = bool(provider_catalog_result.get("queried", False))
             external_catalogue_succeeded = bool(provider_catalog_result.get("query_succeeded", False))
 
@@ -1872,6 +1950,12 @@ class SatelliteCatalogueAcquisitionAdapter:
         downloaded_scene_ids: List[str] = []
         download_errors: List[Dict[str, str]] = []
         external_satellite_download_performed = False
+        deduplicated_hits = 0
+        queue_summary: Optional[Dict[str, Any]] = (
+            eff_queue.get_queue_summary(plot_id=plot_id)
+            if eff_queue is not None
+            else None
+        )
 
         if eff_download_fn is not None and provider_catalog_result is not None and external_catalogue_succeeded:
             pre_reconcile = reconcile_historical_archive_completeness(
@@ -1898,12 +1982,114 @@ class SatelliteCatalogueAcquisitionAdapter:
                     target_root = Path(str(base_raw))
                     target_root.mkdir(parents=True, exist_ok=True)
 
-            if target_root is not None and missing_items:
-                for item in missing_items:
+            if eff_queue is not None:
+                local_scene_ids: Set[str] = {sid for sid, _gh in committed_keys if sid}
+                for ldir in local_dirs:
+                    local_scene_ids.add(ldir.name)
+                    inspected = _inspect_local_scene_entry(ldir)
+                    if inspected is not None:
+                        if inspected.get("scene_id"):
+                            local_scene_ids.add(str(inspected["scene_id"]))
+                        if inspected.get("provider_product_id"):
+                            local_scene_ids.add(str(inspected["provider_product_id"]))
+                for rej in rejected_scenes or ():
+                    if isinstance(rej, Mapping):
+                        if rej.get("scene_id"):
+                            local_scene_ids.add(str(rej["scene_id"]))
+                        if rej.get("provider_product_id"):
+                            local_scene_ids.add(str(rej["provider_product_id"]))
+
+                eff_queue.enqueue_from_manifest(
+                    plot_id,
+                    eff_geometry_hash,
+                    provider_catalog_result,
+                    local_scene_ids=local_scene_ids,
+                    observation_store=eff_obs_store,
+                )
+                eff_queue.requeue_stale_in_progress()
+                claimed_jobs = (
+                    eff_queue.claim_next_batch(
+                        plot_id,
+                        limit=eff_max_downloads,
+                        geometry_hash=eff_geometry_hash,
+                    )
+                    if target_root is not None and eff_max_downloads > 0
+                    else []
+                )
+                catalog_items_by_pid: Dict[str, Mapping[str, Any]] = {}
+                for cat_it in provider_catalog_result.get("items") or ():
+                    if isinstance(cat_it, Mapping):
+                        pid_key = str(cat_it.get("provider_product_id") or cat_it.get("scene_id") or "").strip()
+                        if pid_key:
+                            catalog_items_by_pid[pid_key] = cat_it
+
+                for job in claimed_jobs:
+                    sid = str(job.get("scene_id") or job.get("provider_product_id") or "")
+                    pid = str(job.get("provider_product_id") or sid)
+                    dl_item = {**catalog_items_by_pid.get(pid, {}), **job}
+                    try:
+                        dl_out = _invoke_download_fn(
+                            eff_download_fn,
+                            dl_item,
+                            target_root,
+                            polygon_geojson=polygon_geojson,
+                            plot_id=plot_id,
+                            geometry_hash=eff_geometry_hash,
+                        )
+                        if dl_out is not None and dl_out is not False:
+                            bytes_dl = int(dl_out.get("byte_size", 0)) if isinstance(dl_out, Mapping) else 0
+                            c_sha = dl_out.get("content_sha256") if isinstance(dl_out, Mapping) else None
+                            if isinstance(dl_out, Mapping) and bool(dl_out.get("deduplicated_hit")):
+                                deduplicated_hits += 1
+                            eff_queue.mark_downloaded(
+                                str(job["job_id"]),
+                                bytes_downloaded=bytes_dl,
+                                content_sha256=str(c_sha) if c_sha else None,
+                            )
+                            downloaded_scene_ids.append(sid)
+                        else:
+                            eff_queue.mark_failed(
+                                str(job["job_id"]),
+                                "download_fn_returned_none_or_false",
+                                retryable=True,
+                            )
+                            download_errors.append({
+                                "scene_id": sid,
+                                "error": "download_fn_returned_none_or_false",
+                            })
+                    except Exception as exc:
+                        exc_name = type(exc).__name__
+                        err_msg = f"{exc_name}: {exc}"
+                        if exc_name == "QualityRejectedDownloadError" or any(
+                            tok in str(exc) for tok in ("missing_B04_B08", "missing_SCL_dataMask", "missing_VV_band", "qa_valid_fraction")
+                        ):
+                            eff_queue.mark_rejected_quality(str(job["job_id"]), err_msg)
+                        else:
+                            retryable_flag = bool(getattr(exc, "retryable", True))
+                            if exc_name == "StorageQuotaExceededError":
+                                retryable_flag = True
+                            eff_queue.mark_failed(str(job["job_id"]), err_msg, retryable=retryable_flag)
+                        download_errors.append({
+                            "scene_id": sid,
+                            "error": err_msg,
+                        })
+                queue_summary = eff_queue.get_queue_summary(plot_id=plot_id)
+            elif target_root is not None and missing_items:
+                batch_items = missing_items[:eff_max_downloads] if eff_max_downloads > 0 else []
+                for item in batch_items:
                     sid = str(item.get("scene_id") or "")
                     try:
-                        dl_out = eff_download_fn(item, target_root)
+                        dl_out = _invoke_download_fn(
+                            eff_download_fn,
+                            item,
+                            target_root,
+                            polygon_geojson=polygon_geojson,
+                            plot_id=plot_id,
+                            geometry_hash=eff_geometry_hash,
+                        )
                         if dl_out is not None and dl_out is not False:
+                            if isinstance(dl_out, Mapping) and bool(dl_out.get("deduplicated_hit")):
+                                deduplicated_hits += 1
                             downloaded_scene_ids.append(sid)
                     except Exception as exc:
                         download_errors.append({
@@ -1987,6 +2173,9 @@ class SatelliteCatalogueAcquisitionAdapter:
         self.external_satellite_download_performed = external_satellite_download_performed
         self.weather_refreshed = weather_refreshed
         self.weather_refresh_error = weather_refresh_error
+        self.used_persisted_manifest = used_persisted_manifest
+        self.last_queue_summary = queue_summary
+        self.last_deduplicated_hits = deduplicated_hits
 
         return {
             "plot_id": str(plot_id),
@@ -1995,6 +2184,9 @@ class SatelliteCatalogueAcquisitionAdapter:
             "external_catalogue_queried": external_catalogue_queried,
             "external_catalogue_succeeded": external_catalogue_succeeded,
             "external_satellite_download_performed": external_satellite_download_performed,
+            "used_persisted_manifest": used_persisted_manifest,
+            "queue_summary": queue_summary,
+            "deduplicated_hits": deduplicated_hits,
             "downloaded_scene_ids": downloaded_scene_ids,
             "downloaded_scene_count": len(downloaded_scene_ids),
             "download_errors": download_errors,

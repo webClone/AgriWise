@@ -53,11 +53,16 @@ from services.agribrain.layer05_asmae.assimilation.filter import (
 from services.agribrain.layer05_asmae.bma.physics_experts import _water_balance as _bma_water_balance_expert
 from services.agribrain.layer05_asmae.config import (
     IDX_BARE_SOIL,
+    IDX_BIOTIC,
     IDX_CANOPY_WATER,
+    IDX_CHLOROPHYLL,
     IDX_LAI,
     IDX_PHENOLOGY,
     IDX_ROOT_ZONE_WATER,
+    IDX_SALINITY,
     IDX_STRESS_MEMORY,
+    IDX_STRUCTURE,
+    IDX_SURFACE_WETNESS,
     IDX_VIGOR,
     N_STATES,
     STATE_BOUNDS,
@@ -69,6 +74,13 @@ from services.agribrain.layer05_asmae.observation.s1_sar_model import predict_sa
 from services.agribrain.layer05_asmae.observation.s2_forward_model import predict_observation
 
 CONTRACT_VERSION = "asmae_controlled_learning_v4"
+
+LEARNING_MODE_CAUSAL_FORECASTING_REPLAY = "CAUSAL_FORECASTING_REPLAY"
+LEARNING_MODE_RETROSPECTIVE_RECONSTRUCTION = "RETROSPECTIVE_PHYSICAL_RECONSTRUCTION"
+VALID_LEARNING_REPLAY_MODES: Tuple[str, ...] = (
+    LEARNING_MODE_CAUSAL_FORECASTING_REPLAY,
+    LEARNING_MODE_RETROSPECTIVE_RECONSTRUCTION,
+)
 
 _ALLOWED_PROSPECTIVE_AUTHORITY_MODES: frozenset[str] = frozenset({
     "LIVE_SERVER_CLOCK_PROSPECTIVE",
@@ -140,6 +152,44 @@ def _parse_utc(raw: Any) -> Optional[datetime]:
 def _parse_sort_ts(raw: Any) -> float:
     dt = _parse_utc(raw)
     return dt.timestamp() if dt is not None else 0.0
+
+
+def _extract_bitemporal_timestamps(rec: Mapping[str, Any]) -> Dict[str, Any]:
+    """Extract and preserve bitemporal availability timestamps on admitted learning records."""
+    obs_raw = rec.get("observed_at")
+    acq_raw = rec.get("acquisition_time")
+    comm_raw = (
+        rec.get("obs_committed_at")
+        if rec.get("obs_committed_at") is not None
+        else rec.get("committed_at")
+    )
+    iss_raw = rec.get("issued_at")
+    sc_raw = rec.get("scored_at")
+
+    obs_dt = _parse_utc(obs_raw) or _parse_utc(acq_raw)
+    comm_dt = _parse_utc(comm_raw)
+    iss_dt = _parse_utc(iss_raw)
+    sc_dt = _parse_utc(sc_raw)
+    acq_dt = _parse_utc(acq_raw) or _parse_utc(obs_raw)
+
+    def _iso_or_raw(dt_val: Optional[datetime], raw_val: Any) -> Optional[str]:
+        if dt_val is not None:
+            return dt_val.isoformat()
+        if raw_val is not None and str(raw_val).strip():
+            return str(raw_val).strip()
+        return None
+
+    return {
+        "observed_at": _iso_or_raw(obs_dt, obs_raw),
+        "observed_ts": obs_dt.timestamp() if obs_dt is not None else None,
+        "obs_committed_at": _iso_or_raw(comm_dt, comm_raw),
+        "obs_committed_ts": comm_dt.timestamp() if comm_dt is not None else None,
+        "issued_at": _iso_or_raw(iss_dt, iss_raw),
+        "issued_ts": iss_dt.timestamp() if iss_dt is not None else None,
+        "scored_at": _iso_or_raw(sc_dt, sc_raw),
+        "scored_ts": sc_dt.timestamp() if sc_dt is not None else None,
+        "acquisition_time": _iso_or_raw(acq_dt, acq_raw),
+    }
 
 
 def _gaussian_crps(y_obs: float, mu: float, sigma: float) -> float:
@@ -434,6 +484,7 @@ class LearningDatasetAdmissionContract:
             )
             obs_sigma = _finite_float(rec.get("obs_sigma"))
             exp_errs = self._extract_expert_errors(rec, y_obs=y_obs)
+            bitemp = _extract_bitemporal_timestamps(rec)
             admitted_raw.append({
                 "origin": "prospective_verified",
                 "obs_id": obs_id,
@@ -452,6 +503,7 @@ class LearningDatasetAdmissionContract:
                 "obs_sigma": obs_sigma if (obs_sigma is not None and obs_sigma > 0.0) else None,
                 "y_pers": y_pers,
                 "expert_errors": exp_errs,
+                **bitemp,
             })
 
         # 2. Historical walk-forward residuals (strict affirmative is_out_of_sample=True)
@@ -544,6 +596,7 @@ class LearningDatasetAdmissionContract:
             )
             obs_sigma = _finite_float(rec.get("obs_sigma"))
             exp_errs = self._extract_expert_errors(rec, y_obs=y_obs)
+            bitemp = _extract_bitemporal_timestamps(rec)
             admitted_raw.append({
                 "origin": "historical_walkforward_oos",
                 "obs_id": obs_id,
@@ -562,6 +615,7 @@ class LearningDatasetAdmissionContract:
                 "obs_sigma": obs_sigma if (obs_sigma is not None and obs_sigma > 0.0) else None,
                 "y_pers": _finite_float(rec.get("y_pers")),
                 "expert_errors": exp_errs,
+                **bitemp,
             })
 
         # 3. Canonical deduplication per realized (obs_id, channel)
@@ -676,6 +730,8 @@ class LearningProposalReceipt:
     block_reasons: Tuple[str, ...]
     receipt_sha256: str
     learning_tier: int = 0
+    promotion_blocked_reason: Optional[str] = None
+    approved: bool = False
 
     def body_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -758,6 +814,9 @@ class ASMAECandidateModelExecutor:
 
     EXECUTION_MODE = "FULL_COUPLED_13STATE_ENKF_KNKF_BMA_REPLAY"
     LEARNING_TIER = 2
+    is_production_grid_replay = False
+    screening_only = True
+    can_qualify_production_spatial_promotion = False
 
     def __init__(
         self,
@@ -769,7 +828,14 @@ class ASMAECandidateModelExecutor:
         management_events: Optional[Sequence[Any]] = None,
         n_ensemble: int = 12,
         seed: str = "asmae_coupled_13state_executor_v4_2",
+        learning_replay_mode: str = LEARNING_MODE_CAUSAL_FORECASTING_REPLAY,
     ) -> None:
+        eff_mode = str(learning_replay_mode or LEARNING_MODE_CAUSAL_FORECASTING_REPLAY).strip().upper()
+        if eff_mode not in VALID_LEARNING_REPLAY_MODES:
+            raise ValueError(
+                f"invalid_learning_replay_mode:{learning_replay_mode!r}:allowed={VALID_LEARNING_REPLAY_MODES}"
+            )
+        self.learning_replay_mode: str = eff_mode
         self.trajectory: List[Dict[str, Any]] = [
             dict(step) for step in (trajectory or ()) if isinstance(step, Mapping)
         ]
@@ -788,8 +854,18 @@ class ASMAECandidateModelExecutor:
             dtype=np.float64,
         )
         self._last_weather_excluded_count: int = 0
-        self._last_causal_init_mode: str = "uninformative_physical_prior_no_prior_step"
+        self._last_causal_init_mode: str = "uninformative_physical_prior_no_provenanced_checkpoint"
         self._last_init_source_ts: Optional[str] = None
+        self._last_init_provenance: Dict[str, Any] = {
+            "mode": self._last_causal_init_mode,
+            "checkpoint_id": None,
+            "event_id": None,
+            "committed_at": None,
+            "acquisition_time": None,
+            "input_manifest_hash": None,
+            "model_config_id": None,
+            "rejected_unprovenanced_count": 0,
+        }
 
     @staticmethod
     def _make_deterministic_rng(*tokens: Any) -> random.Random:
@@ -895,16 +971,31 @@ class ASMAECandidateModelExecutor:
         self,
         first_ts: Optional[float],
     ) -> Tuple[Optional[Dict[str, Dict[str, float]]], str, Optional[str], Optional[float]]:
-        """Select a strictly causal prior checkpoint (``st_ts < first_ts`` and ``committed_ts <= first_ts``).
+        """Select a strictly causal, affirmatively provenanced prior checkpoint.
 
-        Never falls back to ``self.trajectory[0]`` if no strictly prior step exists (V42-P1-04).
+        Requires ``st_ts > 0.0 and st_ts < first_ts`` AND an explicit, non-null,
+        parseable ``committed_at`` (or ``knowledge_committed_at``) timestamp with
+        ``comm_dt.timestamp() <= first_ts`` (V43-P1-03). Any step lacking valid
+        commit provenance is rejected. Never falls back to ``self.trajectory[0]``.
         """
+        unprov_mode = "uninformative_physical_prior_no_provenanced_checkpoint"
         if not self.trajectory or first_ts is None or first_ts <= 0.0:
-            self._last_causal_init_mode = "uninformative_physical_prior_no_prior_step"
+            self._last_causal_init_mode = unprov_mode
             self._last_init_source_ts = None
+            self._last_init_provenance = {
+                "mode": unprov_mode,
+                "checkpoint_id": None,
+                "event_id": None,
+                "committed_at": None,
+                "acquisition_time": None,
+                "input_manifest_hash": None,
+                "model_config_id": None,
+                "rejected_unprovenanced_count": 0,
+            }
             return None, self._last_causal_init_mode, None, None
 
-        prior_steps: List[Tuple[float, str, Dict[str, Any]]] = []
+        prior_steps: List[Tuple[float, str, str, Dict[str, Any]]] = []
+        rejected_unprovenanced = 0
         for step in self.trajectory:
             raw_ts = (
                 step.get("acquisition_time")
@@ -915,24 +1006,56 @@ class ASMAECandidateModelExecutor:
             st_ts = st_dt.timestamp() if st_dt is not None else 0.0
             if not (st_ts > 0.0 and st_ts < first_ts):
                 continue
-            if "committed_at" in step and step.get("committed_at") is not None:
-                comm_dt = _parse_utc(step.get("committed_at"))
-                if comm_dt is None or comm_dt.timestamp() > first_ts:
-                    continue
-            prior_steps.append((st_ts, st_dt.isoformat() if st_dt is not None else "", step))
+            comm_raw = (
+                step.get("committed_at")
+                if step.get("committed_at") is not None
+                else step.get("knowledge_committed_at")
+            )
+            comm_dt = _parse_utc(comm_raw)
+            if comm_dt is None or comm_dt.timestamp() > first_ts:
+                rejected_unprovenanced += 1
+                continue
+            prior_steps.append(
+                (
+                    st_ts,
+                    st_dt.isoformat() if st_dt is not None else "",
+                    comm_dt.isoformat(),
+                    step,
+                )
+            )
 
         if not prior_steps:
-            self._last_causal_init_mode = "uninformative_physical_prior_no_prior_step"
+            self._last_causal_init_mode = unprov_mode
             self._last_init_source_ts = None
+            self._last_init_provenance = {
+                "mode": unprov_mode,
+                "checkpoint_id": None,
+                "event_id": None,
+                "committed_at": None,
+                "acquisition_time": None,
+                "input_manifest_hash": None,
+                "model_config_id": None,
+                "rejected_unprovenanced_count": rejected_unprovenanced,
+            }
             return None, self._last_causal_init_mode, None, None
 
         prior_steps.sort(key=lambda item: item[0])
-        chosen_ts, chosen_iso, chosen = prior_steps[-1]
+        chosen_ts, chosen_iso, chosen_comm_iso, chosen = prior_steps[-1]
         means_map = chosen.get("posterior_state_means") or chosen.get("prior_state_means") or {}
         stds_map = chosen.get("posterior_state_stds") or chosen.get("prior_state_stds") or {}
         if not isinstance(means_map, Mapping) or not means_map:
-            self._last_causal_init_mode = "uninformative_physical_prior_no_prior_step"
+            self._last_causal_init_mode = unprov_mode
             self._last_init_source_ts = None
+            self._last_init_provenance = {
+                "mode": unprov_mode,
+                "checkpoint_id": None,
+                "event_id": None,
+                "committed_at": None,
+                "acquisition_time": None,
+                "input_manifest_hash": None,
+                "model_config_id": None,
+                "rejected_unprovenanced_count": rejected_unprovenanced,
+            }
             return None, self._last_causal_init_mode, None, None
 
         init_post: Dict[str, Dict[str, float]] = {}
@@ -948,12 +1071,32 @@ class ASMAECandidateModelExecutor:
                 "sigma": max(floor_sig, sv) if (sv is not None and sv > 0.0) else floor_sig,
             }
         if not init_post:
-            self._last_causal_init_mode = "uninformative_physical_prior_no_prior_step"
+            self._last_causal_init_mode = unprov_mode
             self._last_init_source_ts = None
+            self._last_init_provenance = {
+                "mode": unprov_mode,
+                "checkpoint_id": None,
+                "event_id": None,
+                "committed_at": None,
+                "acquisition_time": None,
+                "input_manifest_hash": None,
+                "model_config_id": None,
+                "rejected_unprovenanced_count": rejected_unprovenanced,
+            }
             return None, self._last_causal_init_mode, None, None
 
         self._last_causal_init_mode = "strictly_prior_causal_checkpoint"
         self._last_init_source_ts = chosen_iso or datetime.fromtimestamp(chosen_ts, tz=timezone.utc).isoformat()
+        self._last_init_provenance = {
+            "mode": self._last_causal_init_mode,
+            "checkpoint_id": chosen.get("checkpoint_id"),
+            "event_id": chosen.get("event_id") or chosen.get("last_obs_event_id") or chosen.get("obs_event_id"),
+            "committed_at": chosen_comm_iso,
+            "acquisition_time": self._last_init_source_ts,
+            "input_manifest_hash": chosen.get("input_manifest_hash"),
+            "model_config_id": chosen.get("model_config_id") or chosen.get("model_version"),
+            "rejected_unprovenanced_count": rejected_unprovenanced,
+        }
         return init_post, self._last_causal_init_mode, self._last_init_source_ts, chosen_ts
 
     def _initial_posterior_from_trajectory(
@@ -1249,22 +1392,85 @@ class ASMAECandidateModelExecutor:
             models[ch] = {"bias": bias, "phi": phi, "mean_e": mean_e}
         return models
 
-    @staticmethod
-    def _extract_record_fields(rec: Mapping[str, Any]) -> Dict[str, Any]:
-        ts_val = _finite_float(rec.get("sort_ts"))
-        raw_ts = rec.get("timestamp") or rec.get("observed_at") or rec.get("acquisition_time") or rec.get("scored_at")
-        dt_val = _parse_utc(raw_ts)
+    def _extract_record_fields(self, rec: Mapping[str, Any]) -> Dict[str, Any]:
+        raw_obs_ts = (
+            rec.get("observed_at")
+            or rec.get("acquisition_time")
+            or rec.get("timestamp")
+            or rec.get("scored_at")
+        )
+        obs_dt = _parse_utc(raw_obs_ts)
+        ts_val = _finite_float(rec.get("observed_ts"))
         if ts_val is None or ts_val <= 0.0:
-            ts_val = dt_val.timestamp() if dt_val is not None else 0.0
-        if dt_val is None and ts_val > 0.0:
-            dt_val = datetime.fromtimestamp(ts_val, tz=timezone.utc)
+            ts_val = _finite_float(rec.get("sort_ts"))
+        if ts_val is None or ts_val <= 0.0:
+            ts_val = obs_dt.timestamp() if obs_dt is not None else 0.0
+        if obs_dt is None and ts_val > 0.0:
+            obs_dt = datetime.fromtimestamp(ts_val, tz=timezone.utc)
+
+        comm_ts = _finite_float(rec.get("obs_committed_ts"))
+        raw_comm = (
+            rec.get("obs_committed_at")
+            if rec.get("obs_committed_at") is not None
+            else rec.get("committed_at")
+        )
+        comm_dt = _parse_utc(raw_comm)
+        if comm_ts is None and comm_dt is not None:
+            comm_ts = comm_dt.timestamp()
+        if comm_dt is None and comm_ts is not None and comm_ts > 0.0:
+            comm_dt = datetime.fromtimestamp(comm_ts, tz=timezone.utc)
+        if comm_dt is None:
+            sc_dt = _parse_utc(rec.get("scored_at"))
+            comm_dt = sc_dt or obs_dt
+            comm_ts = comm_dt.timestamp() if comm_dt is not None else float(ts_val)
+
+        issued_ts = _finite_float(rec.get("issued_ts"))
+        iss_dt = _parse_utc(rec.get("issued_at"))
+        if issued_ts is None and iss_dt is not None:
+            issued_ts = iss_dt.timestamp()
+        if iss_dt is None and issued_ts is not None and issued_ts > 0.0:
+            iss_dt = datetime.fromtimestamp(issued_ts, tz=timezone.utc)
+
+        if iss_dt is not None and issued_ts is not None and issued_ts > 0.0:
+            pred_k_dt = iss_dt
+            pred_k_ts = float(issued_ts)
+        else:
+            pred_k_dt = obs_dt
+            pred_k_ts = float(ts_val)
+
+        if self.learning_replay_mode == LEARNING_MODE_CAUSAL_FORECASTING_REPLAY:
+            avail_ts = max(float(ts_val), float(comm_ts if comm_ts is not None else ts_val))
+        else:
+            avail_ts = float(ts_val)
+        avail_dt = datetime.fromtimestamp(avail_ts, tz=timezone.utc) if avail_ts > 0.0 else obs_dt
+
+        obs_id = str(
+            rec.get("obs_id")
+            or rec.get("observation_event_id")
+            or rec.get("obs_event_id")
+            or rec.get("matched_observation_event_id")
+            or ""
+        ).strip()
+        forecast_id = str(rec.get("forecast_id") or "").strip()
+
         return {
             "channel": str(rec.get("channel") or "ndvi").strip().lower(),
             "y_obs": float(rec["y_obs"]),
             "pred_sigma": _finite_float(rec.get("pred_sigma")),
             "obs_sigma": _finite_float(rec.get("obs_sigma")),
             "ts": float(ts_val),
-            "dt": dt_val,
+            "dt": obs_dt,
+            "obs_id": obs_id,
+            "forecast_id": forecast_id,
+            "observed_at": obs_dt.isoformat() if obs_dt is not None else (str(raw_obs_ts) if raw_obs_ts else None),
+            "obs_committed_at": comm_dt.isoformat() if comm_dt is not None else (str(raw_comm) if raw_comm else None),
+            "obs_committed_ts": float(comm_ts) if comm_ts is not None else float(ts_val),
+            "issued_at": iss_dt.isoformat() if iss_dt is not None else None,
+            "issued_ts": float(issued_ts) if issued_ts is not None else None,
+            "pred_k_ts": float(pred_k_ts),
+            "pred_k_dt": pred_k_dt,
+            "avail_ts": float(avail_ts),
+            "avail_dt": avail_dt,
         }
 
     @staticmethod
@@ -1283,54 +1489,189 @@ class ASMAECandidateModelExecutor:
                 r_obs = min(r_obs, max(1e-8, 0.75 * pred_sig * pred_sig))
         return max(1e-10, r_scale * r_obs)
 
-    def _run_coupled_pass(
+    @staticmethod
+    def _group_items_by_prediction_cutoff(
+        items: Sequence[Dict[str, Any]],
+        *,
+        max_gap_seconds: float = 60.0,
+    ) -> List[Dict[str, Any]]:
+        """Group items chronologically by prediction knowledge cutoff (pred_k_ts) and obs_ts."""
+        sorted_items = sorted(
+            items,
+            key=lambda it: (
+                float(it["info"]["pred_k_ts"]),
+                float(it["info"]["ts"]),
+                str(it["info"]["obs_id"]),
+                str(it["info"]["channel"]),
+                int(it["orig_idx"]),
+            ),
+        )
+        groups: List[Dict[str, Any]] = []
+        for it in sorted_items:
+            info = it["info"]
+            pk_ts = float(info["pred_k_ts"])
+            obs_ts = float(info["ts"])
+            obs_id = str(info["obs_id"])
+            if groups:
+                last = groups[-1]
+                same_pk = (
+                    pk_ts > 0.0
+                    and float(last["pred_k_ts"]) > 0.0
+                    and abs(pk_ts - float(last["pred_k_ts"])) <= max_gap_seconds
+                )
+                same_obs_t = (
+                    obs_ts > 0.0
+                    and float(last["obs_ts"]) > 0.0
+                    and abs(obs_ts - float(last["obs_ts"])) <= max_gap_seconds
+                )
+                same_id = bool(obs_id) and obs_id == str(last["obs_id"])
+                if (same_pk and same_obs_t) or (same_id and same_pk and same_obs_t):
+                    last["items"].append(it)
+                    continue
+            groups.append({
+                "obs_id": obs_id,
+                "pred_k_ts": pk_ts,
+                "pred_k_dt": info["pred_k_dt"],
+                "obs_ts": obs_ts,
+                "obs_dt": info["dt"],
+                "items": [it],
+            })
+        return groups
+
+    @staticmethod
+    def _group_items_for_assimilation(
+        items: Sequence[Dict[str, Any]],
+        *,
+        max_gap_seconds: float = 60.0,
+    ) -> List[Dict[str, Any]]:
+        """Group eligible observations by physical acquisition instant (obs_ts) for EnSRF assimilation."""
+        sorted_items = sorted(
+            items,
+            key=lambda it: (
+                float(it["info"]["ts"]),
+                str(it["info"]["obs_id"]),
+                str(it["info"]["channel"]),
+                int(it["orig_idx"]),
+            ),
+        )
+        groups: List[Dict[str, Any]] = []
+        for it in sorted_items:
+            info = it["info"]
+            obs_ts = float(info["ts"])
+            obs_id = str(info["obs_id"])
+            if groups:
+                last = groups[-1]
+                last_ts = float(last["obs_ts"])
+                same_instant = obs_ts > 0.0 and last_ts > 0.0 and abs(obs_ts - last_ts) <= max_gap_seconds
+                same_obs = bool(obs_id) and obs_id == str(last["obs_id"]) and abs(obs_ts - last_ts) <= max_gap_seconds
+                if same_instant or same_obs:
+                    last["items"].append(it)
+                    continue
+            groups.append({
+                "obs_id": obs_id,
+                "obs_ts": obs_ts,
+                "obs_dt": info["dt"],
+                "items": [it],
+            })
+        return groups
+
+    def _execute_bitemporal_replay_pass(
         self,
         *,
         train_records: Sequence[Mapping[str, Any]],
         heldout_records: Sequence[Mapping[str, Any]],
         params: Mapping[str, Any],
         pass_tag: str,
+        init_ensemble_fn: Callable[[Optional[float], random.Random], Tuple[np.ndarray, Dict[str, Any]]],
+        init_rng_tag: str,
+        step_rng_tag: str,
+        rng_dims: Tuple[int, ...],
+        eval_forward_fn: Callable[[np.ndarray, str, Mapping[str, Any]], Tuple[np.ndarray, float, float, float, np.ndarray]],
+        apply_update_fn: Callable[[np.ndarray, str, float, float, Mapping[str, Any]], Tuple[np.ndarray, float, float, np.ndarray]],
+        bma_node_ids: Optional[Sequence[str]] = None,
+        bma_node_weights: Optional[np.ndarray] = None,
+        track_management_events: bool = False,
     ) -> Dict[str, Any]:
+        """Execute a strict bitemporal knowledge-time replay pass across Tier 2, Tier 3, or Tier 4."""
         q_scale = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, float(params.get("q_scale", 1.0))))
         r_scale = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, float(params.get("r_scale", 1.0))))
         bma_weights = dict(params.get("bma_weights") or {})
         knkf_weight = max(_KNKF_MIN_WEIGHT, min(_KNKF_MAX_WEIGHT, float(params.get("knkf_blend_weight", 0.0))))
+        is_causal_mode = (self.learning_replay_mode == LEARNING_MODE_CAUSAL_FORECASTING_REPLAY)
 
-        # Common random numbers across baseline and candidate passes eliminate Monte Carlo noise
-        init_rng = self._make_deterministic_rng(self.seed, "init", self.n_ensemble)
-        step_rng = self._make_deterministic_rng(self.seed, "propagate", self.n_ensemble)
+        init_rng = self._make_deterministic_rng(self.seed, init_rng_tag, *rng_dims)
 
-        first_rec = train_records[0] if train_records else (heldout_records[0] if heldout_records else None)
-        first_ts = self._extract_record_fields(first_rec)["ts"] if first_rec is not None else None
-        init_post, causal_init_mode, init_source_ts_iso, init_source_ts_epoch = (
-            self._select_strictly_prior_trajectory_init(first_ts)
+        all_items: List[Dict[str, Any]] = []
+        train_items: List[Dict[str, Any]] = []
+        heldout_items: List[Dict[str, Any]] = []
+
+        for idx, rec in enumerate(train_records):
+            info = self._extract_record_fields(rec)
+            item = {
+                "rec": rec,
+                "info": info,
+                "is_heldout": False,
+                "orig_idx": idx,
+                "r_eff": self._compute_obs_variance(info, r_scale=r_scale),
+                "train_innov": None,
+                "was_deferred_at_prediction": False,
+            }
+            train_items.append(item)
+            all_items.append(item)
+
+        base_ho_idx = len(train_records)
+        for offset, rec in enumerate(heldout_records):
+            info = self._extract_record_fields(rec)
+            item = {
+                "rec": rec,
+                "info": info,
+                "is_heldout": True,
+                "orig_idx": base_ho_idx + offset,
+                "r_eff": self._compute_obs_variance(info, r_scale=r_scale),
+                "train_innov": None,
+                "was_deferred_at_prediction": False,
+            }
+            heldout_items.append(item)
+            all_items.append(item)
+
+        first_item = train_items[0] if train_items else (heldout_items[0] if heldout_items else None)
+        if first_item is not None:
+            cand_ts = [t for t in (first_item["info"]["ts"], first_item["info"]["pred_k_ts"]) if t > 0.0]
+            first_ts: Optional[float] = min(cand_ts) if cand_ts else first_item["info"]["ts"]
+        else:
+            first_ts = None
+
+        init_ens_snapshot, init_meta = init_ensemble_fn(first_ts, init_rng)
+        init_ens_snapshot = clamp_ensemble(np.asarray(init_ens_snapshot, dtype=np.float64))
+        causal_init_mode = init_meta["causal_init_mode"]
+        init_source_ts_iso = init_meta["init_source_ts_iso"]
+        init_source_ts_epoch = init_meta["init_source_ts_epoch"]
+
+        def _make_step_rng() -> random.Random:
+            return self._make_deterministic_rng(self.seed, step_rng_tag, *rng_dims)
+
+        ensemble = init_ens_snapshot.copy()
+        step_rng = _make_step_rng()
+        cur_state_ts: Optional[float] = init_source_ts_epoch
+        cur_state_dt: Optional[datetime] = (
+            datetime.fromtimestamp(init_source_ts_epoch, tz=timezone.utc)
+            if init_source_ts_epoch is not None
+            else None
         )
+        last_assimilated_obs_ts: Optional[float] = None
+        assimilated_item_ids: set[int] = set()
+        counted_assimilated_ids: set[int] = set()
 
-        ensemble, _ = initialize_ensemble(
-            node_ids=["plot_0"],
-            n_ensemble=self.n_ensemble,
-            priors={},
-            crop_context=self.crop_context,
-            rng=init_rng,
-            scenes=[],
-            initial_posterior=init_post,
-            return_array=True,
-        )
-        ensemble = clamp_ensemble(np.asarray(ensemble, dtype=np.float64))
-
-        train_innov_by_ch: Dict[str, List[float]] = {}
-        frozen_knkf_models: Dict[str, Dict[str, float]] = {}
         prev_innov_by_ch: Dict[str, float] = {}
         recent_ndvi: List[float] = []
         experts_used: set[str] = set()
 
-        prev_event_ts: Optional[float] = None
-        prev_event_dt: Optional[datetime] = None
         propagation_steps_executed = 0
         channel_updates_executed = 0
         simultaneous_event_groups_count = 0
         total_event_groups_count = 0
         weather_days_excluded_causal = 0
+        management_events_applied = 0
 
         heldout_crps: List[float] = []
         heldout_sq_err: List[float] = []
@@ -1339,92 +1680,351 @@ class ASMAECandidateModelExecutor:
         heldout_gains: List[float] = []
         heldout_gain_13_l2: List[float] = []
         heldout_post_means_13: List[np.ndarray] = []
+        heldout_predictions: List[Dict[str, Any]] = []
+        spatial_node_obs_stds: List[float] = []
 
-        def _process_event_group(ev_group: Mapping[str, Any], *, is_heldout: bool) -> None:
-            nonlocal ensemble, prev_event_ts, prev_event_dt, heldout_cov1, heldout_cov2
-            nonlocal propagation_steps_executed, channel_updates_executed
-            nonlocal simultaneous_event_groups_count, total_event_groups_count
-            nonlocal weather_days_excluded_causal
+        # Deferred buffer & withheld observation tracking (V44-F)
+        obs_pool: List[Dict[str, Any]] = []
+        deferred_late_observations: List[Dict[str, Any]] = []
+        withheld_obs_details: Dict[str, Dict[str, Any]] = {}
+        deferred_assimilated_later_ids: set[str] = set()
 
-            recs = list(ev_group.get("records") or ())
-            if not recs:
-                return
-            total_event_groups_count += 1
-            if len(recs) > 1:
-                simultaneous_event_groups_count += 1
-
-            event_ts = float(ev_group.get("sort_ts") or 0.0)
-            event_dt: Optional[datetime] = ev_group.get("dt")
-            if event_dt is None and event_ts > 0.0:
-                event_dt = datetime.fromtimestamp(event_ts, tz=timezone.utc)
-
-            # 1. Propagate physical model ONCE per acquisition instant (NEVER fabricate dt_days=5.0)
-            if prev_event_ts is not None:
-                if event_ts > prev_event_ts and prev_event_ts > 0.0:
-                    dt_days = max(0.0, min(45.0, (event_ts - prev_event_ts) / 86400.0))
-                else:
-                    dt_days = 0.0
-                wx_start_dt = prev_event_dt
+        def _advance_ens(
+            ens_arr: np.ndarray,
+            cur_ts: Optional[float],
+            cur_dt: Optional[datetime],
+            target_ts: float,
+            target_dt: Optional[datetime],
+            *,
+            knowledge_cutoff_dt: Optional[datetime],
+            rng_obj: random.Random,
+            count_metrics: bool,
+        ) -> Tuple[np.ndarray, Optional[float], Optional[datetime], List[Tuple[str, Dict[str, Any]]]]:
+            nonlocal propagation_steps_executed, weather_days_excluded_causal, management_events_applied
+            if cur_ts is not None and target_ts > cur_ts and cur_ts > 0.0:
+                dt_days = max(0.0, min(45.0, (target_ts - cur_ts) / 86400.0))
+                wx_start_dt = cur_dt
             else:
-                if init_source_ts_epoch is not None and event_ts > init_source_ts_epoch:
-                    dt_days = max(0.0, min(45.0, (event_ts - init_source_ts_epoch) / 86400.0))
-                    wx_start_dt = datetime.fromtimestamp(init_source_ts_epoch, tz=timezone.utc)
-                else:
-                    dt_days = 0.0
-                    wx_start_dt = None
+                dt_days = 0.0
+                wx_start_dt = cur_dt
 
             wx_rows = self._weather_window_for_interval(
                 wx_start_dt,
-                event_dt,
+                target_dt,
                 max_days=15,
-                knowledge_cutoff_dt=event_dt,
+                knowledge_cutoff_dt=knowledge_cutoff_dt,
             )
-            weather_days_excluded_causal += int(self._last_weather_excluded_count)
+            if count_metrics:
+                weather_days_excluded_causal += int(self._last_weather_excluded_count)
 
+            out_ens = ens_arr
             if dt_days > 0.0:
                 mgmt_slice = self._causal_management_events_for_interval(
-                    wx_start_dt, event_dt, knowledge_cutoff_dt=event_dt
+                    wx_start_dt, target_dt, knowledge_cutoff_dt=knowledge_cutoff_dt
                 )
-                ensemble = self._propagate_coupled_ensemble(
-                    ensemble,
+                if count_metrics and track_management_events:
+                    management_events_applied += len(mgmt_slice)
+                out_ens = self._propagate_coupled_ensemble(
+                    ens_arr,
                     prev_dt=wx_start_dt,
-                    cur_dt=event_dt,
+                    cur_dt=target_dt,
                     dt_days=dt_days,
                     q_scale=q_scale,
-                    rng=step_rng,
+                    rng=rng_obj,
                     wx_rows=wx_rows,
-                    knowledge_cutoff_dt=event_dt,
+                    knowledge_cutoff_dt=knowledge_cutoff_dt,
                     management_events=mgmt_slice,
                 )
-                propagation_steps_executed += 1
+                if count_metrics:
+                    propagation_steps_executed += 1
 
-            # 2. Phase A: Score ALL simultaneous channels against the SAME pre-assimilation physical prior!
-            # Zero within-instant leakage between co-acquired channels (V42-P1-05).
-            prior_x_mat = ensemble[0].copy()  # shape (M, 13)
-            prior_x_bar = np.mean(prior_x_mat, axis=0)
-            staged_updates: List[Tuple[Dict[str, Any], float, float]] = []
+            new_ts = target_ts if target_ts > 0.0 else cur_ts
+            new_dt = target_dt if target_dt is not None else cur_dt
+            return out_ens, new_ts, new_dt, wx_rows
 
-            for rec in recs:
-                info = self._extract_record_fields(rec)
+        def _is_item_eligible_at(item: Mapping[str, Any], pred_k_ts: float) -> bool:
+            info = item["info"]
+            if is_causal_mode:
+                return float(info["avail_ts"]) <= pred_k_ts and float(info["ts"]) <= pred_k_ts
+            return float(info["ts"]) <= pred_k_ts
+
+        def _assimilate_obs_group(
+            obs_group: Mapping[str, Any],
+            *,
+            knowledge_cutoff_dt: Optional[datetime],
+            count_metrics: bool,
+        ) -> None:
+            nonlocal ensemble, cur_state_ts, cur_state_dt, last_assimilated_obs_ts
+            nonlocal channel_updates_executed
+
+            g_items = list(obs_group.get("items") or ())
+            if not g_items:
+                return
+            g_ts = float(obs_group["obs_ts"])
+            g_dt: Optional[datetime] = obs_group.get("obs_dt")
+            if g_dt is None and g_ts > 0.0:
+                g_dt = datetime.fromtimestamp(g_ts, tz=timezone.utc)
+
+            eff_k = knowledge_cutoff_dt if (is_causal_mode and knowledge_cutoff_dt is not None) else g_dt
+            ensemble, cur_state_ts, cur_state_dt, wx_rows = _advance_ens(
+                ensemble,
+                cur_state_ts,
+                cur_state_dt,
+                g_ts,
+                g_dt,
+                knowledge_cutoff_dt=eff_k,
+                rng_obj=step_rng,
+                count_metrics=count_metrics,
+            )
+
+            # Compute prior BMA baseline on pre-assimilation ensemble for prev_innov_by_ch
+            prior_ens = ensemble.copy()
+            staged: List[Tuple[Dict[str, Any], float]] = []
+            for it in g_items:
+                info = it["info"]
                 ch = info["channel"]
-                y_obs = info["y_obs"]
-
-                y_ens_prior = np.array(
-                    [self._forward_predict_channel(ch, prior_x_mat[m]) for m in range(self.n_ensemble)],
-                    dtype=np.float64,
-                )
-                y_enkf_prior_mean = float(np.mean(y_ens_prior))
-                a_y_prior = y_ens_prior - y_enkf_prior_mean
-                p_prior_obs = max(1e-8, float(np.dot(a_y_prior, a_y_prior) / max(1, self.n_ensemble - 1)))
-
+                _, y_enkf_mean, _, _, parcel_mean = eval_forward_fn(prior_ens, ch, it["rec"])
                 y_prior_bma, step_experts = self._compute_bma_prior_prediction(
                     channel=ch,
-                    x_prior_mean=prior_x_bar,
-                    y_enkf_mean=y_enkf_prior_mean,
-                    rec=rec,
+                    x_prior_mean=parcel_mean,
+                    y_enkf_mean=y_enkf_mean,
+                    rec=it["rec"],
                     bma_weights=bma_weights,
                     wx_rows=wx_rows,
                     recent_ndvi=recent_ndvi,
+                    bma_node_ids=bma_node_ids,
+                    bma_node_weights=bma_node_weights,
+                )
+                experts_used.update(step_experts)
+                if it["train_innov"] is None:
+                    it["train_innov"] = info["y_obs"] - y_prior_bma
+                staged.append((it, y_prior_bma))
+
+            for it, y_prior_bma in staged:
+                info = it["info"]
+                ch = info["channel"]
+                y_obs = info["y_obs"]
+                ensemble, k_obs_gain, k_l2, parcel_post_13 = apply_update_fn(
+                    ensemble, ch, y_obs, float(it["r_eff"]), it["rec"]
+                )
+                oidx = int(it["orig_idx"])
+                assimilated_item_ids.add(oidx)
+                if oidx not in counted_assimilated_ids:
+                    counted_assimilated_ids.add(oidx)
+                    channel_updates_executed += 1
+                    if it["was_deferred_at_prediction"]:
+                        deferred_assimilated_later_ids.add(info["obs_id"] or f"idx_{oidx}")
+                    if it["is_heldout"]:
+                        heldout_gains.append(float(k_obs_gain))
+                        heldout_gain_13_l2.append(float(k_l2))
+                        heldout_post_means_13.append(parcel_post_13.copy())
+
+                prev_innov_by_ch[ch] = y_obs - y_prior_bma
+                if ch == "ndvi":
+                    recent_ndvi.append(y_obs)
+                    if len(recent_ndvi) > 10:
+                        recent_ndvi.pop(0)
+
+            if g_ts > 0.0:
+                last_assimilated_obs_ts = (
+                    g_ts if last_assimilated_obs_ts is None else max(last_assimilated_obs_ts, g_ts)
+                )
+
+        def _sync_assimilated_state_to_cutoff(
+            pred_k_ts: float,
+            pred_k_dt: Optional[datetime],
+            exclude_indices: set[int],
+            forecast_ids_at_step: Sequence[str],
+        ) -> List[str]:
+            nonlocal ensemble, step_rng, cur_state_ts, cur_state_dt, last_assimilated_obs_ts
+            nonlocal assimilated_item_ids, deferred_late_observations
+
+            eligible_items: List[Dict[str, Any]] = []
+            withheld_here: List[str] = []
+            new_deferred_buf: List[Dict[str, Any]] = []
+
+            for it in obs_pool:
+                oidx = int(it["orig_idx"])
+                if oidx in exclude_indices:
+                    continue
+                if _is_item_eligible_at(it, pred_k_ts):
+                    eligible_items.append(it)
+                else:
+                    info = it["info"]
+                    if float(info["ts"]) <= pred_k_ts:
+                        it["was_deferred_at_prediction"] = True
+                        new_deferred_buf.append(it)
+                        w_key = info["obs_id"] or f"idx_{oidx}"
+                        withheld_here.append(w_key)
+                        entry = withheld_obs_details.setdefault(
+                            w_key,
+                            {
+                                "obs_id": info["obs_id"],
+                                "observed_at": info["observed_at"],
+                                "obs_committed_at": info["obs_committed_at"],
+                                "withheld_at_forecast_ids": [],
+                                "withheld_at_cutoffs": [],
+                            },
+                        )
+                        for fid in forecast_ids_at_step:
+                            if fid and fid not in entry["withheld_at_forecast_ids"]:
+                                entry["withheld_at_forecast_ids"].append(fid)
+                        cutoff_iso = pred_k_dt.isoformat() if pred_k_dt is not None else None
+                        if cutoff_iso and cutoff_iso not in entry["withheld_at_cutoffs"]:
+                            entry["withheld_at_cutoffs"].append(cutoff_iso)
+
+            deferred_late_observations = new_deferred_buf
+            target_ids = {int(it["orig_idx"]) for it in eligible_items}
+            if target_ids == assimilated_item_ids:
+                return withheld_here
+
+            is_superset = assimilated_item_ids.issubset(target_ids)
+            newly_added = [it for it in eligible_items if int(it["orig_idx"]) not in assimilated_item_ids]
+            min_new_obs_ts = min((float(it["info"]["ts"]) for it in newly_added), default=float("inf"))
+            out_of_order = (
+                last_assimilated_obs_ts is not None
+                and min_new_obs_ts < float(last_assimilated_obs_ts) - 60.0
+            )
+
+            if is_superset and not out_of_order:
+                for obs_g in self._group_items_for_assimilation(newly_added):
+                    _assimilate_obs_group(
+                        obs_g,
+                        knowledge_cutoff_dt=pred_k_dt,
+                        count_metrics=True,
+                    )
+            else:
+                # Out-of-order late arrival unlocked at pred_k_ts: clean causal rebuild from initial snapshot
+                ensemble = init_ens_snapshot.copy()
+                step_rng = _make_step_rng()
+                cur_state_ts = init_source_ts_epoch
+                cur_state_dt = (
+                    datetime.fromtimestamp(init_source_ts_epoch, tz=timezone.utc)
+                    if init_source_ts_epoch is not None
+                    else None
+                )
+                last_assimilated_obs_ts = None
+                assimilated_item_ids = set()
+                prev_innov_by_ch.clear()
+                recent_ndvi.clear()
+                for obs_g in self._group_items_for_assimilation(eligible_items):
+                    _assimilate_obs_group(
+                        obs_g,
+                        knowledge_cutoff_dt=pred_k_dt,
+                        count_metrics=False,
+                    )
+
+            return withheld_here
+
+        def _process_prediction_group(ev_group: Mapping[str, Any], *, is_heldout: bool) -> None:
+            nonlocal ensemble, cur_state_ts, cur_state_dt
+            nonlocal heldout_cov1, heldout_cov2, total_event_groups_count, simultaneous_event_groups_count
+
+            g_items = list(ev_group.get("items") or ())
+            if not g_items:
+                return
+            total_event_groups_count += 1
+            if len(g_items) > 1:
+                simultaneous_event_groups_count += 1
+
+            pred_k_ts = float(ev_group["pred_k_ts"])
+            pred_k_dt: Optional[datetime] = ev_group.get("pred_k_dt")
+            if pred_k_dt is None and pred_k_ts > 0.0:
+                pred_k_dt = datetime.fromtimestamp(pred_k_ts, tz=timezone.utc)
+
+            obs_ts = float(ev_group["obs_ts"])
+            obs_dt: Optional[datetime] = ev_group.get("obs_dt")
+            if obs_dt is None and obs_ts > 0.0:
+                obs_dt = datetime.fromtimestamp(obs_ts, tz=timezone.utc)
+
+            exclude_indices = {int(it["orig_idx"]) for it in g_items}
+            fids_step = [str(it["info"]["forecast_id"] or "") for it in g_items]
+            withheld_here = _sync_assimilated_state_to_cutoff(
+                pred_k_ts,
+                pred_k_dt,
+                exclude_indices,
+                fids_step,
+            )
+
+            eff_k_dt = pred_k_dt if is_causal_mode else obs_dt
+
+            # Fit KNKF strictly on train innovations causally available at pred_k_ts
+            if is_heldout and knkf_weight > 0.0:
+                eligible_train_innov: Dict[str, List[float]] = {}
+                for t_it in train_items:
+                    if _is_item_eligible_at(t_it, pred_k_ts) and t_it["train_innov"] is not None:
+                        eligible_train_innov.setdefault(t_it["info"]["channel"], []).append(
+                            float(t_it["train_innov"])
+                        )
+                frozen_knkf_models = self._fit_frozen_knkf_from_train_innovations(eligible_train_innov)
+            else:
+                frozen_knkf_models = {}
+
+            # Advance state causally and obtain prior ensemble for target valid time obs_ts
+            if obs_ts > pred_k_ts + 60.0 and pred_k_ts > 0.0:
+                # Forecast issued at pred_k_dt for future target obs_dt: keep persistent state at pred_k_dt
+                ensemble, cur_state_ts, cur_state_dt, _ = _advance_ens(
+                    ensemble,
+                    cur_state_ts,
+                    cur_state_dt,
+                    pred_k_ts,
+                    pred_k_dt,
+                    knowledge_cutoff_dt=eff_k_dt,
+                    rng_obj=step_rng,
+                    count_metrics=True,
+                )
+                fc_rng = self._make_deterministic_rng(
+                    self.seed,
+                    pass_tag,
+                    "forecast_copy",
+                    round(pred_k_ts, 3),
+                    round(obs_ts, 3),
+                    *rng_dims,
+                )
+                prior_ens, _, _, wx_rows = _advance_ens(
+                    ensemble.copy(),
+                    cur_state_ts,
+                    cur_state_dt,
+                    obs_ts,
+                    obs_dt,
+                    knowledge_cutoff_dt=eff_k_dt,
+                    rng_obj=fc_rng,
+                    count_metrics=False,
+                )
+            else:
+                ensemble, cur_state_ts, cur_state_dt, wx_rows = _advance_ens(
+                    ensemble,
+                    cur_state_ts,
+                    cur_state_dt,
+                    obs_ts,
+                    obs_dt,
+                    knowledge_cutoff_dt=eff_k_dt,
+                    rng_obj=step_rng,
+                    count_metrics=True,
+                )
+                prior_ens = ensemble.copy()
+
+            # Score all simultaneous channels against the SAME pre-assimilation prior!
+            for it in g_items:
+                info = it["info"]
+                ch = info["channel"]
+                y_obs = info["y_obs"]
+
+                _, y_enkf_prior_mean, p_prior_obs, sp_std, prior_parcel_mean = eval_forward_fn(
+                    prior_ens, ch, it["rec"]
+                )
+                spatial_node_obs_stds.append(sp_std)
+
+                y_prior_bma, step_experts = self._compute_bma_prior_prediction(
+                    channel=ch,
+                    x_prior_mean=prior_parcel_mean,
+                    y_enkf_mean=y_enkf_prior_mean,
+                    rec=it["rec"],
+                    bma_weights=bma_weights,
+                    wx_rows=wx_rows,
+                    recent_ndvi=recent_ndvi,
+                    bma_node_ids=bma_node_ids,
+                    bma_node_weights=bma_node_weights,
                 )
                 experts_used.update(step_experts)
 
@@ -1439,9 +2039,11 @@ class ASMAECandidateModelExecutor:
                 else:
                     y_prior_pred = y_prior_bma
 
-                r_eff = self._compute_obs_variance(info, r_scale=r_scale)
+                r_eff = float(it["r_eff"])
                 s_prior = max(1e-10, p_prior_obs + r_eff)
                 sigma_prior = math.sqrt(s_prior)
+
+                it["train_innov"] = y_obs - y_prior_bma
 
                 if is_heldout:
                     innov_score = y_obs - y_prior_pred
@@ -1452,72 +2054,75 @@ class ASMAECandidateModelExecutor:
                         heldout_cov1 += 1
                     if abs_z <= 2.0:
                         heldout_cov2 += 1
-                else:
-                    train_innov_by_ch.setdefault(ch, []).append(y_obs - y_prior_bma)
+                    heldout_predictions.append({
+                        "forecast_id": info["forecast_id"],
+                        "obs_id": info["obs_id"],
+                        "channel": ch,
+                        "observed_at": info["observed_at"],
+                        "obs_committed_at": info["obs_committed_at"],
+                        "issued_at": info["issued_at"],
+                        "prediction_knowledge_cutoff": pred_k_dt.isoformat() if pred_k_dt is not None else None,
+                        "y_obs": y_obs,
+                        "y_pred": float(y_prior_pred),
+                        "pred_sigma": float(sigma_prior),
+                        "deferred_obs_ids_at_prediction": list(withheld_here),
+                    })
 
-                staged_updates.append((info, y_prior_bma, r_eff))
+            for it in g_items:
+                obs_pool.append(it)
 
-            # 3. Phase B: Sequential correlated 13-state EnSRF measurement updates at dt_days = 0.0
-            for info, y_prior_bma, r_eff in staged_updates:
-                ch = info["channel"]
-                y_obs = info["y_obs"]
+        train_pred_groups = self._group_items_by_prediction_cutoff(train_items)
+        heldout_pred_groups = self._group_items_by_prediction_cutoff(heldout_items)
 
-                x_mat = ensemble[0]
-                x_bar = np.mean(x_mat, axis=0)
-                a_x = x_mat - x_bar[None, :]
-                y_ens = np.array(
-                    [self._forward_predict_channel(ch, x_mat[m]) for m in range(self.n_ensemble)],
-                    dtype=np.float64,
+        for ev_g in train_pred_groups:
+            _process_prediction_group(ev_g, is_heldout=False)
+
+        for ev_g in heldout_pred_groups:
+            _process_prediction_group(ev_g, is_heldout=True)
+
+        # Final post-prediction flush: assimilate any remaining observations once all predictions are scored
+        remaining_unassimilated = [
+            it for it in obs_pool if int(it["orig_idx"]) not in counted_assimilated_ids
+        ]
+        if remaining_unassimilated:
+            max_avail_ts = max((float(it["info"]["avail_ts"]) for it in obs_pool), default=0.0)
+            final_k_dt = (
+                datetime.fromtimestamp(max_avail_ts, tz=timezone.utc) if max_avail_ts > 0.0 else None
+            )
+            min_rem_obs_ts = min(float(it["info"]["ts"]) for it in remaining_unassimilated)
+            if last_assimilated_obs_ts is not None and min_rem_obs_ts < float(last_assimilated_obs_ts) - 60.0:
+                ensemble = init_ens_snapshot.copy()
+                step_rng = _make_step_rng()
+                cur_state_ts = init_source_ts_epoch
+                cur_state_dt = (
+                    datetime.fromtimestamp(init_source_ts_epoch, tz=timezone.utc)
+                    if init_source_ts_epoch is not None
+                    else None
                 )
-                y_enkf_mean = float(np.mean(y_ens))
-                a_y = y_ens - y_enkf_mean
-                p_obs_cur = max(1e-8, float(np.dot(a_y, a_y) / max(1, self.n_ensemble - 1)))
-                s_t = max(1e-10, p_obs_cur + r_eff)
-
-                p_xy = (a_x.T @ a_y) / float(max(1, self.n_ensemble - 1))  # shape (13,)
-                k_vec = p_xy / s_t
-                k_obs_gain = p_obs_cur / s_t
-                alpha_ensrf = 1.0 / (1.0 + math.sqrt(max(0.0, r_eff) / s_t))
-                innov_enkf = y_obs - y_enkf_mean
-
-                x_post_mean = x_bar + k_vec * innov_enkf
-                a_x_post = a_x - alpha_ensrf * np.outer(a_y, k_vec)
-                x_post = np.empty_like(ensemble)
-                x_post[0] = x_post_mean[None, :] + a_x_post
-                ensemble = clamp_ensemble(x_post)
-                channel_updates_executed += 1
-
-                if is_heldout:
-                    heldout_gains.append(float(k_obs_gain))
-                    heldout_gain_13_l2.append(float(np.linalg.norm(k_vec)))
-                    heldout_post_means_13.append(np.mean(ensemble[0], axis=0).copy())
-
-                prev_innov_by_ch[ch] = y_obs - y_prior_bma
-                if ch == "ndvi":
-                    recent_ndvi.append(y_obs)
-                    if len(recent_ndvi) > 10:
-                        recent_ndvi.pop(0)
-
-            prev_event_ts = event_ts
-            prev_event_dt = event_dt
-
-        train_event_groups = _group_records_into_acquisition_events(train_records)
-        heldout_event_groups = _group_records_into_acquisition_events(heldout_records)
-
-        # Chronological warmup over train event groups
-        for ev_g in train_event_groups:
-            _process_event_group(ev_g, is_heldout=False)
-
-        # Freeze KNKF residual models strictly on train_records innovations before held-out replay
-        frozen_knkf_models = self._fit_frozen_knkf_from_train_innovations(train_innov_by_ch)
-
-        # Strictly out-of-sample pre-assimilation evaluation on held-out event groups
-        for ev_g in heldout_event_groups:
-            _process_event_group(ev_g, is_heldout=True)
+                last_assimilated_obs_ts = None
+                assimilated_item_ids = set()
+                prev_innov_by_ch.clear()
+                recent_ndvi.clear()
+                for obs_g in self._group_items_for_assimilation(obs_pool):
+                    _assimilate_obs_group(obs_g, knowledge_cutoff_dt=final_k_dt, count_metrics=False)
+            else:
+                for obs_g in self._group_items_for_assimilation(remaining_unassimilated):
+                    _assimilate_obs_group(obs_g, knowledge_cutoff_dt=final_k_dt, count_metrics=False)
 
         n_ho = max(1, len(heldout_crps))
+        withheld_ids_sorted = sorted(withheld_obs_details.keys())
         return {
             "pass_tag": pass_tag,
+            "learning_replay_mode": self.learning_replay_mode,
+            "is_causal_forecasting_replay": is_causal_mode,
+            "bitemporal_knowledge_causality_enforced": is_causal_mode,
+            "late_arriving_observations_withheld_from_causal_predictions": len(withheld_ids_sorted),
+            "late_arriving_observation_ids_withheld": withheld_ids_sorted,
+            "late_arriving_observations_withheld_details": [
+                withheld_obs_details[k] for k in withheld_ids_sorted
+            ],
+            "deferred_late_observations_assimilated_later_count": len(deferred_assimilated_later_ids),
+            "heldout_predictions": heldout_predictions,
             "metrics": {
                 "crps": round(sum(heldout_crps) / n_ho, 6),
                 "rmse": round(math.sqrt(sum(heldout_sq_err) / n_ho), 6),
@@ -1532,12 +2137,108 @@ class ASMAECandidateModelExecutor:
             "bma_experts_used": sorted(experts_used),
             "causal_initialization_mode": causal_init_mode,
             "initialization_source_timestamp": init_source_ts_iso,
+            "frozen_checkpoint_id": init_meta.get("frozen_checkpoint_id"),
+            "frozen_checkpoint_committed_at": init_meta.get("frozen_checkpoint_committed_at"),
+            "frozen_checkpoint_manifest_hash": init_meta.get("frozen_checkpoint_manifest_hash"),
+            "observation_supported_covariance_used": bool(
+                init_meta.get("observation_supported_covariance_used", False)
+            ),
+            "init_provenance": copy.deepcopy(init_meta.get("init_provenance") or self._last_init_provenance),
             "weather_days_excluded_causal_availability": weather_days_excluded_causal,
             "propagation_steps_executed": propagation_steps_executed,
             "channel_updates_executed": channel_updates_executed,
             "simultaneous_event_groups_count": simultaneous_event_groups_count,
             "event_groups_count": total_event_groups_count,
+            "mean_spatial_node_obs_std": round(
+                sum(spatial_node_obs_stds) / max(1, len(spatial_node_obs_stds)), 6
+            ),
+            "management_events_applied": management_events_applied,
         }
+
+    def _run_coupled_pass(
+        self,
+        *,
+        train_records: Sequence[Mapping[str, Any]],
+        heldout_records: Sequence[Mapping[str, Any]],
+        params: Mapping[str, Any],
+        pass_tag: str,
+    ) -> Dict[str, Any]:
+        def _init_tier2(
+            first_ts: Optional[float], init_rng: random.Random
+        ) -> Tuple[np.ndarray, Dict[str, Any]]:
+            init_post, causal_init_mode, init_source_ts_iso, init_source_ts_epoch = (
+                self._select_strictly_prior_trajectory_init(first_ts)
+            )
+            ens, _ = initialize_ensemble(
+                node_ids=["plot_0"],
+                n_ensemble=self.n_ensemble,
+                priors={},
+                crop_context=self.crop_context,
+                rng=init_rng,
+                scenes=[],
+                initial_posterior=init_post,
+                return_array=True,
+            )
+            return clamp_ensemble(np.asarray(ens, dtype=np.float64)), {
+                "causal_init_mode": causal_init_mode,
+                "init_source_ts_iso": init_source_ts_iso,
+                "init_source_ts_epoch": init_source_ts_epoch,
+                "init_provenance": copy.deepcopy(self._last_init_provenance),
+            }
+
+        def _eval_tier2(
+            ens_arr: np.ndarray, ch: str, _rec: Mapping[str, Any]
+        ) -> Tuple[np.ndarray, float, float, float, np.ndarray]:
+            x_mat = ens_arr[0]
+            y_ens = np.array(
+                [self._forward_predict_channel(ch, x_mat[m]) for m in range(self.n_ensemble)],
+                dtype=np.float64,
+            )
+            y_mean = float(np.mean(y_ens))
+            a_y = y_ens - y_mean
+            p_obs = max(1e-8, float(np.dot(a_y, a_y) / max(1, self.n_ensemble - 1)))
+            parcel_mean = np.mean(x_mat, axis=0)
+            return y_ens, y_mean, p_obs, 0.0, parcel_mean
+
+        def _update_tier2(
+            ens_arr: np.ndarray, ch: str, y_obs: float, r_eff: float, _rec: Mapping[str, Any]
+        ) -> Tuple[np.ndarray, float, float, np.ndarray]:
+            x_mat = ens_arr[0]
+            x_bar = np.mean(x_mat, axis=0)
+            a_x = x_mat - x_bar[None, :]
+            y_ens = np.array(
+                [self._forward_predict_channel(ch, x_mat[m]) for m in range(self.n_ensemble)],
+                dtype=np.float64,
+            )
+            y_enkf_mean = float(np.mean(y_ens))
+            a_y = y_ens - y_enkf_mean
+            p_obs_cur = max(1e-8, float(np.dot(a_y, a_y) / max(1, self.n_ensemble - 1)))
+            s_t = max(1e-10, p_obs_cur + r_eff)
+            p_xy = (a_x.T @ a_y) / float(max(1, self.n_ensemble - 1))
+            k_vec = p_xy / s_t
+            k_obs_gain = p_obs_cur / s_t
+            alpha_ensrf = 1.0 / (1.0 + math.sqrt(max(0.0, r_eff) / s_t))
+            innov_enkf = y_obs - y_enkf_mean
+            x_post_mean = x_bar + k_vec * innov_enkf
+            a_x_post = a_x - alpha_ensrf * np.outer(a_y, k_vec)
+            x_post = np.empty_like(ens_arr)
+            x_post[0] = x_post_mean[None, :] + a_x_post
+            new_ens = clamp_ensemble(x_post)
+            return new_ens, float(k_obs_gain), float(np.linalg.norm(k_vec)), np.mean(new_ens[0], axis=0).copy()
+
+        return self._execute_bitemporal_replay_pass(
+            train_records=train_records,
+            heldout_records=heldout_records,
+            params=params,
+            pass_tag=pass_tag,
+            init_ensemble_fn=_init_tier2,
+            init_rng_tag="init",
+            step_rng_tag="propagate",
+            rng_dims=(self.n_ensemble,),
+            eval_forward_fn=_eval_tier2,
+            apply_update_fn=_update_tier2,
+            track_management_events=False,
+        )
 
     def __call__(
         self,
@@ -1591,18 +2292,46 @@ class ASMAECandidateModelExecutor:
         return {
             "execution_mode": self.EXECUTION_MODE,
             "learning_tier": self.LEARNING_TIER,
+            "learning_replay_mode": self.learning_replay_mode,
+            "is_causal_forecasting_replay": cand_out["is_causal_forecasting_replay"],
+            "bitemporal_knowledge_causality_enforced": cand_out["bitemporal_knowledge_causality_enforced"],
+            "late_arriving_observations_withheld_from_causal_predictions": int(
+                cand_out["late_arriving_observations_withheld_from_causal_predictions"]
+            ),
+            "heldout_predictions": list(cand_out["heldout_predictions"]),
             "baseline_eval": dict(base_out["metrics"]),
             "candidate_eval": dict(cand_out["metrics"]),
             "baseline": dict(base_out["metrics"]),
             "candidate": dict(cand_out["metrics"]),
             "kalman_replay_diagnostics": {
                 "learning_tier": self.LEARNING_TIER,
+                "learning_replay_mode": self.learning_replay_mode,
+                "is_causal_forecasting_replay": cand_out["is_causal_forecasting_replay"],
+                "bitemporal_knowledge_causality_enforced": cand_out["bitemporal_knowledge_causality_enforced"],
+                "late_arriving_observations_withheld_from_causal_predictions": int(
+                    cand_out["late_arriving_observations_withheld_from_causal_predictions"]
+                ),
+                "late_arriving_observation_ids_withheld": list(
+                    cand_out["late_arriving_observation_ids_withheld"]
+                ),
+                "late_arriving_observations_withheld_details": list(
+                    cand_out["late_arriving_observations_withheld_details"]
+                ),
+                "deferred_late_observations_assimilated_later_count": int(
+                    cand_out["deferred_late_observations_assimilated_later_count"]
+                ),
+                "heldout_predictions_baseline": list(base_out["heldout_predictions"]),
+                "heldout_predictions_candidate": list(cand_out["heldout_predictions"]),
                 "is_full_spatial_ensemble_replay": False,
+                "is_production_grid_replay": False,
+                "screening_only": True,
+                "can_qualify_production_spatial_promotion": False,
                 "n_spatial_nodes": 1,
                 "n_states": N_STATES,
                 "n_ensemble": self.n_ensemble,
                 "causal_initialization_mode": cand_out["causal_initialization_mode"],
                 "initialization_source_timestamp": cand_out["initialization_source_timestamp"],
+                "init_provenance": dict(cand_out.get("init_provenance") or {}),
                 "weather_days_excluded_causal_availability": max(
                     int(base_out["weather_days_excluded_causal_availability"]),
                     int(cand_out["weather_days_excluded_causal_availability"]),
@@ -1625,21 +2354,23 @@ class ASMAECandidateModelExecutor:
 
 
 class ASMAESpatialCandidateModelExecutor(ASMAECandidateModelExecutor):
-    """Tier-3 full multi-node spatial ASMAE 13-state EnKF + KNKF + BMA replay executor (V4.3-D).
+    """Tier-3 intermediate multi-node spatial screening executor (V4.3-D / V4.4).
 
-    Executes the coupled 13-state physical ensemble across a genuine multi-node spatial
+    Executes the coupled 13-state physical ensemble across a multi-node spatial
     parcel sub-grid (``n_spatial_nodes >= 4``, default ``2x2 = 4`` or derived from
-    ``canonical_grid`` / ``polygon_geojson``), incorporating:
-      - deterministic spatial heterogeneity across microzone cells,
-      - causal weather forcing & management events via ``_forecast_step_array``,
-      - per-node forward observation operator + spatially weighted mean & spatial variance,
-      - multi-node BMA physics specialist weighting and frozen train-fitted KNKF gain,
-      - strictly prior causal initialization (V42-P1-04) and zero-elapsed-time
-        simultaneous multi-channel assimilation (V42-P1-05).
+    ``canonical_grid`` / ``polygon_geojson``) for fast multi-node spatial screening.
+    Because it uses a coarse screening sub-grid with synthetic microzone offsets,
+    ``is_production_grid_replay = False``, ``screening_only = True``, and
+    ``can_qualify_production_spatial_promotion = False``.
+    For production spatial promotion qualification (Tier 4), use
+    ``ASMAEProductionGridCandidateModelExecutor``.
     """
 
     EXECUTION_MODE = "TIER3_FULL_SPATIAL_ASMAE_ENKF_KNKF_BMA_REPLAY"
     LEARNING_TIER = 3
+    is_production_grid_replay = False
+    screening_only = True
+    can_qualify_production_spatial_promotion = False
 
     def __init__(
         self,
@@ -1655,6 +2386,7 @@ class ASMAESpatialCandidateModelExecutor(ASMAECandidateModelExecutor):
         n_zone_cols: int = 2,
         n_ensemble: int = 12,
         seed: str = "asmae_tier3_spatial_executor_v4_3",
+        learning_replay_mode: str = LEARNING_MODE_CAUSAL_FORECASTING_REPLAY,
     ) -> None:
         super().__init__(
             trajectory=trajectory,
@@ -1664,6 +2396,7 @@ class ASMAESpatialCandidateModelExecutor(ASMAECandidateModelExecutor):
             management_events=management_events,
             n_ensemble=n_ensemble,
             seed=seed,
+            learning_replay_mode=learning_replay_mode,
         )
         self.polygon_geojson: Optional[Dict[str, Any]] = (
             dict(polygon_geojson) if isinstance(polygon_geojson, Mapping) else None
@@ -1789,60 +2522,35 @@ class ASMAESpatialCandidateModelExecutor(ASMAECandidateModelExecutor):
         params: Mapping[str, Any],
         pass_tag: str,
     ) -> Dict[str, Any]:
-        q_scale = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, float(params.get("q_scale", 1.0))))
-        r_scale = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, float(params.get("r_scale", 1.0))))
-        bma_weights = dict(params.get("bma_weights") or {})
-        knkf_weight = max(_KNKF_MIN_WEIGHT, min(_KNKF_MAX_WEIGHT, float(params.get("knkf_blend_weight", 0.0))))
-
         n_nodes = len(self.node_ids)
-        init_rng = self._make_deterministic_rng(self.seed, "spatial_init", n_nodes, self.n_ensemble)
-        hetero_rng = self._make_deterministic_rng(self.seed, "spatial_hetero", n_nodes, self.n_ensemble)
-        step_rng = self._make_deterministic_rng(self.seed, "spatial_propagate", n_nodes, self.n_ensemble)
 
-        first_rec = train_records[0] if train_records else (heldout_records[0] if heldout_records else None)
-        first_ts = self._extract_record_fields(first_rec)["ts"] if first_rec is not None else None
-        init_post, causal_init_mode, init_source_ts_iso, init_source_ts_epoch = (
-            self._select_strictly_prior_trajectory_init(first_ts)
-        )
-
-        ensemble, _ = initialize_ensemble(
-            node_ids=self.node_ids,
-            n_ensemble=self.n_ensemble,
-            priors={},
-            crop_context=self.crop_context,
-            rng=init_rng,
-            scenes=[],
-            initial_posterior=init_post,
-            return_array=True,
-        )
-        ensemble = self._apply_spatial_heterogeneity(
-            clamp_ensemble(np.asarray(ensemble, dtype=np.float64)),
-            hetero_rng,
-        )
-
-        train_innov_by_ch: Dict[str, List[float]] = {}
-        frozen_knkf_models: Dict[str, Dict[str, float]] = {}
-        prev_innov_by_ch: Dict[str, float] = {}
-        recent_ndvi: List[float] = []
-        experts_used: set[str] = set()
-
-        prev_event_ts: Optional[float] = None
-        prev_event_dt: Optional[datetime] = None
-        propagation_steps_executed = 0
-        channel_updates_executed = 0
-        simultaneous_event_groups_count = 0
-        total_event_groups_count = 0
-        weather_days_excluded_causal = 0
-        management_events_applied = 0
-
-        heldout_crps: List[float] = []
-        heldout_sq_err: List[float] = []
-        heldout_cov1 = 0
-        heldout_cov2 = 0
-        heldout_gains: List[float] = []
-        heldout_gain_13_l2: List[float] = []
-        heldout_post_means_13: List[np.ndarray] = []
-        spatial_node_obs_stds: List[float] = []
+        def _init_tier3(
+            first_ts: Optional[float], init_rng: random.Random
+        ) -> Tuple[np.ndarray, Dict[str, Any]]:
+            hetero_rng = self._make_deterministic_rng(self.seed, "spatial_hetero", n_nodes, self.n_ensemble)
+            init_post, causal_init_mode, init_source_ts_iso, init_source_ts_epoch = (
+                self._select_strictly_prior_trajectory_init(first_ts)
+            )
+            ens, _ = initialize_ensemble(
+                node_ids=self.node_ids,
+                n_ensemble=self.n_ensemble,
+                priors={},
+                crop_context=self.crop_context,
+                rng=init_rng,
+                scenes=[],
+                initial_posterior=init_post,
+                return_array=True,
+            )
+            ens = self._apply_spatial_heterogeneity(
+                clamp_ensemble(np.asarray(ens, dtype=np.float64)),
+                hetero_rng,
+            )
+            return ens, {
+                "causal_init_mode": causal_init_mode,
+                "init_source_ts_iso": init_source_ts_iso,
+                "init_source_ts_epoch": init_source_ts_epoch,
+                "init_provenance": copy.deepcopy(self._last_init_provenance),
+            }
 
         def _evaluate_spatial_forward(
             ens_arr: np.ndarray, ch: str
@@ -1861,202 +2569,58 @@ class ASMAESpatialCandidateModelExecutor(ASMAECandidateModelExecutor):
             p_total_obs = max(1e-8, p_ens_var + 0.25 * spatial_var)
             return y_ens, y_mean, p_total_obs, math.sqrt(max(0.0, spatial_var))
 
-        def _process_event_group(ev_group: Mapping[str, Any], *, is_heldout: bool) -> None:
-            nonlocal ensemble, prev_event_ts, prev_event_dt, heldout_cov1, heldout_cov2
-            nonlocal propagation_steps_executed, channel_updates_executed
-            nonlocal simultaneous_event_groups_count, total_event_groups_count
-            nonlocal weather_days_excluded_causal, management_events_applied
+        def _eval_tier3(
+            ens_arr: np.ndarray, ch: str, _rec: Mapping[str, Any]
+        ) -> Tuple[np.ndarray, float, float, float, np.ndarray]:
+            y_ens, y_mean, p_total_obs, sp_std = _evaluate_spatial_forward(ens_arr, ch)
+            node_means = np.mean(ens_arr, axis=1)
+            parcel_mean = np.tensordot(self.node_weights, node_means, axes=([0], [0]))
+            return y_ens, y_mean, p_total_obs, sp_std, parcel_mean
 
-            recs = list(ev_group.get("records") or ())
-            if not recs:
-                return
-            total_event_groups_count += 1
-            if len(recs) > 1:
-                simultaneous_event_groups_count += 1
+        def _update_tier3(
+            ens_arr: np.ndarray, ch: str, y_obs: float, r_eff: float, _rec: Mapping[str, Any]
+        ) -> Tuple[np.ndarray, float, float, np.ndarray]:
+            y_ens, y_enkf_mean, p_obs_cur, _ = _evaluate_spatial_forward(ens_arr, ch)
+            a_y = y_ens - y_enkf_mean
+            s_t = max(1e-10, p_obs_cur + r_eff)
+            k_obs_gain = p_obs_cur / s_t
+            alpha_ensrf = 1.0 / (1.0 + math.sqrt(max(0.0, r_eff) / s_t))
+            innov_enkf = y_obs - y_enkf_mean
 
-            event_ts = float(ev_group.get("sort_ts") or 0.0)
-            event_dt: Optional[datetime] = ev_group.get("dt")
-            if event_dt is None and event_ts > 0.0:
-                event_dt = datetime.fromtimestamp(event_ts, tz=timezone.utc)
+            x_post = np.empty_like(ens_arr)
+            node_k_l2s: List[float] = []
+            for n_idx in range(n_nodes):
+                x_mat_n = ens_arr[n_idx]
+                x_bar_n = np.mean(x_mat_n, axis=0)
+                a_x_n = x_mat_n - x_bar_n[None, :]
+                p_xy_n = (a_x_n.T @ a_y) / float(max(1, self.n_ensemble - 1))
+                k_vec_n = p_xy_n / s_t
+                x_post_mean_n = x_bar_n + k_vec_n * innov_enkf
+                a_x_post_n = a_x_n - alpha_ensrf * np.outer(a_y, k_vec_n)
+                x_post[n_idx] = x_post_mean_n[None, :] + a_x_post_n
+                node_k_l2s.append(float(np.linalg.norm(k_vec_n)))
 
-            if prev_event_ts is not None:
-                if event_ts > prev_event_ts and prev_event_ts > 0.0:
-                    dt_days = max(0.0, min(45.0, (event_ts - prev_event_ts) / 86400.0))
-                else:
-                    dt_days = 0.0
-                wx_start_dt = prev_event_dt
-            else:
-                if init_source_ts_epoch is not None and event_ts > init_source_ts_epoch:
-                    dt_days = max(0.0, min(45.0, (event_ts - init_source_ts_epoch) / 86400.0))
-                    wx_start_dt = datetime.fromtimestamp(init_source_ts_epoch, tz=timezone.utc)
-                else:
-                    dt_days = 0.0
-                    wx_start_dt = None
+            new_ens = clamp_ensemble(x_post)
+            post_node_means = np.mean(new_ens, axis=1)
+            parcel_post_13 = np.tensordot(self.node_weights, post_node_means, axes=([0], [0]))
+            mean_k_l2 = float(sum(node_k_l2s) / max(1, len(node_k_l2s)))
+            return new_ens, float(k_obs_gain), mean_k_l2, parcel_post_13.copy()
 
-            wx_rows = self._weather_window_for_interval(
-                wx_start_dt,
-                event_dt,
-                max_days=15,
-                knowledge_cutoff_dt=event_dt,
-            )
-            weather_days_excluded_causal += int(self._last_weather_excluded_count)
-
-            if dt_days > 0.0:
-                mgmt_slice = self._causal_management_events_for_interval(
-                    wx_start_dt, event_dt, knowledge_cutoff_dt=event_dt
-                )
-                management_events_applied += len(mgmt_slice)
-                ensemble = self._propagate_coupled_ensemble(
-                    ensemble,
-                    prev_dt=wx_start_dt,
-                    cur_dt=event_dt,
-                    dt_days=dt_days,
-                    q_scale=q_scale,
-                    rng=step_rng,
-                    wx_rows=wx_rows,
-                    knowledge_cutoff_dt=event_dt,
-                    management_events=mgmt_slice,
-                )
-                propagation_steps_executed += 1
-
-            # Phase A: Pre-assimilation scoring of ALL simultaneous channels against the SAME spatial prior!
-            prior_ens = ensemble.copy()
-            prior_node_means = np.mean(prior_ens, axis=1)  # shape (N_nodes, 13)
-            prior_parcel_mean = np.tensordot(self.node_weights, prior_node_means, axes=([0], [0]))  # shape (13,)
-            staged_updates: List[Tuple[Dict[str, Any], float, float]] = []
-
-            for rec in recs:
-                info = self._extract_record_fields(rec)
-                ch = info["channel"]
-                y_obs = info["y_obs"]
-
-                _, y_enkf_prior_mean, p_prior_obs, sp_std = _evaluate_spatial_forward(prior_ens, ch)
-                spatial_node_obs_stds.append(sp_std)
-
-                y_prior_bma, step_experts = self._compute_bma_prior_prediction(
-                    channel=ch,
-                    x_prior_mean=prior_parcel_mean,
-                    y_enkf_mean=y_enkf_prior_mean,
-                    rec=rec,
-                    bma_weights=bma_weights,
-                    wx_rows=wx_rows,
-                    recent_ndvi=recent_ndvi,
-                    bma_node_ids=self.node_ids,
-                    bma_node_weights=self.node_weights,
-                )
-                experts_used.update(step_experts)
-
-                if is_heldout and knkf_weight > 0.0:
-                    km = frozen_knkf_models.get(ch) or {}
-                    bias_c = float(km.get("bias", 0.0))
-                    phi_c = float(km.get("phi", 0.0))
-                    mean_e_c = float(km.get("mean_e", 0.0))
-                    prev_e = float(prev_innov_by_ch.get(ch, mean_e_c))
-                    knkf_rhat = bias_c + phi_c * (prev_e - mean_e_c)
-                    y_prior_pred = y_prior_bma + knkf_weight * knkf_rhat
-                else:
-                    y_prior_pred = y_prior_bma
-
-                r_eff = self._compute_obs_variance(info, r_scale=r_scale)
-                s_prior = max(1e-10, p_prior_obs + r_eff)
-                sigma_prior = math.sqrt(s_prior)
-
-                if is_heldout:
-                    innov_score = y_obs - y_prior_pred
-                    heldout_crps.append(_gaussian_crps(y_obs, y_prior_pred, sigma_prior))
-                    heldout_sq_err.append(innov_score * innov_score)
-                    abs_z = abs(innov_score) / sigma_prior
-                    if abs_z <= 1.0:
-                        heldout_cov1 += 1
-                    if abs_z <= 2.0:
-                        heldout_cov2 += 1
-                else:
-                    train_innov_by_ch.setdefault(ch, []).append(y_obs - y_prior_bma)
-
-                staged_updates.append((info, y_prior_bma, r_eff))
-
-            # Phase B: Sequential correlated multi-node EnSRF updates across all N_nodes x 13 states at dt_days=0.0
-            for info, y_prior_bma, r_eff in staged_updates:
-                ch = info["channel"]
-                y_obs = info["y_obs"]
-
-                y_ens, y_enkf_mean, p_obs_cur, _ = _evaluate_spatial_forward(ensemble, ch)
-                a_y = y_ens - y_enkf_mean
-                s_t = max(1e-10, p_obs_cur + r_eff)
-                k_obs_gain = p_obs_cur / s_t
-                alpha_ensrf = 1.0 / (1.0 + math.sqrt(max(0.0, r_eff) / s_t))
-                innov_enkf = y_obs - y_enkf_mean
-
-                x_post = np.empty_like(ensemble)
-                node_k_l2s: List[float] = []
-                for n_idx in range(n_nodes):
-                    x_mat_n = ensemble[n_idx]  # (M, 13)
-                    x_bar_n = np.mean(x_mat_n, axis=0)
-                    a_x_n = x_mat_n - x_bar_n[None, :]
-                    p_xy_n = (a_x_n.T @ a_y) / float(max(1, self.n_ensemble - 1))
-                    k_vec_n = p_xy_n / s_t
-                    x_post_mean_n = x_bar_n + k_vec_n * innov_enkf
-                    a_x_post_n = a_x_n - alpha_ensrf * np.outer(a_y, k_vec_n)
-                    x_post[n_idx] = x_post_mean_n[None, :] + a_x_post_n
-                    node_k_l2s.append(float(np.linalg.norm(k_vec_n)))
-
-                ensemble = clamp_ensemble(x_post)
-                channel_updates_executed += 1
-
-                if is_heldout:
-                    heldout_gains.append(float(k_obs_gain))
-                    heldout_gain_13_l2.append(float(sum(node_k_l2s) / max(1, len(node_k_l2s))))
-                    post_node_means = np.mean(ensemble, axis=1)
-                    parcel_post_13 = np.tensordot(self.node_weights, post_node_means, axes=([0], [0]))
-                    heldout_post_means_13.append(parcel_post_13.copy())
-
-                prev_innov_by_ch[ch] = y_obs - y_prior_bma
-                if ch == "ndvi":
-                    recent_ndvi.append(y_obs)
-                    if len(recent_ndvi) > 10:
-                        recent_ndvi.pop(0)
-
-            prev_event_ts = event_ts
-            prev_event_dt = event_dt
-
-        train_event_groups = _group_records_into_acquisition_events(train_records)
-        heldout_event_groups = _group_records_into_acquisition_events(heldout_records)
-
-        for ev_g in train_event_groups:
-            _process_event_group(ev_g, is_heldout=False)
-
-        frozen_knkf_models = self._fit_frozen_knkf_from_train_innovations(train_innov_by_ch)
-
-        for ev_g in heldout_event_groups:
-            _process_event_group(ev_g, is_heldout=True)
-
-        n_ho = max(1, len(heldout_crps))
-        return {
-            "pass_tag": pass_tag,
-            "metrics": {
-                "crps": round(sum(heldout_crps) / n_ho, 6),
-                "rmse": round(math.sqrt(sum(heldout_sq_err) / n_ho), 6),
-                "coverage_1sigma": round(heldout_cov1 / n_ho, 4),
-                "coverage_2sigma": round(heldout_cov2 / n_ho, 4),
-            },
-            "mean_kalman_gain": round(sum(heldout_gains) / max(1, len(heldout_gains)), 6),
-            "mean_kalman_gain_13state_l2": round(
-                sum(heldout_gain_13_l2) / max(1, len(heldout_gain_13_l2)), 6
-            ),
-            "heldout_post_means_13": heldout_post_means_13,
-            "bma_experts_used": sorted(experts_used),
-            "causal_initialization_mode": causal_init_mode,
-            "initialization_source_timestamp": init_source_ts_iso,
-            "weather_days_excluded_causal_availability": weather_days_excluded_causal,
-            "propagation_steps_executed": propagation_steps_executed,
-            "channel_updates_executed": channel_updates_executed,
-            "simultaneous_event_groups_count": simultaneous_event_groups_count,
-            "event_groups_count": total_event_groups_count,
-            "mean_spatial_node_obs_std": round(
-                sum(spatial_node_obs_stds) / max(1, len(spatial_node_obs_stds)), 6
-            ),
-            "management_events_applied": management_events_applied,
-        }
+        return self._execute_bitemporal_replay_pass(
+            train_records=train_records,
+            heldout_records=heldout_records,
+            params=params,
+            pass_tag=pass_tag,
+            init_ensemble_fn=_init_tier3,
+            init_rng_tag="spatial_init",
+            step_rng_tag="spatial_propagate",
+            rng_dims=(n_nodes, self.n_ensemble),
+            eval_forward_fn=_eval_tier3,
+            apply_update_fn=_update_tier3,
+            bma_node_ids=self.node_ids,
+            bma_node_weights=self.node_weights,
+            track_management_events=True,
+        )
 
     def __call__(
         self,
@@ -2110,13 +2674,40 @@ class ASMAESpatialCandidateModelExecutor(ASMAECandidateModelExecutor):
         return {
             "execution_mode": self.EXECUTION_MODE,
             "learning_tier": self.LEARNING_TIER,
+            "learning_replay_mode": self.learning_replay_mode,
+            "is_causal_forecasting_replay": cand_out["is_causal_forecasting_replay"],
+            "bitemporal_knowledge_causality_enforced": cand_out["bitemporal_knowledge_causality_enforced"],
+            "late_arriving_observations_withheld_from_causal_predictions": int(
+                cand_out["late_arriving_observations_withheld_from_causal_predictions"]
+            ),
+            "heldout_predictions": list(cand_out["heldout_predictions"]),
             "baseline_eval": dict(base_out["metrics"]),
             "candidate_eval": dict(cand_out["metrics"]),
             "baseline": dict(base_out["metrics"]),
             "candidate": dict(cand_out["metrics"]),
             "kalman_replay_diagnostics": {
                 "learning_tier": self.LEARNING_TIER,
+                "learning_replay_mode": self.learning_replay_mode,
+                "is_causal_forecasting_replay": cand_out["is_causal_forecasting_replay"],
+                "bitemporal_knowledge_causality_enforced": cand_out["bitemporal_knowledge_causality_enforced"],
+                "late_arriving_observations_withheld_from_causal_predictions": int(
+                    cand_out["late_arriving_observations_withheld_from_causal_predictions"]
+                ),
+                "late_arriving_observation_ids_withheld": list(
+                    cand_out["late_arriving_observation_ids_withheld"]
+                ),
+                "late_arriving_observations_withheld_details": list(
+                    cand_out["late_arriving_observations_withheld_details"]
+                ),
+                "deferred_late_observations_assimilated_later_count": int(
+                    cand_out["deferred_late_observations_assimilated_later_count"]
+                ),
+                "heldout_predictions_baseline": list(base_out["heldout_predictions"]),
+                "heldout_predictions_candidate": list(cand_out["heldout_predictions"]),
                 "is_full_spatial_ensemble_replay": True,
+                "is_production_grid_replay": False,
+                "screening_only": True,
+                "can_qualify_production_spatial_promotion": False,
                 "n_spatial_nodes": len(self.node_ids),
                 "spatial_node_ids": list(self.node_ids),
                 "spatial_grid_shape": [self.n_zone_rows, self.n_zone_cols],
@@ -2126,6 +2717,7 @@ class ASMAESpatialCandidateModelExecutor(ASMAECandidateModelExecutor):
                 "n_ensemble": self.n_ensemble,
                 "causal_initialization_mode": cand_out["causal_initialization_mode"],
                 "initialization_source_timestamp": cand_out["initialization_source_timestamp"],
+                "init_provenance": dict(cand_out.get("init_provenance") or {}),
                 "weather_days_excluded_causal_availability": max(
                     int(base_out["weather_days_excluded_causal_availability"]),
                     int(cand_out["weather_days_excluded_causal_availability"]),
@@ -2145,6 +2737,924 @@ class ASMAESpatialCandidateModelExecutor(ASMAECandidateModelExecutor):
                 "knkf_blend_weight_applied": knkf_applied,
             },
         }
+
+
+_SPATIALLY_SUPPORTED_STATE_NAMES: Tuple[str, ...] = (
+    "vigor",
+    "lai",
+    "chlorophyll",
+    "canopy_water",
+    "root_zone_water",
+    "surface_wetness_event",
+    "structure",
+    "bare_soil_fraction",
+    "phenology_progress",
+    "stress_memory",
+)
+_STATE_INDEX_BY_NAME: Dict[str, int] = {name: idx for idx, name in enumerate(STATE_NAMES)}
+
+
+def _build_canonical_grid_from_polygon(polygon_geojson: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    from .historical_state_reconstructor import build_canonical_parcel_grid
+
+    return build_canonical_parcel_grid(dict(polygon_geojson))
+
+
+def _vectorized_forward_predict_channel(channel: str, state_arr: np.ndarray) -> np.ndarray:
+    """Vectorized physical observation operator h_ch(X) over shape (..., 13)."""
+    ch = str(channel or "ndvi").strip().lower()
+    if ch == "ndvi":
+        lai_norm = np.minimum(state_arr[..., IDX_LAI] / 5.0, 1.0)
+        val = 0.7 * state_arr[..., IDX_VIGOR] + 0.2 * lai_norm - 0.3 * state_arr[..., IDX_BARE_SOIL] + 0.1
+        return np.clip(val, -1.0, 1.0)
+    if ch == "evi":
+        lai_norm = np.minimum(state_arr[..., IDX_LAI] / 6.0, 1.0)
+        val = 0.35 * state_arr[..., IDX_VIGOR] + 0.15 * lai_norm - 0.20 * state_arr[..., IDX_BARE_SOIL] + 0.05
+        return np.clip(val, -1.0, 1.0)
+    if ch == "ndre":
+        chl_norm = np.minimum(state_arr[..., IDX_CHLOROPHYLL] / 60.0, 1.0)
+        lai_norm = np.minimum(state_arr[..., IDX_LAI] / 5.0, 1.0)
+        val = 0.30 * chl_norm + 0.15 * lai_norm - 0.15 * state_arr[..., IDX_BARE_SOIL] + 0.05
+        return np.clip(val, -1.0, 1.0)
+    if ch == "ndmi":
+        lai_norm = np.minimum(state_arr[..., IDX_LAI] / 5.0, 1.0)
+        val = 0.6 * state_arr[..., IDX_CANOPY_WATER] + 0.2 * lai_norm + 0.05
+        return np.clip(val, -1.0, 1.0)
+    if ch == "ndwi":
+        val = (
+            -0.65 * state_arr[..., IDX_VIGOR]
+            - 0.20 * state_arr[..., IDX_BARE_SOIL]
+            + 0.6 * state_arr[..., IDX_SURFACE_WETNESS]
+            - 0.05
+        )
+        return np.clip(val, -1.0, 1.0)
+    if ch == "bsi":
+        return np.clip(0.6 * state_arr[..., IDX_BARE_SOIL] - 0.3 * state_arr[..., IDX_VIGOR], -1.0, 1.0)
+    if ch == "ndsi":
+        val = (
+            0.55 * state_arr[..., IDX_SALINITY]
+            + 0.35 * state_arr[..., IDX_BARE_SOIL]
+            - 0.20 * state_arr[..., IDX_VIGOR]
+        )
+        return np.clip(val, -1.0, 1.0)
+    if ch == "cwsi":
+        ndvi = _vectorized_forward_predict_channel("ndvi", state_arr)
+        ndmi = _vectorized_forward_predict_channel("ndmi", state_arr)
+        return np.clip(1.0 - (ndmi + 0.2) / np.maximum(ndvi, 0.05), 0.0, 1.0)
+    if ch == "phenology_index":
+        pheno_c = np.clip(state_arr[..., IDX_PHENOLOGY], 0.0, 1.0)
+        pheno_sig = 0.25 * pheno_c + 0.15 * np.sin(math.pi * pheno_c)
+        chl_norm = np.minimum(state_arr[..., IDX_CHLOROPHYLL] / 60.0, 1.0)
+        lai_norm = np.minimum(state_arr[..., IDX_LAI] / 5.0, 1.0)
+        ndre_base = 0.30 * chl_norm + 0.15 * lai_norm - 0.15 * state_arr[..., IDX_BARE_SOIL] + 0.05
+        return np.clip(0.60 * ndre_base + 0.40 * (pheno_sig + 0.05), -1.0, 1.0)
+    if ch == "stress_memory_index":
+        return np.clip(0.65 * state_arr[..., IDX_STRESS_MEMORY] + 0.35 * state_arr[..., IDX_SALINITY], 0.0, 1.0)
+    if ch == "biotic_anomaly":
+        return np.clip(0.75 * state_arr[..., IDX_BIOTIC] - 0.25 * state_arr[..., IDX_VIGOR], 0.0, 1.0)
+    if ch == "sar_vv":
+        val = (
+            0.35 * state_arr[..., IDX_STRUCTURE]
+            + 0.25 * state_arr[..., IDX_SURFACE_WETNESS]
+            + 0.2 * state_arr[..., IDX_ROOT_ZONE_WATER]
+            + 0.1 * state_arr[..., IDX_BARE_SOIL]
+            + 0.05
+        )
+        return np.clip(val, 0.0, 1.0)
+    if ch == "sar_vh":
+        return np.clip(0.6 * state_arr[..., IDX_STRUCTURE] + 0.2 * state_arr[..., IDX_SURFACE_WETNESS] + 0.1, 0.0, 1.0)
+    if ch == "sar_ratio":
+        return np.clip(0.65 * state_arr[..., IDX_STRUCTURE] + 0.10 * state_arr[..., IDX_SURFACE_WETNESS] + 0.05, 0.0, 1.0)
+    if ch == "delta_sar":
+        return np.clip(0.5 * state_arr[..., IDX_SURFACE_WETNESS] + 0.3 * state_arr[..., IDX_BARE_SOIL], 0.0, 1.0)
+    if "water" in ch or "ndmi" in ch or "moisture" in ch:
+        return np.asarray(state_arr[..., IDX_CANOPY_WATER], dtype=np.float64)
+    return np.asarray(state_arr[..., IDX_VIGOR], dtype=np.float64)
+
+
+class ASMAEProductionGridCandidateModelExecutor(ASMAESpatialCandidateModelExecutor):
+    """Tier-4 adaptive production parcel-grid ASMAE 13-state EnKF + KNKF + BMA replay executor (V4.4-E).
+
+    Operates directly over all observation-supported interior cells of the parcel's
+    real canonical grid (``inside_mask``), initializes strictly from affirmatively
+    provenanced prior frozen historical spatial checkpoints (or explicitly
+    uninformative uniform physical prior with zero ``rng.gauss`` synthetic spatial
+    heterogeneity), applies per-channel native-resolution support masks in ``H(x)``,
+    causal weather forcing, and zero-``dt`` simultaneous multi-channel assimilation
+    across vectorized ``(n_cells, n_ensemble, 13)`` arrays.
+    """
+
+    EXECUTION_MODE = "TIER4_PRODUCTION_PARCEL_GRID_ASMAE_ENKF_KNKF_BMA_REPLAY"
+    LEARNING_TIER = 4
+    is_production_grid_replay = True
+    screening_only = False
+    can_qualify_production_spatial_promotion = True
+    synthetic_heterogeneity_used = False
+
+    def __init__(
+        self,
+        *,
+        canonical_grid: Optional[Mapping[str, Any]] = None,
+        frozen_checkpoints: Optional[Sequence[Any]] = None,
+        polygon_geojson: Optional[Mapping[str, Any]] = None,
+        trajectory: Optional[Sequence[Mapping[str, Any]]] = None,
+        daily_weather: Optional[Mapping[str, Mapping[str, Any]]] = None,
+        crop_context: Optional[Mapping[str, Any]] = None,
+        soil_context: Optional[Mapping[str, Any]] = None,
+        management_events: Optional[Sequence[Any]] = None,
+        native_support_masks: Optional[Mapping[str, Any]] = None,
+        n_ensemble: int = 12,
+        max_active_cells: int = 4096,
+        seed: str = "asmae_tier4_production_grid_executor_v4_4",
+        learning_replay_mode: str = LEARNING_MODE_CAUSAL_FORECASTING_REPLAY,
+    ) -> None:
+        self.polygon_geojson: Optional[Dict[str, Any]] = (
+            dict(polygon_geojson) if isinstance(polygon_geojson, Mapping) else None
+        )
+        eff_grid: Optional[Dict[str, Any]] = (
+            dict(canonical_grid) if isinstance(canonical_grid, Mapping) else None
+        )
+        if eff_grid is None and self.polygon_geojson is not None:
+            eff_grid = _build_canonical_grid_from_polygon(self.polygon_geojson)
+        elif eff_grid is not None and eff_grid.get("inside_mask") is None and self.polygon_geojson is not None:
+            built_grid = _build_canonical_grid_from_polygon(self.polygon_geojson)
+            if built_grid is not None:
+                merged_grid = dict(built_grid)
+                merged_grid.update({k: v for k, v in eff_grid.items() if v is not None})
+                eff_grid = merged_grid
+
+        if eff_grid is None:
+            raise ValueError(
+                "ASMAEProductionGridCandidateModelExecutor requires canonical_grid or polygon_geojson"
+            )
+
+        height = int(eff_grid.get("height") or 0)
+        width = int(eff_grid.get("width") or 0)
+        raw_mask = eff_grid.get("inside_mask")
+        if raw_mask is not None:
+            inside_mask = np.asarray(raw_mask, dtype=bool)
+            if inside_mask.ndim != 2:
+                raise ValueError("canonical_grid.inside_mask must be a 2D boolean array")
+            height, width = int(inside_mask.shape[0]), int(inside_mask.shape[1])
+        elif height > 0 and width > 0:
+            inside_mask = np.ones((height, width), dtype=bool)
+        else:
+            raise ValueError("canonical_grid must provide valid height, width, and inside_mask")
+
+        active_rc = np.argwhere(inside_mask)
+        total_interior = int(active_rc.shape[0])
+        if total_interior <= 0:
+            raise ValueError("canonical_grid inside_mask contains zero active interior cells")
+
+        # Preserve full active interior geometry directly when <= max_active_cells;
+        # deterministically sub-block conserve area only for very large grids.
+        cap = max(64, int(max_active_cells))
+        if total_interior <= cap:
+            self.active_rc: np.ndarray = active_rc.astype(np.int64)
+            self._cell_map_2d: np.ndarray = np.full((height, width), -1, dtype=np.int64)
+            self._cell_map_2d[self.active_rc[:, 0], self.active_rc[:, 1]] = np.arange(
+                total_interior, dtype=np.int64
+            )
+            self._subblock_stride: int = 1
+            self.modeled_spatial_cells: int = total_interior
+            cell_counts = np.ones(total_interior, dtype=np.float64)
+            node_ids = [f"cell_{int(r)}_{int(c)}" for r, c in self.active_rc]
+        else:
+            stride = max(2, int(math.ceil(math.sqrt(float(total_interior) / float(cap)))))
+            self._subblock_stride = stride
+            block_keys = np.stack([active_rc[:, 0] // stride, active_rc[:, 1] // stride], axis=1)
+            uniq_blocks, inverse_idx, counts = np.unique(
+                block_keys, axis=0, return_inverse=True, return_counts=True
+            )
+            n_blocks = int(uniq_blocks.shape[0])
+            self.modeled_spatial_cells = n_blocks
+            self.active_rc = np.stack(
+                [
+                    np.minimum(height - 1, uniq_blocks[:, 0] * stride + stride // 2),
+                    np.minimum(width - 1, uniq_blocks[:, 1] * stride + stride // 2),
+                ],
+                axis=1,
+            ).astype(np.int64)
+            self._cell_map_2d = np.full((height, width), -1, dtype=np.int64)
+            self._cell_map_2d[active_rc[:, 0], active_rc[:, 1]] = inverse_idx
+            cell_counts = counts.astype(np.float64)
+            node_ids = [f"block_{int(br)}_{int(bc)}" for br, bc in uniq_blocks]
+
+        # Initialize Tier-2 base (skipping Tier-3 coarse sub-grid overrides cleanly)
+        ASMAECandidateModelExecutor.__init__(
+            self,
+            trajectory=trajectory,
+            daily_weather=daily_weather,
+            crop_context=crop_context,
+            soil_context=soil_context,
+            management_events=management_events,
+            n_ensemble=n_ensemble,
+            seed=seed,
+            learning_replay_mode=learning_replay_mode,
+        )
+        self.canonical_grid: Dict[str, Any] = eff_grid
+        self.grid_height: int = height
+        self.grid_width: int = width
+        self.inside_mask: np.ndarray = inside_mask
+        self.total_grid_cells: int = height * width
+        self.active_interior_cells: int = total_interior
+        self.n_zone_rows: int = height
+        self.n_zone_cols: int = width
+        self.node_ids: List[str] = node_ids
+        self.cell_weights: np.ndarray = cell_counts / float(np.sum(cell_counts))
+        self.node_weights: np.ndarray = self.cell_weights
+
+        res_m = _finite_float(eff_grid.get("resolution_m")) or 10.0
+        cw_m = _finite_float(eff_grid.get("cell_width_m"))
+        ch_m = _finite_float(eff_grid.get("cell_height_m"))
+        explicit_area = _finite_float(eff_grid.get("cell_area_m2"))
+        if explicit_area is not None and explicit_area > 0.0:
+            self.cell_area_m2: float = round(explicit_area, 4)
+        elif cw_m is not None and ch_m is not None and cw_m > 0.0 and ch_m > 0.0:
+            self.cell_area_m2 = round(cw_m * ch_m, 4)
+        else:
+            self.cell_area_m2 = round(res_m * res_m, 4)
+
+        crs_str = str(eff_grid.get("crs") or "EPSG:4326")
+        tf_raw = eff_grid.get("transform") or eff_grid.get("affine_transform")
+        explicit_gid = eff_grid.get("grid_id") or eff_grid.get("grid_identity_hash")
+        if explicit_gid:
+            self.grid_id: str = str(explicit_gid)
+        else:
+            mask_u8 = np.ascontiguousarray(inside_mask, dtype=np.uint8)
+            grid_digest = hashlib.sha256(
+                json.dumps(
+                    {
+                        "crs": crs_str,
+                        "height": height,
+                        "width": width,
+                        "transform": list(tf_raw) if tf_raw is not None else None,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                + mask_u8.tobytes()
+            ).hexdigest()[:24]
+            self.grid_id = f"grid_{grid_digest}"
+
+        self.frozen_checkpoints: List[Any] = list(frozen_checkpoints or ())
+
+        merged_support: Dict[str, Any] = {}
+        grid_support = eff_grid.get("native_support_masks")
+        if isinstance(grid_support, Mapping):
+            for k, v in grid_support.items():
+                merged_support[str(k).strip().lower()] = v
+        if isinstance(native_support_masks, Mapping):
+            for k, v in native_support_masks.items():
+                merged_support[str(k).strip().lower()] = v
+        self.native_support_masks: Dict[str, Any] = merged_support
+        self._support_weights_cache: Dict[str, np.ndarray] = {}
+        self._observed_support_channels: set[str] = set()
+        for ch_k, mask_spec in self.native_support_masks.items():
+            self._support_weights_cache[ch_k] = self._compile_support_weights(mask_spec)
+            self._observed_support_channels.add(ch_k)
+
+    def _apply_spatial_heterogeneity(
+        self,
+        ensemble: np.ndarray,
+        rng: random.Random,
+    ) -> np.ndarray:
+        """Tier-4 strictly forbids synthetic rng.gauss spatial heterogeneity."""
+        return ensemble
+
+    @staticmethod
+    def _checkpoint_field(cp: Any, key: str, default: Any = None) -> Any:
+        if isinstance(cp, Mapping):
+            return cp.get(key, default)
+        return getattr(cp, key, default)
+
+    def _compile_support_weights(self, mask_spec: Any) -> np.ndarray:
+        """Compile a 2D/1D/block native support mask into normalized weights over modeled cells."""
+        n_cells = self.modeled_spatial_cells
+        if mask_spec is None:
+            return self.cell_weights
+
+        raw_arr: Optional[np.ndarray] = None
+        block_size = 0
+        if isinstance(mask_spec, Mapping):
+            if mask_spec.get("mask") is not None:
+                raw_arr = np.asarray(mask_spec["mask"], dtype=np.float64)
+            elif mask_spec.get("weights") is not None:
+                raw_arr = np.asarray(mask_spec["weights"], dtype=np.float64)
+            if mask_spec.get("block_size_cells") is not None:
+                block_size = max(1, int(mask_spec["block_size_cells"]))
+            elif mask_spec.get("resolution_m") is not None:
+                res_m = float(mask_spec["resolution_m"])
+                base_res = _finite_float(self.canonical_grid.get("resolution_m")) or 10.0
+                if res_m > base_res:
+                    block_size = max(1, int(round(res_m / base_res)))
+        else:
+            raw_arr = np.asarray(mask_spec, dtype=np.float64)
+
+        cell_w = np.zeros(n_cells, dtype=np.float64)
+        if raw_arr is not None:
+            if raw_arr.ndim == 2 and raw_arr.shape == (self.grid_height, self.grid_width):
+                valid_vals = np.where(np.isfinite(raw_arr) & (raw_arr > 0.0), raw_arr, 0.0)
+                idx_map = self._cell_map_2d
+                valid_px = idx_map >= 0
+                np.add.at(cell_w, idx_map[valid_px], valid_vals[valid_px])
+            elif raw_arr.ndim == 1 and raw_arr.shape[0] == n_cells:
+                cell_w = np.where(np.isfinite(raw_arr) & (raw_arr > 0.0), raw_arr, 0.0)
+            elif raw_arr.ndim == 1 and raw_arr.shape[0] == self.active_interior_cells:
+                active_rc = np.argwhere(self.inside_mask)
+                idx_vals = self._cell_map_2d[active_rc[:, 0], active_rc[:, 1]]
+                valid_vals = np.where(np.isfinite(raw_arr) & (raw_arr > 0.0), raw_arr, 0.0)
+                np.add.at(cell_w, idx_vals, valid_vals)
+        elif block_size > 1:
+            # Coarse native block support: weight each coarse block equally across
+            # the active interior cells inside that block.
+            b_rows = self.active_rc[:, 0] // block_size
+            b_cols = self.active_rc[:, 1] // block_size
+            b_keys = np.stack([b_rows, b_cols], axis=1)
+            _, inv, counts = np.unique(b_keys, axis=0, return_inverse=True, return_counts=True)
+            cell_w = 1.0 / np.maximum(1.0, counts[inv].astype(np.float64))
+
+        tot = float(np.sum(cell_w))
+        if tot > 0.0:
+            return cell_w / tot
+        return self.cell_weights
+
+    def _support_weights_for_channel(
+        self,
+        ch: str,
+        rec: Optional[Mapping[str, Any]] = None,
+    ) -> np.ndarray:
+        if isinstance(rec, Mapping):
+            rec_mask = rec.get("native_support_mask") or rec.get("support_mask")
+            if rec_mask is not None:
+                self._observed_support_channels.add(ch)
+                return self._compile_support_weights(rec_mask)
+        cached = self._support_weights_cache.get(ch)
+        if cached is not None:
+            return cached
+        return self.cell_weights
+
+    def _map_spatial_field_to_cells(
+        self,
+        field_arr: Any,
+        *,
+        expected_k: Optional[int] = None,
+    ) -> Optional[np.ndarray]:
+        """Map a spatial array shaped (K, H, W), (H, W, K), (H, W), or (K, n_cells) to (n_cells, K)."""
+        if field_arr is None:
+            return None
+        arr = np.asarray(field_arr, dtype=np.float64)
+        H, W = self.grid_height, self.grid_width
+        n_cells = self.modeled_spatial_cells
+        if arr.ndim == 2 and arr.shape == (H, W):
+            arr = arr[None, :, :]
+        if arr.ndim == 3 and arr.shape[1:] == (H, W):
+            k_dim = arr.shape[0]
+            if self._subblock_stride == 1:
+                out = arr[:, self.active_rc[:, 0], self.active_rc[:, 1]].T  # (n_cells, k_dim)
+            else:
+                out = np.zeros((n_cells, k_dim), dtype=np.float64)
+                counts = np.zeros(n_cells, dtype=np.float64)
+                valid_px = self._cell_map_2d >= 0
+                px_idx = self._cell_map_2d[valid_px]
+                px_vals = arr[:, valid_px].T  # (n_interior, k_dim)
+                np.add.at(out, px_idx, np.where(np.isfinite(px_vals), px_vals, 0.0))
+                np.add.at(counts, px_idx, 1.0)
+                out /= np.maximum(1.0, counts[:, None])
+            return out if (expected_k is None or k_dim == expected_k) else out
+        if arr.ndim == 3 and arr.shape[:2] == (H, W):
+            return self._map_spatial_field_to_cells(np.moveaxis(arr, -1, 0), expected_k=expected_k)
+        if arr.ndim == 2 and arr.shape == (n_cells, expected_k or N_STATES):
+            return arr
+        if arr.ndim == 2 and arr.shape[1] == n_cells:
+            return arr.T
+        return None
+
+    def _select_strictly_prior_spatial_checkpoint(
+        self,
+        first_ts: Optional[float],
+    ) -> Tuple[Optional[Dict[str, Any]], int]:
+        """Select latest strictly prior frozen checkpoint with affirmative commit provenance."""
+        if not self.frozen_checkpoints or first_ts is None or first_ts <= 0.0:
+            return None, 0
+
+        candidates: List[Tuple[float, float, str, str, Any]] = []
+        rejected = 0
+        for cp in self.frozen_checkpoints:
+            raw_valid = (
+                self._checkpoint_field(cp, "cutoff_valid_time")
+                or self._checkpoint_field(cp, "last_obs_time")
+                or self._checkpoint_field(cp, "acquisition_time")
+                or self._checkpoint_field(cp, "timestamp")
+                or self._checkpoint_field(cp, "valid_time")
+            )
+            st_dt = _parse_utc(raw_valid)
+            st_ts = st_dt.timestamp() if st_dt is not None else 0.0
+            if not (st_ts > 0.0 and st_ts < first_ts):
+                continue
+
+            comm_raw = self._checkpoint_field(cp, "committed_at")
+            if comm_raw is None:
+                comm_raw = self._checkpoint_field(cp, "knowledge_committed_at")
+            if comm_raw is None:
+                seg = self._checkpoint_field(cp, "trajectory_segment")
+                if isinstance(seg, Sequence) and not isinstance(seg, (str, bytes)) and seg:
+                    last_seg = seg[-1]
+                    if isinstance(last_seg, Mapping):
+                        comm_raw = (
+                            last_seg.get("committed_at")
+                            if last_seg.get("committed_at") is not None
+                            else last_seg.get("knowledge_committed_at")
+                        )
+            comm_dt = _parse_utc(comm_raw)
+            if comm_dt is None or comm_dt.timestamp() > first_ts:
+                rejected += 1
+                continue
+
+            candidates.append(
+                (
+                    st_ts,
+                    comm_dt.timestamp(),
+                    st_dt.isoformat() if st_dt is not None else "",
+                    comm_dt.isoformat(),
+                    cp,
+                )
+            )
+
+        if not candidates:
+            return None, rejected
+
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        st_ts, _, st_iso, comm_iso, chosen = candidates[-1]
+        return (
+            {
+                "checkpoint": chosen,
+                "st_ts": st_ts,
+                "st_iso": st_iso,
+                "committed_at": comm_iso,
+                "checkpoint_id": self._checkpoint_field(chosen, "checkpoint_id")
+                or self._checkpoint_field(chosen, "event_id"),
+                "input_manifest_hash": self._checkpoint_field(chosen, "input_manifest_hash"),
+                "model_config_id": self._checkpoint_field(chosen, "model_config_id")
+                or self._checkpoint_field(chosen, "model_version"),
+            },
+            rejected,
+        )
+
+    def _initialize_production_grid_ensemble(
+        self,
+        *,
+        first_ts: Optional[float],
+        init_rng: random.Random,
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        """Initialize (n_cells, n_ensemble, 13) strictly from provenanced frozen checkpoint or uniform prior."""
+        n_cells = self.modeled_spatial_cells
+        n_ens = self.n_ensemble
+        unprov_mode = "uninformative_physical_prior_no_provenanced_checkpoint"
+
+        chosen_meta, rejected_frozen = self._select_strictly_prior_spatial_checkpoint(first_ts)
+        if chosen_meta is not None:
+            cp = chosen_meta["checkpoint"]
+            state_means_map = self._checkpoint_field(cp, "state_means") or {}
+            state_stds_map = self._checkpoint_field(cp, "state_stds") or {}
+
+            base_ens, _ = initialize_ensemble(
+                node_ids=["plot_0"],
+                n_ensemble=n_ens,
+                priors={},
+                crop_context=self.crop_context,
+                rng=init_rng,
+                scenes=[],
+                initial_posterior=None,
+                return_array=True,
+            )
+            base_ens = clamp_ensemble(np.asarray(base_ens, dtype=np.float64))
+            default_mean = np.mean(base_ens[0], axis=0)
+
+            mu_parcel = default_mean.copy()
+            sig_parcel = np.array(
+                [max(1e-4, 0.04 * float(self._state_spans[i])) for i in range(N_STATES)],
+                dtype=np.float64,
+            )
+            for s_idx, s_name in enumerate(STATE_NAMES):
+                lo, hi = STATE_BOUNDS[s_name]
+                if isinstance(state_means_map, Mapping):
+                    mv = _finite_float(state_means_map.get(s_name))
+                    if mv is not None:
+                        mu_parcel[s_idx] = max(lo, min(hi, mv))
+                if isinstance(state_stds_map, Mapping):
+                    sv = _finite_float(state_stds_map.get(s_name))
+                    if sv is not None and sv > 0.0:
+                        sig_parcel[s_idx] = max(sig_parcel[s_idx], sv)
+
+            cell_means = np.broadcast_to(mu_parcel[None, :], (n_cells, N_STATES)).copy()
+            cell_stds = np.broadcast_to(sig_parcel[None, :], (n_cells, N_STATES)).copy()
+
+            # Load per-cell latent means or anomalies from checkpoint
+            per_cell_means = (
+                self._checkpoint_field(cp, "per_cell_means")
+                or self._checkpoint_field(cp, "cell_means")
+            )
+            mapped_means = self._map_spatial_field_to_cells(per_cell_means, expected_k=N_STATES)
+            if mapped_means is not None and mapped_means.shape == (n_cells, N_STATES):
+                valid_m = np.isfinite(mapped_means)
+                cell_means[valid_m] = mapped_means[valid_m]
+            else:
+                spatial_delta_raw = self._checkpoint_field(cp, "spatial_delta")
+                mapped_delta = self._map_spatial_field_to_cells(spatial_delta_raw)
+                if mapped_delta is not None:
+                    k_d = mapped_delta.shape[1]
+                    if k_d == N_STATES:
+                        cell_means += np.where(np.isfinite(mapped_delta), mapped_delta, 0.0)
+                    elif k_d == len(_SPATIALLY_SUPPORTED_STATE_NAMES):
+                        for d_i, s_name in enumerate(_SPATIALLY_SUPPORTED_STATE_NAMES):
+                            s_idx = _STATE_INDEX_BY_NAME[s_name]
+                            d_col = mapped_delta[:, d_i]
+                            cell_means[:, s_idx] += np.where(np.isfinite(d_col), d_col, 0.0)
+                else:
+                    per_node_means = self._checkpoint_field(cp, "per_node_means")
+                    if isinstance(per_node_means, Mapping) and per_node_means:
+                        for c_i, nid in enumerate(self.node_ids):
+                            vec = per_node_means.get(nid)
+                            if isinstance(vec, Sequence) and len(vec) == N_STATES:
+                                for s_i, val in enumerate(vec):
+                                    fv = _finite_float(val)
+                                    if fv is not None:
+                                        cell_means[c_i, s_i] = fv
+
+            spatial_var_raw = self._checkpoint_field(cp, "spatial_var")
+            mapped_var = self._map_spatial_field_to_cells(spatial_var_raw)
+            obs_cov_used = False
+            if mapped_var is not None:
+                k_v = mapped_var.shape[1]
+                if k_v == N_STATES:
+                    v_safe = np.where(np.isfinite(mapped_var) & (mapped_var > 0.0), mapped_var, cell_stds ** 2)
+                    cell_stds = np.maximum(cell_stds * 0.25, np.sqrt(v_safe))
+                    obs_cov_used = True
+                elif k_v == len(_SPATIALLY_SUPPORTED_STATE_NAMES):
+                    for v_i, s_name in enumerate(_SPATIALLY_SUPPORTED_STATE_NAMES):
+                        s_idx = _STATE_INDEX_BY_NAME[s_name]
+                        v_col = mapped_var[:, v_i]
+                        valid_v = np.isfinite(v_col) & (v_col > 0.0)
+                        cell_stds[valid_v, s_idx] = np.maximum(
+                            cell_stds[valid_v, s_idx] * 0.25,
+                            np.sqrt(v_col[valid_v]),
+                        )
+                    obs_cov_used = True
+
+            # Build observation-supported covariance ensemble perturbations
+            gen = np.random.default_rng(init_rng.getrandbits(128))
+            z = gen.standard_normal((n_cells, n_ens, N_STATES))
+            z -= np.mean(z, axis=1, keepdims=True)
+            z_std = np.std(z, axis=1, ddof=1, keepdims=True)
+            z = np.where(z_std > 1e-9, z / z_std, z)
+
+            sp_cov_raw = self._checkpoint_field(cp, "spatial_covariance")
+            st_cov_raw = self._checkpoint_field(cp, "state_covariance")
+            pert: Optional[np.ndarray] = None
+
+            if sp_cov_raw is not None:
+                sp_cov = np.asarray(sp_cov_raw, dtype=np.float64)
+                if sp_cov.shape == (n_cells, n_cells) and n_cells <= 1024:
+                    sym_cov = 0.5 * (sp_cov + sp_cov.T)
+                    eigvals, eigvecs = np.linalg.eigh(sym_cov)
+                    l_cell = eigvecs @ np.diag(np.sqrt(np.maximum(0.0, eigvals)))
+                    corr_z = np.einsum("ij,jmk->imk", l_cell, z)
+                    corr_z -= np.mean(corr_z, axis=1, keepdims=True)
+                    pert = corr_z * cell_stds[:, None, :]
+                    obs_cov_used = True
+                elif sp_cov.shape == (N_STATES, N_STATES):
+                    sym_cov = 0.5 * (sp_cov + sp_cov.T)
+                    eigvals, eigvecs = np.linalg.eigh(sym_cov)
+                    l_13 = eigvecs @ np.diag(np.sqrt(np.maximum(0.0, eigvals)))
+                    pert = np.einsum("nmk,dk->nmd", z, l_13)
+                    obs_cov_used = True
+
+            if pert is None and st_cov_raw is not None:
+                st_cov = np.asarray(st_cov_raw, dtype=np.float64)
+                if st_cov.shape == (N_STATES, N_STATES) and np.all(np.isfinite(st_cov)):
+                    sym_cov = 0.5 * (st_cov + st_cov.T)
+                    eigvals, eigvecs = np.linalg.eigh(sym_cov)
+                    l_13 = eigvecs @ np.diag(np.sqrt(np.maximum(0.0, eigvals)))
+                    pert = np.einsum("nmk,dk->nmd", z, l_13)
+                    obs_cov_used = True
+
+            if pert is None:
+                pert = z * cell_stds[:, None, :]
+
+            pert -= np.mean(pert, axis=1, keepdims=True)
+            ensemble = clamp_ensemble(cell_means[:, None, :] + pert)
+
+            self._last_causal_init_mode = "strictly_prior_frozen_spatial_checkpoint"
+            self._last_init_source_ts = chosen_meta["st_iso"]
+            self._last_init_provenance = {
+                "mode": self._last_causal_init_mode,
+                "source_type": "frozen_spatial_checkpoint",
+                "checkpoint_id": chosen_meta["checkpoint_id"],
+                "event_id": self._checkpoint_field(cp, "last_obs_event_id"),
+                "committed_at": chosen_meta["committed_at"],
+                "acquisition_time": chosen_meta["st_iso"],
+                "input_manifest_hash": chosen_meta["input_manifest_hash"],
+                "model_config_id": chosen_meta["model_config_id"],
+                "rejected_unprovenanced_count": rejected_frozen,
+                "observation_supported_covariance_used": obs_cov_used,
+            }
+            return ensemble, {
+                "causal_init_mode": self._last_causal_init_mode,
+                "init_source_ts_iso": chosen_meta["st_iso"],
+                "init_source_ts_epoch": chosen_meta["st_ts"],
+                "frozen_checkpoint_id": chosen_meta["checkpoint_id"],
+                "frozen_checkpoint_committed_at": chosen_meta["committed_at"],
+                "frozen_checkpoint_manifest_hash": chosen_meta["input_manifest_hash"],
+                "observation_supported_covariance_used": obs_cov_used,
+                "init_provenance": copy.deepcopy(self._last_init_provenance),
+            }
+
+        # Fallback: strictly prior provenanced trajectory step (if any), else uninformative uniform prior
+        init_post, causal_init_mode, init_source_ts_iso, init_source_ts_epoch = (
+            self._select_strictly_prior_trajectory_init(first_ts)
+        )
+        base_ens, _ = initialize_ensemble(
+            node_ids=["plot_0"],
+            n_ensemble=n_ens,
+            priors={},
+            crop_context=self.crop_context,
+            rng=init_rng,
+            scenes=[],
+            initial_posterior=init_post,
+            return_array=True,
+        )
+        base_ens = clamp_ensemble(np.asarray(base_ens, dtype=np.float64))
+        # Uniform physical prior across all active interior cells — ZERO rng.gauss synthetic heterogeneity!
+        ensemble = np.broadcast_to(base_ens, (n_cells, n_ens, N_STATES)).copy()
+        if rejected_frozen > 0:
+            self._last_init_provenance["rejected_unprovenanced_count"] = (
+                int(self._last_init_provenance.get("rejected_unprovenanced_count") or 0)
+                + rejected_frozen
+            )
+        self._last_init_provenance["source_type"] = (
+            "trajectory_checkpoint" if init_post is not None else "uninformative_physical_prior"
+        )
+        self._last_init_provenance["observation_supported_covariance_used"] = False
+        if init_post is None:
+            causal_init_mode = unprov_mode
+        return ensemble, {
+            "causal_init_mode": causal_init_mode,
+            "init_source_ts_iso": init_source_ts_iso,
+            "init_source_ts_epoch": init_source_ts_epoch,
+            "frozen_checkpoint_id": self._last_init_provenance.get("checkpoint_id"),
+            "frozen_checkpoint_committed_at": self._last_init_provenance.get("committed_at"),
+            "frozen_checkpoint_manifest_hash": self._last_init_provenance.get("input_manifest_hash"),
+            "observation_supported_covariance_used": False,
+            "init_provenance": copy.deepcopy(self._last_init_provenance),
+        }
+
+    def _run_production_grid_pass(
+        self,
+        *,
+        train_records: Sequence[Mapping[str, Any]],
+        heldout_records: Sequence[Mapping[str, Any]],
+        params: Mapping[str, Any],
+        pass_tag: str,
+    ) -> Dict[str, Any]:
+        n_cells = self.modeled_spatial_cells
+
+        def _init_tier4(
+            first_ts: Optional[float], init_rng: random.Random
+        ) -> Tuple[np.ndarray, Dict[str, Any]]:
+            return self._initialize_production_grid_ensemble(
+                first_ts=first_ts,
+                init_rng=init_rng,
+            )
+
+        def _evaluate_grid_forward(
+            ens_arr: np.ndarray,
+            ch: str,
+            w_ch: np.ndarray,
+        ) -> Tuple[np.ndarray, float, float, float]:
+            """Vectorized mask-weighted observation operator H_ch(X) across (n_cells, n_ensemble, 13)."""
+            y_cell_ens = _vectorized_forward_predict_channel(ch, ens_arr)  # (n_cells, n_ensemble)
+            y_ens = w_ch @ y_cell_ens  # (n_ensemble,)
+            y_mean = float(np.mean(y_ens))
+            a_y = y_ens - y_mean
+            p_ens_var = max(1e-8, float(np.dot(a_y, a_y) / max(1, self.n_ensemble - 1)))
+            cell_means = np.mean(y_cell_ens, axis=1)
+            spatial_var = float(np.sum(w_ch * (cell_means - y_mean) ** 2))
+            p_total_obs = max(1e-8, p_ens_var + 0.25 * spatial_var)
+            return y_ens, y_mean, p_total_obs, math.sqrt(max(0.0, spatial_var))
+
+        def _eval_tier4(
+            ens_arr: np.ndarray, ch: str, rec: Mapping[str, Any]
+        ) -> Tuple[np.ndarray, float, float, float, np.ndarray]:
+            w_ch = self._support_weights_for_channel(ch, rec)
+            y_ens, y_mean, p_total_obs, sp_std = _evaluate_grid_forward(ens_arr, ch, w_ch)
+            cell_means = np.mean(ens_arr, axis=1)
+            parcel_mean = self.cell_weights @ cell_means
+            return y_ens, y_mean, p_total_obs, sp_std, parcel_mean
+
+        def _update_tier4(
+            ens_arr: np.ndarray, ch: str, y_obs: float, r_eff: float, rec: Mapping[str, Any]
+        ) -> Tuple[np.ndarray, float, float, np.ndarray]:
+            w_ch = self._support_weights_for_channel(ch, rec)
+            y_ens, y_enkf_mean, p_obs_cur, _ = _evaluate_grid_forward(ens_arr, ch, w_ch)
+            a_y = y_ens - y_enkf_mean
+            s_t = max(1e-10, p_obs_cur + r_eff)
+            k_obs_gain = p_obs_cur / s_t
+            alpha_ensrf = 1.0 / (1.0 + math.sqrt(max(0.0, r_eff) / s_t))
+            innov_enkf = y_obs - y_enkf_mean
+
+            x_bar = np.mean(ens_arr, axis=1)  # (n_cells, 13)
+            a_x = ens_arr - x_bar[:, None, :]  # (n_cells, n_ensemble, 13)
+            p_xy = np.einsum("nmk,m->nk", a_x, a_y) / float(max(1, self.n_ensemble - 1))  # (n_cells, 13)
+            k_mat = p_xy / s_t  # (n_cells, 13)
+            x_post_mean = x_bar + k_mat * innov_enkf  # (n_cells, 13)
+            a_x_post = a_x - alpha_ensrf * (a_y[None, :, None] * k_mat[:, None, :])
+            new_ens = clamp_ensemble(x_post_mean[:, None, :] + a_x_post)
+            post_cell_means = np.mean(new_ens, axis=1)
+            parcel_post_13 = self.cell_weights @ post_cell_means
+            k_l2 = float(np.mean(np.linalg.norm(k_mat, axis=1)))
+            return new_ens, float(k_obs_gain), k_l2, parcel_post_13.copy()
+
+        return self._execute_bitemporal_replay_pass(
+            train_records=train_records,
+            heldout_records=heldout_records,
+            params=params,
+            pass_tag=pass_tag,
+            init_ensemble_fn=_init_tier4,
+            init_rng_tag="prod_grid_init",
+            step_rng_tag="prod_grid_propagate",
+            rng_dims=(n_cells, self.n_ensemble),
+            eval_forward_fn=_eval_tier4,
+            apply_update_fn=_update_tier4,
+            bma_node_ids=["plot_0"],
+            bma_node_weights=None,
+            track_management_events=True,
+        )
+
+    def run_episode(
+        self,
+        *,
+        train_records: Sequence[Mapping[str, Any]],
+        heldout_records: Sequence[Mapping[str, Any]],
+        baseline_params: Optional[Mapping[str, Any]] = None,
+        candidate_params: Optional[Mapping[str, Any]] = None,
+        baseline_parameters: Optional[Mapping[str, Any]] = None,
+        candidate_parameters: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Run baseline and candidate Tier-4 adaptive production-grid 13-state EnKF + KNKF + BMA replay."""
+        base_p = baseline_params if baseline_params is not None else baseline_parameters
+        cand_p = candidate_params if candidate_params is not None else candidate_parameters
+        if base_p is None or cand_p is None:
+            raise ValueError("Both baseline_params and candidate_params are required")
+
+        base_out = self._run_production_grid_pass(
+            train_records=train_records,
+            heldout_records=heldout_records,
+            params=base_p,
+            pass_tag="baseline",
+        )
+        cand_out = self._run_production_grid_pass(
+            train_records=train_records,
+            heldout_records=heldout_records,
+            params=cand_p,
+            pass_tag="candidate",
+        )
+
+        base_posts = base_out["heldout_post_means_13"]
+        cand_posts = cand_out["heldout_post_means_13"]
+        n_cmp = min(len(base_posts), len(cand_posts))
+        if n_cmp > 0:
+            step_sq_shifts = [
+                float(np.sum(((cand_posts[i] - base_posts[i]) / self._state_spans) ** 2)) / float(N_STATES)
+                for i in range(n_cmp)
+            ]
+            shift_l2 = math.sqrt(sum(step_sq_shifts) / float(n_cmp))
+        else:
+            shift_l2 = 0.0
+
+        all_experts = sorted(
+            set(base_out["bma_experts_used"]) | set(cand_out["bma_experts_used"])
+        )
+        knkf_applied = round(
+            max(_KNKF_MIN_WEIGHT, min(_KNKF_MAX_WEIGHT, float(cand_p.get("knkf_blend_weight", 0.0)))),
+            6,
+        )
+        native_channels = sorted(self._observed_support_channels)
+        grid_shape = [self.grid_height, self.grid_width]
+        can_qualify = bool(cand_out["is_causal_forecasting_replay"])
+
+        diagnostics = {
+            "learning_tier": self.LEARNING_TIER,
+            "learning_replay_mode": self.learning_replay_mode,
+            "is_causal_forecasting_replay": cand_out["is_causal_forecasting_replay"],
+            "bitemporal_knowledge_causality_enforced": cand_out["bitemporal_knowledge_causality_enforced"],
+            "late_arriving_observations_withheld_from_causal_predictions": int(
+                cand_out["late_arriving_observations_withheld_from_causal_predictions"]
+            ),
+            "late_arriving_observation_ids_withheld": list(
+                cand_out["late_arriving_observation_ids_withheld"]
+            ),
+            "late_arriving_observations_withheld_details": list(
+                cand_out["late_arriving_observations_withheld_details"]
+            ),
+            "deferred_late_observations_assimilated_later_count": int(
+                cand_out["deferred_late_observations_assimilated_later_count"]
+            ),
+            "heldout_predictions_baseline": list(base_out["heldout_predictions"]),
+            "heldout_predictions_candidate": list(cand_out["heldout_predictions"]),
+            "is_full_spatial_ensemble_replay": True,
+            "is_production_grid_replay": True,
+            "screening_only": False,
+            "can_qualify_production_spatial_promotion": can_qualify,
+            "synthetic_heterogeneity_used": False,
+            "grid_id": self.grid_id,
+            "grid_shape": grid_shape,
+            "spatial_grid_shape": grid_shape,
+            "total_grid_cells": self.total_grid_cells,
+            "active_interior_cells": self.active_interior_cells,
+            "modeled_spatial_cells": self.modeled_spatial_cells,
+            "subblock_conserved": self._subblock_stride > 1,
+            "n_spatial_nodes": self.modeled_spatial_cells,
+            "cell_area_m2": self.cell_area_m2,
+            "native_support_channels": native_channels,
+            "frozen_checkpoint_id": cand_out["frozen_checkpoint_id"],
+            "frozen_checkpoint_committed_at": cand_out["frozen_checkpoint_committed_at"],
+            "frozen_checkpoint_manifest_hash": cand_out["frozen_checkpoint_manifest_hash"],
+            "observation_supported_covariance_used": cand_out["observation_supported_covariance_used"],
+            "init_provenance": cand_out["init_provenance"],
+            "mean_spatial_node_obs_std": cand_out["mean_spatial_node_obs_std"],
+            "management_events_applied": int(cand_out["management_events_applied"]),
+            "n_states": N_STATES,
+            "n_ensemble": self.n_ensemble,
+            "causal_initialization_mode": cand_out["causal_initialization_mode"],
+            "initialization_source_timestamp": cand_out["initialization_source_timestamp"],
+            "weather_days_excluded_causal_availability": max(
+                int(base_out["weather_days_excluded_causal_availability"]),
+                int(cand_out["weather_days_excluded_causal_availability"]),
+            ),
+            "propagation_steps_executed": int(cand_out["propagation_steps_executed"]),
+            "channel_updates_executed": int(cand_out["channel_updates_executed"]),
+            "simultaneous_event_groups_count": int(cand_out["simultaneous_event_groups_count"]),
+            "event_groups_count": int(cand_out["event_groups_count"]),
+            "mean_kalman_gain_baseline": base_out["mean_kalman_gain"],
+            "mean_kalman_gain_candidate": cand_out["mean_kalman_gain"],
+            "mean_kalman_gain_13state_l2_baseline": base_out["mean_kalman_gain_13state_l2"],
+            "mean_kalman_gain_13state_l2_candidate": cand_out["mean_kalman_gain_13state_l2"],
+            "posterior_mean_shift_l2": round(shift_l2, 6),
+            "train_warmup_steps": len(train_records),
+            "heldout_steps_replayed": len(heldout_records),
+            "bma_experts_used": all_experts,
+            "knkf_blend_weight_applied": knkf_applied,
+        }
+
+        return {
+            "execution_mode": self.EXECUTION_MODE,
+            "learning_tier": self.LEARNING_TIER,
+            "learning_replay_mode": self.learning_replay_mode,
+            "is_causal_forecasting_replay": cand_out["is_causal_forecasting_replay"],
+            "bitemporal_knowledge_causality_enforced": cand_out["bitemporal_knowledge_causality_enforced"],
+            "late_arriving_observations_withheld_from_causal_predictions": int(
+                cand_out["late_arriving_observations_withheld_from_causal_predictions"]
+            ),
+            "heldout_predictions": list(cand_out["heldout_predictions"]),
+            "is_production_grid_replay": True,
+            "can_qualify_production_spatial_promotion": can_qualify,
+            "synthetic_heterogeneity_used": False,
+            "grid_id": self.grid_id,
+            "grid_shape": grid_shape,
+            "active_interior_cells": self.active_interior_cells,
+            "cell_area_m2": self.cell_area_m2,
+            "native_support_channels": native_channels,
+            "frozen_checkpoint_id": cand_out["frozen_checkpoint_id"],
+            "frozen_checkpoint_committed_at": cand_out["frozen_checkpoint_committed_at"],
+            "frozen_checkpoint_manifest_hash": cand_out["frozen_checkpoint_manifest_hash"],
+            "observation_supported_covariance_used": cand_out["observation_supported_covariance_used"],
+            "init_provenance": cand_out["init_provenance"],
+            "baseline_eval": dict(base_out["metrics"]),
+            "candidate_eval": dict(cand_out["metrics"]),
+            "baseline": dict(base_out["metrics"]),
+            "candidate": dict(cand_out["metrics"]),
+            "kalman_replay_diagnostics": diagnostics,
+        }
+
+    def __call__(
+        self,
+        *,
+        train_records: Sequence[Mapping[str, Any]],
+        heldout_records: Sequence[Mapping[str, Any]],
+        baseline_params: Optional[Mapping[str, Any]] = None,
+        candidate_params: Optional[Mapping[str, Any]] = None,
+        baseline_parameters: Optional[Mapping[str, Any]] = None,
+        candidate_parameters: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        return self.run_episode(
+            train_records=train_records,
+            heldout_records=heldout_records,
+            baseline_params=baseline_params,
+            candidate_params=candidate_params,
+            baseline_parameters=baseline_parameters,
+            candidate_parameters=candidate_parameters,
+        )
 
 
 class ControlledScientificLearner:
@@ -2533,6 +4043,7 @@ class ControlledScientificLearner:
         knkf_blend_weight: float = 0.0,
         candidate_model_executor: Optional[Callable[..., Dict[str, Any]]] = None,
         require_tier3_spatial_qualification: bool = False,
+        require_production_grid_qualification: bool = True,
     ) -> Dict[str, Any]:
         """Propose, sequentially held-out validate, and cryptographically seal a controlled parameter update."""
         min_samples = max(4, int(min_verified_samples))
@@ -2780,10 +4291,11 @@ class ControlledScientificLearner:
         cand_r = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, cur_r * r_mult))
         cand_params = _canonicalize_parameters(cand_w, cand_q, cand_r, cand_knkf)
 
-        # 6. Genuine Out-of-Sample Candidate Execution (3-Tier Learning Architecture, V4.3-D)
+        # 6. Genuine Out-of-Sample Candidate Execution (4-Tier Learning Architecture, V4.3-D / V4.4-E)
         #    Tier 1: Reduced-order scalar Kalman/KNKF+BMA replay (candidate_model_executor=None)
         #    Tier 2: Single-node parcel coupled 13-state screening (ASMAECandidateModelExecutor)
-        #    Tier 3: Multi-node spatial coupled 13-state replay (ASMAESpatialCandidateModelExecutor / external Tier-3)
+        #    Tier 3: Multi-node spatial screening replay (ASMAESpatialCandidateModelExecutor)
+        #    Tier 4: Production parcel-grid spatial replay (ASMAEProductionGridCandidateModelExecutor)
         if candidate_model_executor is not None:
             base_p_copy = copy.deepcopy(prev_params)
             cand_p_copy = copy.deepcopy(cand_params)
@@ -2818,14 +4330,59 @@ class ControlledScientificLearner:
             cand_eval = dict(replay_out.get("candidate_eval") or replay_out["candidate"])
             kalman_diag = dict(replay_out.get("kalman_replay_diagnostics") or {})
 
-            if isinstance(candidate_model_executor, ASMAESpatialCandidateModelExecutor):
+            if isinstance(candidate_model_executor, ASMAEProductionGridCandidateModelExecutor):
+                execution_mode = (
+                    str(replay_out.get("execution_mode") or "").strip()
+                    or ASMAEProductionGridCandidateModelExecutor.EXECUTION_MODE
+                )
+                learning_tier = 4
+                replay_mode_exec = str(
+                    kalman_diag.get("learning_replay_mode")
+                    or replay_out.get("learning_replay_mode")
+                    or candidate_model_executor.learning_replay_mode
+                ).strip().upper()
+                is_causal_exec = bool(
+                    kalman_diag.get(
+                        "is_causal_forecasting_replay",
+                        replay_mode_exec == LEARNING_MODE_CAUSAL_FORECASTING_REPLAY,
+                    )
+                )
+                kalman_diag["learning_tier"] = 4
+                kalman_diag["learning_replay_mode"] = replay_mode_exec
+                kalman_diag["is_causal_forecasting_replay"] = is_causal_exec
+                kalman_diag.setdefault("bitemporal_knowledge_causality_enforced", is_causal_exec)
+                kalman_diag["is_full_spatial_ensemble_replay"] = True
+                kalman_diag["is_production_grid_replay"] = True
+                kalman_diag["screening_only"] = False
+                kalman_diag["can_qualify_production_spatial_promotion"] = bool(
+                    is_causal_exec and kalman_diag.get("bitemporal_knowledge_causality_enforced", False)
+                )
+                kalman_diag.setdefault("n_spatial_nodes", candidate_model_executor.modeled_spatial_cells)
+            elif isinstance(candidate_model_executor, ASMAESpatialCandidateModelExecutor):
                 execution_mode = (
                     str(replay_out.get("execution_mode") or "").strip()
                     or ASMAESpatialCandidateModelExecutor.EXECUTION_MODE
                 )
                 learning_tier = 3
+                replay_mode_exec = str(
+                    kalman_diag.get("learning_replay_mode")
+                    or replay_out.get("learning_replay_mode")
+                    or candidate_model_executor.learning_replay_mode
+                ).strip().upper()
+                is_causal_exec = bool(
+                    kalman_diag.get(
+                        "is_causal_forecasting_replay",
+                        replay_mode_exec == LEARNING_MODE_CAUSAL_FORECASTING_REPLAY,
+                    )
+                )
                 kalman_diag["learning_tier"] = 3
+                kalman_diag["learning_replay_mode"] = replay_mode_exec
+                kalman_diag["is_causal_forecasting_replay"] = is_causal_exec
+                kalman_diag.setdefault("bitemporal_knowledge_causality_enforced", is_causal_exec)
                 kalman_diag["is_full_spatial_ensemble_replay"] = True
+                kalman_diag["is_production_grid_replay"] = False
+                kalman_diag["screening_only"] = True
+                kalman_diag["can_qualify_production_spatial_promotion"] = False
                 kalman_diag.setdefault("n_spatial_nodes", len(candidate_model_executor.node_ids))
             elif isinstance(candidate_model_executor, ASMAECandidateModelExecutor):
                 execution_mode = (
@@ -2833,29 +4390,96 @@ class ControlledScientificLearner:
                     or ASMAECandidateModelExecutor.EXECUTION_MODE
                 )
                 learning_tier = 2
+                replay_mode_exec = str(
+                    kalman_diag.get("learning_replay_mode")
+                    or replay_out.get("learning_replay_mode")
+                    or candidate_model_executor.learning_replay_mode
+                ).strip().upper()
+                is_causal_exec = bool(
+                    kalman_diag.get(
+                        "is_causal_forecasting_replay",
+                        replay_mode_exec == LEARNING_MODE_CAUSAL_FORECASTING_REPLAY,
+                    )
+                )
                 kalman_diag["learning_tier"] = 2
+                kalman_diag["learning_replay_mode"] = replay_mode_exec
+                kalman_diag["is_causal_forecasting_replay"] = is_causal_exec
+                kalman_diag.setdefault("bitemporal_knowledge_causality_enforced", is_causal_exec)
                 kalman_diag["is_full_spatial_ensemble_replay"] = False
+                kalman_diag["is_production_grid_replay"] = False
+                kalman_diag["screening_only"] = True
+                kalman_diag["can_qualify_production_spatial_promotion"] = False
                 kalman_diag.setdefault("n_spatial_nodes", 1)
             else:
                 raw_mode = str(replay_out.get("execution_mode") or "").strip()
                 reported_tier = replay_out.get("learning_tier")
                 if reported_tier is None:
                     reported_tier = kalman_diag.get("learning_tier")
-                is_tier3_ext = bool(
-                    reported_tier == 3
-                    or kalman_diag.get("is_full_spatial_ensemble_replay") is True
-                    or raw_mode == ASMAESpatialCandidateModelExecutor.EXECUTION_MODE
+                replay_mode_exec = str(
+                    kalman_diag.get("learning_replay_mode")
+                    or replay_out.get("learning_replay_mode")
+                    or getattr(candidate_model_executor, "learning_replay_mode", LEARNING_MODE_CAUSAL_FORECASTING_REPLAY)
+                ).strip().upper()
+                is_causal_exec = bool(
+                    kalman_diag.get(
+                        "is_causal_forecasting_replay",
+                        replay_out.get(
+                            "is_causal_forecasting_replay",
+                            replay_mode_exec == LEARNING_MODE_CAUSAL_FORECASTING_REPLAY,
+                        ),
+                    )
                 )
-                if is_tier3_ext:
+                kalman_diag["learning_replay_mode"] = replay_mode_exec
+                kalman_diag["is_causal_forecasting_replay"] = is_causal_exec
+                kalman_diag.setdefault(
+                    "bitemporal_knowledge_causality_enforced",
+                    bool(replay_out.get("bitemporal_knowledge_causality_enforced", is_causal_exec)),
+                )
+                is_tier4_ext = bool(
+                    reported_tier == 4
+                    or replay_out.get("is_production_grid_replay") is True
+                    or kalman_diag.get("is_production_grid_replay") is True
+                    or raw_mode == ASMAEProductionGridCandidateModelExecutor.EXECUTION_MODE
+                )
+                is_tier3_ext = bool(
+                    not is_tier4_ext
+                    and (
+                        reported_tier == 3
+                        or kalman_diag.get("is_full_spatial_ensemble_replay") is True
+                        or raw_mode == ASMAESpatialCandidateModelExecutor.EXECUTION_MODE
+                    )
+                )
+                if is_tier4_ext:
+                    learning_tier = 4
+                    execution_mode = raw_mode or ASMAEProductionGridCandidateModelExecutor.EXECUTION_MODE
+                    kalman_diag["learning_tier"] = 4
+                    kalman_diag["is_full_spatial_ensemble_replay"] = True
+                    kalman_diag["is_production_grid_replay"] = True
+                    kalman_diag["screening_only"] = False
+                    kalman_diag["can_qualify_production_spatial_promotion"] = bool(
+                        is_causal_exec
+                        and kalman_diag.get("bitemporal_knowledge_causality_enforced", False)
+                        and replay_out.get(
+                            "can_qualify_production_spatial_promotion",
+                            kalman_diag.get("can_qualify_production_spatial_promotion", True),
+                        )
+                    )
+                elif is_tier3_ext:
                     learning_tier = 3
                     execution_mode = raw_mode or ASMAESpatialCandidateModelExecutor.EXECUTION_MODE
                     kalman_diag["learning_tier"] = 3
                     kalman_diag["is_full_spatial_ensemble_replay"] = True
+                    kalman_diag["is_production_grid_replay"] = False
+                    kalman_diag["screening_only"] = True
+                    kalman_diag["can_qualify_production_spatial_promotion"] = False
                 else:
                     learning_tier = int(reported_tier) if reported_tier in (1, 2) else 2
                     execution_mode = raw_mode or "EXTERNAL_FULL_RECONSTRUCTOR_REPLAY"
                     kalman_diag["learning_tier"] = learning_tier
                     kalman_diag["is_full_spatial_ensemble_replay"] = False
+                    kalman_diag["is_production_grid_replay"] = False
+                    kalman_diag["screening_only"] = True
+                    kalman_diag["can_qualify_production_spatial_promotion"] = False
 
             kalman_diag.setdefault("mean_kalman_gain_baseline", None)
             kalman_diag.setdefault("mean_kalman_gain_candidate", None)
@@ -2877,7 +4501,13 @@ class ControlledScientificLearner:
             cand_eval = replay_out["candidate"]
             kalman_diag = dict(replay_out["kalman_replay_diagnostics"])
             kalman_diag["learning_tier"] = 1
+            kalman_diag["learning_replay_mode"] = LEARNING_MODE_CAUSAL_FORECASTING_REPLAY
+            kalman_diag["is_causal_forecasting_replay"] = True
+            kalman_diag["bitemporal_knowledge_causality_enforced"] = True
             kalman_diag["is_full_spatial_ensemble_replay"] = False
+            kalman_diag["is_production_grid_replay"] = False
+            kalman_diag["screening_only"] = True
+            kalman_diag["can_qualify_production_spatial_promotion"] = False
             kalman_diag.setdefault("n_spatial_nodes", 1)
 
         heldout_metrics = {
@@ -2920,9 +4550,37 @@ class ControlledScientificLearner:
                 f"heldout_coverage_2sigma_below_0.80:{heldout_metrics['candidate_coverage_2sigma']}"
             )
 
+        eff_replay_mode = str(
+            kalman_diag.get("learning_replay_mode") or LEARNING_MODE_CAUSAL_FORECASTING_REPLAY
+        ).strip().upper()
+        retrospective_blocked = bool(
+            eff_replay_mode == LEARNING_MODE_RETROSPECTIVE_RECONSTRUCTION
+            or not bool(kalman_diag.get("is_causal_forecasting_replay", True))
+            or not bool(kalman_diag.get("bitemporal_knowledge_causality_enforced", True))
+        )
+        ch_updates = kalman_diag.get("channel_updates_executed")
+        prop_steps = kalman_diag.get("propagation_steps_executed")
+        simul_groups = int(kalman_diag.get("simultaneous_event_groups_count") or 0)
+        zero_dt_ok = not (
+            simul_groups > 0
+            and ch_updates is not None
+            and prop_steps is not None
+            and int(prop_steps) >= int(ch_updates)
+        )
+
         tier3_blocked = bool(
             require_tier3_spatial_qualification
             and (learning_tier < 3 or not bool(kalman_diag.get("is_full_spatial_ensemble_replay")))
+        )
+        tier4_blocked = bool(
+            require_production_grid_qualification
+            and (
+                learning_tier < 4
+                or not bool(kalman_diag.get("is_production_grid_replay"))
+                or not bool(kalman_diag.get("can_qualify_production_spatial_promotion"))
+                or retrospective_blocked
+                or not zero_dt_ok
+            )
         )
 
         if gate_failures:
@@ -2930,13 +4588,33 @@ class ControlledScientificLearner:
             parameters_updated = False
             production_promotion_blocked = True
             effective_params = copy.deepcopy(prev_params)
-            block_reasons = tuple(gate_failures)
-        elif tier3_blocked:
+            if retrospective_blocked:
+                block_reasons = ("retrospective_reconstruction_mode_cannot_promote", *gate_failures)
+            else:
+                block_reasons = tuple(gate_failures)
+        elif retrospective_blocked:
             status = "CANDIDATE_SHADOW_ONLY"
             parameters_updated = True
             production_promotion_blocked = True
             effective_params = copy.deepcopy(cand_params)
-            reasons_tier: List[str] = ["tier3_spatial_qualification_required"]
+            reasons_retro: List[str] = ["retrospective_reconstruction_mode_cannot_promote"]
+            if tier4_blocked:
+                reasons_retro.append("tier4_production_grid_qualification_required")
+            if tier3_blocked:
+                reasons_retro.append("tier3_spatial_qualification_required")
+            if not bool(plot_qualified):
+                reasons_retro.append("plot_not_qualified_production_promotion_blocked")
+            block_reasons = tuple(reasons_retro)
+        elif tier4_blocked or tier3_blocked:
+            status = "CANDIDATE_SHADOW_ONLY"
+            parameters_updated = True
+            production_promotion_blocked = True
+            effective_params = copy.deepcopy(cand_params)
+            reasons_tier: List[str] = []
+            if tier4_blocked:
+                reasons_tier.append("tier4_production_grid_qualification_required")
+            if tier3_blocked:
+                reasons_tier.append("tier3_spatial_qualification_required")
             if not bool(plot_qualified):
                 reasons_tier.append("plot_not_qualified_production_promotion_blocked")
             block_reasons = tuple(reasons_tier)
@@ -3025,6 +4703,14 @@ class ControlledScientificLearner:
             "eligible_sample_count": eligible_sample_count,
         }
         proposal_id = f"learn_{_sha256_payload(prop_seed)[:16]}"
+        promo_blocked_reason = (
+            block_reasons[0]
+            if (production_promotion_blocked and block_reasons)
+            else None
+        )
+        approved_flag = bool(
+            status == "APPROVED_DIAGNOSTIC_CANDIDATE" and not bool(production_promotion_blocked)
+        )
         body = {
             "contract_version": CONTRACT_VERSION,
             "proposal_id": proposal_id,
@@ -3032,6 +4718,8 @@ class ControlledScientificLearner:
             "status": status,
             "execution_mode": execution_mode,
             "learning_tier": int(learning_tier),
+            "promotion_blocked_reason": promo_blocked_reason,
+            "approved": approved_flag,
             "parameters_updated": bool(parameters_updated),
             "production_promotion_blocked": bool(production_promotion_blocked),
             "plot_qualified": bool(plot_qualified),
@@ -3064,6 +4752,8 @@ class ControlledScientificLearner:
             status=status,
             execution_mode=execution_mode,
             learning_tier=int(learning_tier),
+            promotion_blocked_reason=promo_blocked_reason,
+            approved=approved_flag,
             parameters_updated=bool(parameters_updated),
             production_promotion_blocked=bool(production_promotion_blocked),
             plot_qualified=bool(plot_qualified),
@@ -3091,12 +4781,20 @@ class ControlledScientificLearner:
         )
 
 
+ControlledModelLearningEngine = ControlledScientificLearner
+
+
 __all__ = [
     "ASMAECandidateModelExecutor",
+    "ASMAEProductionGridCandidateModelExecutor",
     "ASMAESpatialCandidateModelExecutor",
     "CONTRACT_VERSION",
+    "ControlledModelLearningEngine",
     "ControlledScientificLearner",
+    "LEARNING_MODE_CAUSAL_FORECASTING_REPLAY",
+    "LEARNING_MODE_RETROSPECTIVE_RECONSTRUCTION",
     "LearningDatasetAdmissionContract",
     "LearningProposalReceipt",
+    "VALID_LEARNING_REPLAY_MODES",
     "verify_rollback",
 ]

@@ -25,6 +25,8 @@ Key scientific guarantees (V4-P1-05):
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import math
 import re
 from datetime import date, datetime, timedelta, timezone
@@ -426,7 +428,21 @@ class CausalInterventionEvaluator:
                     ev_delta = float(pv1 - pv0)
                     ev_elapsed = max(1.0, (prior_step["acq_dt"] - prev2_step["acq_dt"]).total_seconds() / 86400.0)
 
-            ev_res["event_key"] = self._make_event_key(mgmt["intervention_type"], mgmt["event_dt"])
+            ev_obs_ids = list(mgmt.get("source_observation_ids") or ())
+            if not ev_obs_ids and prior_step is not None and prior_step.get("scene_id"):
+                ev_obs_ids = [str(prior_step["scene_id"])]
+            ev_spatial_sig = mgmt.get("spatial_support_signature") or (
+                prior_step.get("spatial_support_signature") if prior_step is not None else None
+            )
+            ev_key = self._make_event_key(
+                mgmt["intervention_type"],
+                mgmt["event_dt"],
+                acquisition_time=mgmt["event_dt"].isoformat(),
+                source_observation_ids=ev_obs_ids,
+                spatial_support_signature=ev_spatial_sig,
+                event_slot=mgmt.get("event_slot"),
+            )
+            ev_res["event_key"] = ev_key
             ev_res["event_lifecycle"] = self._build_structured_event_lifecycle(
                 event_id=ev_res["event_id"],
                 event_type=mgmt["intervention_type"],
@@ -446,6 +462,9 @@ class CausalInterventionEvaluator:
                 confounded=bool(active_confs),
                 confirmed_management_type=mgmt["intervention_type"],
                 prior_history_index=prior_history_index,
+                source_observation_ids=ev_obs_ids,
+                spatial_support_signature=ev_spatial_sig,
+                event_slot=mgmt.get("event_slot"),
             )
             evaluated_interventions.append(ev_res)
 
@@ -618,6 +637,18 @@ class CausalInterventionEvaluator:
                     source_norm = "sentinel2"
                 elif "sar_vv" in channels:
                     source_norm = "sentinel1"
+            obs_ids_raw = step.get("source_observation_ids")
+            if isinstance(obs_ids_raw, (list, tuple)):
+                src_obs_ids = [str(x).strip() for x in obs_ids_raw if str(x).strip()]
+            else:
+                cand_obs = str(step.get("observation_id") or step.get("scene_id") or "").strip()
+                src_obs_ids = [cand_obs] if cand_obs else []
+            spatial_sig = (
+                step.get("spatial_support_signature")
+                or step.get("spatial_support")
+                or step.get("zone_id")
+                or step.get("centroid")
+            )
             rows.append((
                 acq_dt,
                 {
@@ -627,6 +658,8 @@ class CausalInterventionEvaluator:
                     "source": source_norm,
                     "obs_channels": channels,
                     "state_means": state_means,
+                    "source_observation_ids": src_obs_ids,
+                    "spatial_support_signature": spatial_sig,
                 },
             ))
         rows.sort(key=lambda item: (item[0], item[1]["scene_id"]))
@@ -727,6 +760,19 @@ class CausalInterventionEvaluator:
                     else (ev.get("volume_mm") if ev.get("volume_mm") is not None else ev.get("quantity"))
                 )
                 ev_id = str(ev.get("event_id") or ev.get("id") or "")
+                raw_obs_ids = ev.get("source_observation_ids")
+                if isinstance(raw_obs_ids, (list, tuple)):
+                    ev_obs_ids = [str(x).strip() for x in raw_obs_ids if str(x).strip()]
+                else:
+                    single_obs = str(ev.get("observation_id") or "").strip()
+                    ev_obs_ids = [single_obs] if single_obs else []
+                ev_spatial = (
+                    ev.get("spatial_support_signature")
+                    or ev.get("spatial_support")
+                    or ev.get("zone_id")
+                    or ev.get("centroid")
+                )
+                ev_slot = str(ev.get("event_slot") or ev.get("slot") or ev_id or "").strip() or None
             else:
                 raw_type = str(getattr(ev, "event_type", None) or getattr(ev, "type", "") or "")
                 raw_status_val = (
@@ -754,6 +800,18 @@ class CausalInterventionEvaluator:
                 )
                 amt = getattr(ev, "amount_mm", None) or getattr(ev, "quantity", None)
                 ev_id = str(getattr(ev, "event_id", None) or getattr(ev, "id", "") or "")
+                raw_obs_ids = getattr(ev, "source_observation_ids", None)
+                ev_obs_ids = (
+                    [str(x).strip() for x in raw_obs_ids if str(x).strip()]
+                    if isinstance(raw_obs_ids, (list, tuple))
+                    else []
+                )
+                ev_spatial = (
+                    getattr(ev, "spatial_support_signature", None)
+                    or getattr(ev, "spatial_support", None)
+                    or getattr(ev, "zone_id", None)
+                )
+                ev_slot = str(getattr(ev, "event_slot", None) or ev_id or "").strip() or None
 
             norm_type = _normalize_management_type(raw_type)
             if norm_type is None:
@@ -853,6 +911,9 @@ class CausalInterventionEvaluator:
                 "event_time": ev_dt.isoformat(),
                 "knowledge_time": ev_k.isoformat(),
                 "amount_mm": _finite_float(amt),
+                "source_observation_ids": ev_obs_ids,
+                "spatial_support_signature": ev_spatial,
+                "event_slot": ev_slot,
             })
         confirmed.sort(key=lambda item: (item["event_dt"], item["event_id"]))
         unconfirmed.sort(key=lambda item: (item["event_time"], item["event_id"]))
@@ -1116,7 +1177,17 @@ class CausalInterventionEvaluator:
                 if not triggered:
                     continue
                 event_id = f"anom_{anom_type}_{seq:03d}"
-                event_key = self._make_event_key(anom_type, curr_dt)
+                curr_obs_ids = list(curr.get("source_observation_ids") or ())
+                if not curr_obs_ids and curr.get("scene_id"):
+                    curr_obs_ids = [str(curr["scene_id"])]
+                curr_spatial_sig = curr.get("spatial_support_signature")
+                event_key = self._make_event_key(
+                    anom_type,
+                    curr_dt,
+                    acquisition_time=curr["acquisition_time"],
+                    source_observation_ids=curr_obs_ids,
+                    spatial_support_signature=curr_spatial_sig,
+                )
                 confounded = bool(window_rain >= self.rain_confounder_mm)
                 lifecycle = self._build_structured_event_lifecycle(
                     event_id=event_id,
@@ -1137,6 +1208,8 @@ class CausalInterventionEvaluator:
                     confounded=confounded,
                     confirmed_management_type=None,
                     prior_history_index=prior_history_index,
+                    source_observation_ids=curr_obs_ids,
+                    spatial_support_signature=curr_spatial_sig,
                 )
                 anomalies.append({
                     "event_id": event_id,
@@ -1833,26 +1906,92 @@ class CausalInterventionEvaluator:
         }
 
     @staticmethod
-    def _make_event_key(event_type: str, event_dt: datetime) -> str:
+    def _make_event_key(
+        event_type: str,
+        event_dt: datetime,
+        *,
+        acquisition_time: Optional[str] = None,
+        source_observation_ids: Optional[Sequence[Any]] = None,
+        spatial_support_signature: Optional[Any] = None,
+        event_slot: Optional[str] = None,
+    ) -> str:
         etype = str(event_type or "unknown").strip().lower() or "unknown"
-        return f"{etype}:{event_dt.date().isoformat()}"
+        dt_utc = (
+            event_dt.astimezone(timezone.utc)
+            if event_dt.tzinfo is not None
+            else event_dt.replace(tzinfo=timezone.utc)
+        )
+        acq_iso = str(acquisition_time or dt_utc.isoformat()).strip()
+        obs_ids = sorted({str(x).strip() for x in (source_observation_ids or ()) if str(x).strip()})
+        if isinstance(spatial_support_signature, Mapping):
+            spatial_sig = json.dumps(
+                spatial_support_signature, sort_keys=True, separators=(",", ":"), default=str, ensure_ascii=True
+            )
+        elif isinstance(spatial_support_signature, (list, tuple)):
+            spatial_sig = json.dumps(
+                list(spatial_support_signature), sort_keys=True, separators=(",", ":"), default=str, ensure_ascii=True
+            )
+        else:
+            spatial_sig = str(spatial_support_signature or "").strip()
+        slot_str = str(event_slot or "").strip()
+        anchor = {
+            "event_type": etype,
+            "acquisition_time": acq_iso,
+            "source_observation_ids": obs_ids,
+            "spatial_support_signature": spatial_sig,
+            "event_slot": slot_str,
+        }
+        short_disambig = hashlib.sha256(
+            json.dumps(anchor, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        ).hexdigest()[:12]
+        return f"{etype}:{dt_utc.date().isoformat()}:{short_disambig}"
 
     @staticmethod
     def _index_prior_event_history(
         prior_event_history: Optional[Sequence[Mapping[str, Any]]],
     ) -> Dict[str, List[Dict[str, Any]]]:
-        """Index persisted prior cycle event/hypothesis revisions by deterministic ``event_key`` (and ``event_id``)."""
+        """Index persisted prior cycle event/hypothesis revisions by deterministic ``event_key`` (and ``event_id``) in O(1) space per entry."""
         indexed_raw: Dict[str, List[Tuple[int, str, int, Dict[str, Any]]]] = {}
         for orig_idx, raw_entry in enumerate(prior_event_history or ()):
             if not isinstance(raw_entry, Mapping):
                 continue
-            entry = copy.deepcopy(dict(raw_entry))
+            entry = dict(raw_entry)
             # Support nested lifecycle / payload forms as well as flat persisted SQLite rows
-            s1 = entry.get("stage_1_physical_change") if isinstance(entry.get("stage_1_physical_change"), Mapping) else {}
-            s5 = entry.get("stage_5_hypothesis_revision") if isinstance(entry.get("stage_5_hypothesis_revision"), Mapping) else {}
-            s6 = entry.get("stage_6_transferable_learning_signals") if isinstance(entry.get("stage_6_transferable_learning_signals"), Mapping) else {}
-            payload = entry.get("revision_payload") if isinstance(entry.get("revision_payload"), Mapping) else (
-                entry.get("payload") if isinstance(entry.get("payload"), Mapping) else {}
+            payload = (
+                entry.get("revision")
+                if isinstance(entry.get("revision"), Mapping)
+                else (
+                    entry.get("revision_payload")
+                    if isinstance(entry.get("revision_payload"), Mapping)
+                    else (entry.get("payload") if isinstance(entry.get("payload"), Mapping) else {})
+                )
+            )
+            s1 = (
+                entry.get("stage_1_physical_change")
+                if isinstance(entry.get("stage_1_physical_change"), Mapping)
+                else (
+                    payload.get("stage_1_physical_change")
+                    if isinstance(payload.get("stage_1_physical_change"), Mapping)
+                    else {}
+                )
+            )
+            s5 = (
+                entry.get("stage_5_hypothesis_revision")
+                if isinstance(entry.get("stage_5_hypothesis_revision"), Mapping)
+                else (
+                    payload.get("stage_5_hypothesis_revision")
+                    if isinstance(payload.get("stage_5_hypothesis_revision"), Mapping)
+                    else {}
+                )
+            )
+            s6 = (
+                entry.get("stage_6_transferable_learning_signals")
+                if isinstance(entry.get("stage_6_transferable_learning_signals"), Mapping)
+                else (
+                    payload.get("stage_6_transferable_learning_signals")
+                    if isinstance(payload.get("stage_6_transferable_learning_signals"), Mapping)
+                    else {}
+                )
             )
 
             ev_key = str(
@@ -1864,6 +2003,7 @@ class CausalInterventionEvaluator:
             ).strip()
             ev_id = str(
                 entry.get("event_id")
+                or s5.get("event_id")
                 or s6.get("event_id")
                 or payload.get("event_id")
                 or ""
@@ -1896,8 +2036,10 @@ class CausalInterventionEvaluator:
             top_h = (
                 entry.get("top_hypothesis")
                 or entry.get("revised_top_hypothesis")
+                or s5.get("top_hypothesis")
                 or s6.get("top_hypothesis")
                 or payload.get("top_hypothesis")
+                or payload.get("revised_top_hypothesis")
             )
             rev_conf = _finite_float(
                 entry.get("revised_confidence")
@@ -1909,9 +2051,13 @@ class CausalInterventionEvaluator:
                         entry.get("confidence")
                         if entry.get("confidence") is not None
                         else (
-                            s6.get("revised_confidence")
-                            if s6.get("revised_confidence") is not None
-                            else payload.get("revised_confidence")
+                            s5.get("revised_confidence")
+                            if s5.get("revised_confidence") is not None
+                            else (
+                                s6.get("revised_confidence")
+                                if s6.get("revised_confidence") is not None
+                                else payload.get("revised_confidence")
+                            )
                         )
                     )
                 )
@@ -1950,19 +2096,38 @@ class CausalInterventionEvaluator:
             except (TypeError, ValueError):
                 rev_idx_int = 0
 
-            normalized = copy.deepcopy(entry)
+            normalized: Dict[str, Any] = {}
             if ev_key:
                 normalized["event_key"] = ev_key
             if ev_id:
-                normalized.setdefault("event_id", ev_id)
+                normalized["event_id"] = ev_id
+            if ev_type:
+                normalized["event_type"] = ev_type
             if top_h is not None:
                 normalized["top_hypothesis"] = str(top_h)
             if rev_conf is not None:
                 normalized["revised_confidence"] = round(float(rev_conf), 6)
             if as_of_str:
-                normalized.setdefault("as_of_cutoff", as_of_str)
+                normalized["as_of_cutoff"] = as_of_str
             if rev_idx_int > 0:
                 normalized["cycle_revision_index"] = rev_idx_int
+            prior_rev_sha = str(
+                entry.get("revision_sha256")
+                or s5.get("revision_sha256")
+                or payload.get("revision_sha256")
+                or ""
+            ).strip()
+            if prior_rev_sha:
+                normalized["revision_sha256"] = prior_rev_sha
+            prev_rev_sha_link = str(
+                entry.get("prev_revision_sha256")
+                or entry.get("previous_revision_sha256")
+                or s5.get("previous_revision_sha256")
+                or payload.get("prev_revision_sha256")
+                or ""
+            ).strip()
+            if prev_rev_sha_link:
+                normalized["previous_revision_sha256"] = prev_rev_sha_link
             normalized["rewrites_historical_knowledge"] = False
 
             keys_to_register: List[str] = []
@@ -1972,14 +2137,14 @@ class CausalInterventionEvaluator:
                 keys_to_register.append(ev_id)
 
             for k in keys_to_register:
-                indexed_raw.setdefault(k, []).append((rev_idx_int, as_of_str, orig_idx, copy.deepcopy(normalized)))
+                indexed_raw.setdefault(k, []).append((rev_idx_int, as_of_str, orig_idx, dict(normalized)))
 
         out: Dict[str, List[Dict[str, Any]]] = {}
         for k, bucket in indexed_raw.items():
             bucket.sort(key=lambda tup: (tup[0], tup[1], tup[2]))
             ordered_items: List[Dict[str, Any]] = []
             for seq_i, (_, _, _, item_dict) in enumerate(bucket, start=1):
-                item_copy = copy.deepcopy(item_dict)
+                item_copy = dict(item_dict)
                 if not item_copy.get("cycle_revision_index"):
                     item_copy["cycle_revision_index"] = seq_i
                 ordered_items.append(item_copy)
@@ -1996,12 +2161,15 @@ class CausalInterventionEvaluator:
         event_key: str = "",
         event_id: str = "",
         prior_cycle_entries: Sequence[Mapping[str, Any]] = (),
+        acquisition_time: Optional[str] = None,
+        source_observation_ids: Optional[Sequence[Any]] = None,
+        spatial_support_signature: Optional[Any] = None,
     ) -> Dict[str, Any]:
-        """Append-only hypothesis revision driven strictly by post-event observations <= eff_cutoff.
+        """Append-only O(1) linked hypothesis revision driven strictly by post-event observations <= eff_cutoff.
 
-        Preserves all prior persisted cycle revisions (``prior_cycle_revisions``) verbatim
-        without overwriting or deleting them, and appends the current cycle's revision entry
-        with ``rewrites_historical_knowledge=False`` (V4.3-G).
+        Links to prior persisted cycle revisions via ``previous_revision_sha256``,
+        ``prior_revision_count``, and ``cycle_revision_index`` without copying nested
+        history lists (``rewrites_historical_knowledge=False``, V44-E).
         """
         prior_map: Dict[str, float] = {
             str(item["hypothesis"]): float(item["prior_plausibility"])
@@ -2125,20 +2293,27 @@ class CausalInterventionEvaluator:
                 "support_direction": direction,
             })
 
-        # Cross-cycle append-only persistent revision continuity (V4.3-G)
-        preserved_prior_revisions: List[Dict[str, Any]] = [
-            copy.deepcopy(dict(entry)) for entry in (prior_cycle_entries or ())
-        ]
-        cycle_revision_index = len(preserved_prior_revisions) + 1
+        # Cross-cycle append-only O(1) linked revision continuity (V4.3-G / V44-E)
+        prior_list = [dict(entry) for entry in (prior_cycle_entries or ()) if isinstance(entry, Mapping)]
+        last_prior = prior_list[-1] if prior_list else None
+        last_prior_idx = int(last_prior.get("cycle_revision_index") or 0) if last_prior is not None else 0
+        prior_revision_count = max(len(prior_list), last_prior_idx)
+        cycle_revision_index = prior_revision_count + 1
         top_rev = revised_hypotheses[0]
         cur_top_h = str(top_rev["hypothesis"])
         cur_top_conf = round(float(top_rev["revised_plausibility"]), 6)
 
+        previous_revision_sha256: Optional[str] = None
         previous_cycle_top_hypothesis: Optional[str] = None
         previous_cycle_confidence: Optional[float] = None
         confidence_delta_since_prior_cycle: Optional[float] = None
-        if preserved_prior_revisions:
-            last_prior = preserved_prior_revisions[-1]
+        if last_prior is not None:
+            raw_prev_sha = str(
+                last_prior.get("revision_sha256")
+                or last_prior.get("previous_revision_sha256")
+                or ""
+            ).strip()
+            previous_revision_sha256 = raw_prev_sha or None
             raw_prev_h = last_prior.get("top_hypothesis")
             previous_cycle_top_hypothesis = str(raw_prev_h) if raw_prev_h is not None else None
             previous_cycle_confidence = _finite_float(last_prior.get("revised_confidence"))
@@ -2146,32 +2321,23 @@ class CausalInterventionEvaluator:
                 previous_cycle_confidence = round(previous_cycle_confidence, 6)
                 confidence_delta_since_prior_cycle = round(cur_top_conf - previous_cycle_confidence, 6)
 
-        current_cycle_revision_entry = {
-            "event_key": event_key,
-            "event_id": event_id,
-            "cycle_revision_index": cycle_revision_index,
-            "as_of_cutoff": eff_cutoff.isoformat(),
-            "top_hypothesis": cur_top_h,
-            "revised_confidence": cur_top_conf,
-            "previous_cycle_top_hypothesis": previous_cycle_top_hypothesis,
-            "previous_cycle_confidence": previous_cycle_confidence,
-            "confidence_delta_since_prior_cycle": confidence_delta_since_prior_cycle,
-            "observed_horizons_count": int(subsequent_observations.get("observed_horizons_count") or 0),
-            "rewrites_historical_knowledge": False,
-        }
-        cycle_revision_history = preserved_prior_revisions + [current_cycle_revision_entry]
-
         return {
             "event_key": event_key,
+            "event_id": event_id,
             "rewrites_historical_knowledge": False,
             "as_of_cutoff": eff_cutoff.isoformat(),
+            "acquisition_time": acquisition_time,
+            "source_observation_ids": [str(x) for x in (source_observation_ids or ())],
+            "spatial_support_signature": spatial_support_signature,
+            "top_hypothesis": cur_top_h,
+            "revised_confidence": cur_top_conf,
             "revision_applied": len(revision_log) > 0,
             "cycle_revision_index": cycle_revision_index,
+            "prior_revision_count": prior_revision_count,
+            "previous_revision_sha256": previous_revision_sha256,
             "previous_cycle_top_hypothesis": previous_cycle_top_hypothesis,
             "previous_cycle_confidence": previous_cycle_confidence,
             "confidence_delta_since_prior_cycle": confidence_delta_since_prior_cycle,
-            "prior_cycle_revisions": preserved_prior_revisions,
-            "cycle_revision_history": cycle_revision_history,
             "prior_hypotheses": [dict(item) for item in prior_hypotheses],
             "revised_hypotheses": revised_hypotheses,
             "revision_log": revision_log,
@@ -2198,9 +2364,29 @@ class CausalInterventionEvaluator:
         confounded: bool,
         confirmed_management_type: Optional[str],
         prior_history_index: Optional[Mapping[str, List[Dict[str, Any]]]] = None,
+        source_observation_ids: Optional[Sequence[Any]] = None,
+        spatial_support_signature: Optional[Any] = None,
+        event_slot: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Build the complete 6-stage bitemporal structured historical event lifecycle (V4.2-E / V4.3-G)."""
-        event_key = self._make_event_key(event_type, event_dt)
+        """Build the complete 6-stage bitemporal structured historical event lifecycle (V4.2-E / V4.3-G / V44-E)."""
+        eff_obs_ids = list(source_observation_ids or ())
+        if not eff_obs_ids and event_step is not None:
+            eff_obs_ids = list(event_step.get("source_observation_ids") or ())
+            if not eff_obs_ids and event_step.get("scene_id"):
+                eff_obs_ids = [str(event_step["scene_id"])]
+        eff_spatial_sig = (
+            spatial_support_signature
+            if spatial_support_signature is not None
+            else (event_step.get("spatial_support_signature") if event_step is not None else None)
+        )
+        event_key = self._make_event_key(
+            event_type,
+            event_dt,
+            acquisition_time=event_dt.isoformat(),
+            source_observation_ids=eff_obs_ids,
+            spatial_support_signature=eff_spatial_sig,
+            event_slot=event_slot,
+        )
 
         # Stage 1: Physical Change Detection
         modality = self._infer_change_modality(variable_or_channel, event_type, event_step)
@@ -2263,6 +2449,9 @@ class CausalInterventionEvaluator:
             event_key=event_key,
             event_id=event_id,
             prior_cycle_entries=prior_entries,
+            acquisition_time=event_dt.isoformat(),
+            source_observation_ids=eff_obs_ids,
+            spatial_support_signature=eff_spatial_sig,
         )
 
         # Stage 6: Non-Circular Transferable Learning Signals (causal_proof_claimed ALWAYS False)
@@ -2284,6 +2473,7 @@ class CausalInterventionEvaluator:
             "event_type": event_type,
             "event_category": event_category,
             "timestamp": event_dt.isoformat(),
+            "acquisition_time": event_dt.isoformat(),
             "as_of_cutoff": eff_cutoff.isoformat(),
             "pre_water_balance_mm": stage_3["water_balance_mm"],
             "pre_vigor": stage_3["pre_event_latent_state"]["vigor"],
@@ -2292,6 +2482,10 @@ class CausalInterventionEvaluator:
             "top_hypothesis": top_revised["hypothesis"],
             "revised_confidence": top_revised["revised_plausibility"],
             "cycle_revision_index": stage_5["cycle_revision_index"],
+            "prior_revision_count": stage_5["prior_revision_count"],
+            "previous_revision_sha256": stage_5["previous_revision_sha256"],
+            "source_observation_ids": eff_obs_ids,
+            "spatial_support_signature": eff_spatial_sig,
             "confounded": bool(confounded),
             "causal_proof_claimed": False,
         }
@@ -2301,6 +2495,9 @@ class CausalInterventionEvaluator:
             "event_key": event_key,
             "event_type": event_type,
             "event_category": event_category,
+            "acquisition_time": event_dt.isoformat(),
+            "source_observation_ids": eff_obs_ids,
+            "spatial_support_signature": eff_spatial_sig,
             "stage_1_physical_change": stage_1,
             "stage_2_competing_hypotheses": stage_2,
             "stage_3_physical_context": stage_3,

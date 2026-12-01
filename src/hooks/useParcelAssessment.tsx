@@ -43,7 +43,11 @@ import {
   isAssessmentStaleForCropCycle,
   canonicalPublicationToAssessment,
 } from "@/lib/agribrain/parcel-assessment-contract";
-import { classifyCanonicalHeadValidation } from "@/lib/agribrain/layer10-request-state.mjs";
+import {
+  classifyCanonicalHeadValidation,
+  classifyPublicationEnvelopeState,
+  shouldStopPublicationPolling,
+} from "@/lib/agribrain/layer10-request-state.mjs";
 
 export {
   PARCEL_ASSESSMENT_CONTRACT_VERSION,
@@ -197,7 +201,7 @@ export function ParcelAssessmentProvider({
 
         if (!isLatest()) return null;
 
-        const json = await res.json();
+        const json = await res.json().catch(() => ({}));
         if (!isLatest()) return null;
 
         if (options?.snapshotId && (!res.ok || json.available === false || json.status !== "fresh")) {
@@ -212,6 +216,36 @@ export function ParcelAssessmentProvider({
           setRawPublication(null);
           setState({ status: "invalid", reason });
           return null;
+        }
+
+        if (!res.ok && [400, 401, 403, 404].includes(res.status)) {
+          const reason = json.error || json.reason || `Assessment request failed (${res.status})`;
+          setRawPublication(null);
+          setState({ status: "unavailable", reason });
+          return null;
+        }
+
+        if (!options?.forceRefresh) {
+          const initialEnvelope = classifyPublicationEnvelopeState({
+            httpStatus: res.status,
+            snapshot: json,
+          });
+          if (
+            initialEnvelope.state === "completed_invalid"
+            || res.status === 422
+            || json.status === "invalid_envelope"
+            || json.reason === "publication_identity_temporal_envelope_missing"
+          ) {
+            const reason = json.reason || json.error || "publication_identity_temporal_envelope_missing";
+            setRawPublication(null);
+            setState({ status: "invalid", reason });
+            return null;
+          }
+          if (initialEnvelope.state === "withheld") {
+            setRawPublication(null);
+            setState({ status: "unavailable", reason: "awaiting_scientific_admission" });
+            return null;
+          }
         }
 
         const previousSnapshotId = res.ok && json.available !== false && json.status === "fresh"
@@ -304,7 +338,7 @@ export function ParcelAssessmentProvider({
               body: JSON.stringify({ plotId }),
             });
             if (!isLatest()) return null;
-            const pubJson = await pubRes.json();
+            const pubJson = await pubRes.json().catch(() => ({}));
             if (!isLatest()) return null;
 
             if (pubRes.status === 409 || pubJson.reason === "canonical_head_validation_failed") {
@@ -355,6 +389,43 @@ export function ParcelAssessmentProvider({
                 setState({ status: "invalid", reason });
                 return null;
               }
+            }
+
+            if (shouldStopPublicationPolling({
+              httpStatus: pubRes.status,
+              ok: pubRes.ok,
+              body: pubJson,
+            })) {
+              const envelope = classifyPublicationEnvelopeState({
+                httpStatus: pubRes.status,
+                snapshot: pubJson,
+              });
+              if (
+                envelope.state === "completed_invalid"
+                || pubRes.status === 422
+                || pubJson.status === "invalid_envelope"
+                || pubJson.reason === "publication_identity_temporal_envelope_missing"
+              ) {
+                const reason = pubJson.reason || pubJson.error || "publication_identity_temporal_envelope_missing";
+                setRawPublication(null);
+                setState({ status: "invalid", reason });
+                return null;
+              }
+              if (envelope.state === "withheld") {
+                setRawPublication(null);
+                setState({ status: "unavailable", reason: "awaiting_scientific_admission" });
+                return null;
+              }
+              const reason =
+                pubJson.workerState?.workerState?.error
+                || pubJson.workerState?.error
+                || pubJson.error
+                || pubJson.reason
+                || envelope.reason
+                || `Canonical publication polling stopped (${pubRes.status})`;
+              setRawPublication(null);
+              setState({ status: "unavailable", reason });
+              return null;
             }
 
             await new Promise<void>((resolve) => setTimeout(resolve, 500));

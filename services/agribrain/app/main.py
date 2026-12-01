@@ -2200,9 +2200,16 @@ def _build_external_acquisition_adapter(
     query_external_catalog: bool,
     refresh_weather: bool,
 ):
-    """Build SatelliteCatalogueAcquisitionAdapter wired to real CDSE STAC + Open-Meteo ERA5."""
+    """Build SatelliteCatalogueAcquisitionAdapter wired to real CDSE STAC, Process API downloader, queue & ERA5."""
+    from services.agribrain.layer05_asmae.history.acquisition_queue import (
+        CDSEProcessBandDownloader,
+        PersistentAcquisitionQueue,
+    )
     from services.agribrain.layer05_asmae.history.archive_completeness import (
         SatelliteCatalogueAcquisitionAdapter,
+    )
+    from services.agribrain.layer05_asmae.history.physical_observation_store import (
+        ContentAddressedObservationStore,
     )
 
     artifacts_dir = Path(ctx["artifacts_dir"])
@@ -2214,11 +2221,33 @@ def _build_external_acquisition_adapter(
         / plot_id
         / "historical_weather_cache.json"
     )
+    observation_store = ContentAddressedObservationStore(artifacts_dir / "observation_store")
+    acquisition_queue = PersistentAcquisitionQueue(artifacts_dir / "acquisition_queue.sqlite3")
+    manifest_path = (
+        artifacts_dir
+        / "archive_catalogue_manifests"
+        / f"{plot_id}_cdse_2015_manifest.json"
+    )
+
+    offline_env = os.getenv("AGRIBRAIN_OFFLINE", "0").strip().lower() in {"1", "true", "yes"}
+    has_cdse_creds = bool(
+        os.getenv("SENTINEL_HUB_CLIENT_ID", "").strip()
+        and os.getenv("SENTINEL_HUB_CLIENT_SECRET", "").strip()
+    )
+    download_fn = None
+    if not offline_env and has_cdse_creds:
+        downloader = CDSEProcessBandDownloader(observation_store)
+        download_fn = downloader.download_item
+
     return SatelliteCatalogueAcquisitionAdapter(
         default_polygon_geojson=ctx.get("polygon_geojson"),
         query_external_catalog=bool(query_external_catalog),
+        download_fn=download_fn,
         default_refresh_weather=bool(refresh_weather),
         weather_cache_path=weather_cache_path,
+        manifest_path=manifest_path,
+        acquisition_queue=acquisition_queue,
+        observation_store=observation_store,
     )
 
 
@@ -2427,6 +2456,31 @@ def api_v2_asmae_scheduler_status(
         }
     )
     return status_out
+
+
+@app.get("/v2/asmae/acquisition-queue/status")
+def api_v2_asmae_acquisition_queue_status(
+    plot_id: Optional[str] = Query(default=None),
+    namespace: PlotNamespace = Depends(require_internal_service_request),
+):
+    """Inspect durable SQLite WAL historical acquisition queue & content-addressed observation store status."""
+    from services.agribrain.layer05_asmae.history.acquisition_queue import (
+        PersistentAcquisitionQueue,
+    )
+    from services.agribrain.layer05_asmae.history.physical_observation_store import (
+        ContentAddressedObservationStore,
+    )
+
+    artifacts_dir = Path(
+        os.environ.get("AGRIBRAIN_ARTIFACTS_DIR") or (Path(__file__).resolve().parents[1] / "artifacts")
+    )
+    queue = PersistentAcquisitionQueue(artifacts_dir / "acquisition_queue.sqlite3")
+    store = ContentAddressedObservationStore(artifacts_dir / "observation_store")
+    return {
+        "tenant_id": namespace.tenant_id,
+        "queue": queue.get_queue_summary(plot_id=plot_id),
+        "observation_store": store.summary(),
+    }
 
 
 @app.post("/v2/asmae/scheduler/run-due")

@@ -25,7 +25,7 @@ assert.ok(helperSource.startsWith("const FARMER_ZONE_EXPLAINER"));
 const ctx = {};
 vm.createContext(ctx);
 vm.runInContext(
-  stripTypeScriptTypes(helperSource + "\nglobalThis.explain = _getFarmerExplain;", { mode: "transform" }),
+  stripTypeScriptTypes(helperSource + "\nglobalThis.explain = _getFarmerExplain;", { mode: "strip" }),
   ctx,
 );
 

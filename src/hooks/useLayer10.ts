@@ -46,10 +46,12 @@ import {
   buildLayer10RequestIdentity,
   buildRenderViewIdentity,
   classifyCanonicalHeadValidation,
+  classifyPublicationEnvelopeState,
   isLatestLayer10Request,
   normalizeSourcePolicy,
   resolveCompoundRenderAttribution,
   shouldRetainLastKnownGood,
+  shouldStopPublicationPolling,
   type SourcePolicy,
 } from "@/lib/agribrain/layer10-request-state.mjs";
 import {
@@ -1366,7 +1368,7 @@ export function Layer10Provider({
                 snapshotId: options?.snapshotId,
               }),
             });
-            const cacheJson = await cacheRes.json();
+            const cacheJson = await cacheRes.json().catch(() => ({}));
             if (!isLatestRequest()) return;
 
             if (options?.snapshotId && (
@@ -1379,6 +1381,34 @@ export function Layer10Provider({
 
             if (cacheJson.reason === "canonical_head_validation_failed" || cacheRes.status === 409) {
               throw new Error(cacheJson.error || "Canonical publication head failed integrity validation");
+            }
+
+            if (!cacheRes.ok && [400, 401, 403, 404].includes(cacheRes.status)) {
+              throw new Error(
+                `Canonical publication head request failed (${cacheRes.status}): ${cacheJson.error || cacheJson.reason || "unavailable"}`,
+              );
+            }
+
+            const cacheEnvelope = classifyPublicationEnvelopeState({
+              httpStatus: cacheRes.status,
+              snapshot: cacheJson,
+            });
+            if (
+              cacheEnvelope.state === "completed_invalid"
+              || cacheRes.status === 422
+              || cacheJson.status === "invalid_envelope"
+              || cacheJson.reason === "publication_identity_temporal_envelope_missing"
+            ) {
+              throw new Error(
+                `Canonical publication head envelope integrity validation failed: ${cacheJson.reason || cacheJson.error || "publication_identity_temporal_envelope_missing"}`,
+              );
+            }
+            if (cacheEnvelope.state === "withheld") {
+              setPublication({
+                data: null,
+                error: "awaiting_scientific_admission",
+              });
+              return;
             }
 
             if (
@@ -1451,7 +1481,7 @@ export function Layer10Provider({
               signal: controller.signal,
               body: JSON.stringify({ plotId }),
             });
-            const publicationJson = await publicationRes.json();
+            const publicationJson = await publicationRes.json().catch(() => ({}));
             if (!isLatestRequest()) return;
             if (
               publicationRes.status === 409
@@ -1474,16 +1504,53 @@ export function Layer10Provider({
               runData = canonicalPublicationToRunData(publicationJson, plotId);
               break;
             }
-            const workerStatus = String(
-              publicationJson.workerState?.workerState?.status
-              || publicationJson.workerState?.status
-              || "",
-            ).toLowerCase();
-            if (["failed", "superseded"].includes(workerStatus)) {
+
+            if (shouldStopPublicationPolling({
+              httpStatus: publicationRes.status,
+              ok: publicationRes.ok,
+              body: publicationJson,
+            })) {
+              const envelope = classifyPublicationEnvelopeState({
+                httpStatus: publicationRes.status,
+                snapshot: publicationJson,
+              });
+              if (
+                envelope.state === "completed_invalid"
+                || publicationRes.status === 422
+                || publicationJson.status === "invalid_envelope"
+                || publicationJson.reason === "publication_identity_temporal_envelope_missing"
+              ) {
+                throw new Error(
+                  `Canonical publication head envelope integrity validation failed: ${publicationJson.reason || publicationJson.error || "publication_identity_temporal_envelope_missing"}`,
+                );
+              }
+              if (envelope.state === "withheld") {
+                setPublication({
+                  data: null,
+                  error: "awaiting_scientific_admission",
+                });
+                return;
+              }
+              const workerStatus = String(
+                publicationJson.workerState?.workerState?.status
+                || publicationJson.workerState?.durable_job?.status
+                || publicationJson.workerState?.asmae_job?.status
+                || publicationJson.workerState?.status
+                || publicationJson.status
+                || "",
+              ).toLowerCase();
+              if (["failed", "superseded", "expired"].includes(workerStatus)) {
+                throw new Error(
+                  publicationJson.workerState?.workerState?.error
+                  || publicationJson.workerState?.error
+                  || `ASMAE publication failed (${workerStatus})`,
+                );
+              }
               throw new Error(
-                publicationJson.workerState?.workerState?.error
-                || publicationJson.workerState?.error
-                || `ASMAE publication failed (${workerStatus})`,
+                publicationJson.error
+                || publicationJson.reason
+                || envelope.reason
+                || `Canonical publication polling stopped (${publicationRes.status})`,
               );
             }
             await new Promise<void>((resolve, reject) => {
@@ -1653,7 +1720,9 @@ export function Layer10Provider({
         const errMessage = e instanceof Error ? e.message : "Unknown error";
         const isIdentityFailure = errMessage.includes("Assessment identity validation failed") ||
                                   errMessage.includes("Invalid ParcelAssessmentIdentity") ||
-                                  errMessage.includes("integrity validation failed");
+                                  errMessage.includes("integrity validation failed") ||
+                                  errMessage.includes("publication_identity_temporal_envelope_missing") ||
+                                  errMessage.includes("invalid_envelope");
         setPublication((previous) =>
           isLatestLayer10Request(
             requestSequenceRef.current,

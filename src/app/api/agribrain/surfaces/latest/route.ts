@@ -3,7 +3,10 @@ import { prisma } from "@/lib/db";
 import { getSession } from "@/lib/session";
 import { authorizePlot } from "@/lib/agribrain/authorize-plot";
 import { buildSignedInternalHeaders } from "@/lib/agribrain/internal-service-auth";
-import { classifyCanonicalHeadValidation } from "@/lib/agribrain/layer10-request-state.mjs";
+import {
+  classifyCanonicalHeadValidation,
+  classifyPublicationEnvelopeState,
+} from "@/lib/agribrain/layer10-request-state.mjs";
 
 function buildDefaultAsmaeProof() {
   return {
@@ -106,6 +109,25 @@ async function handleSurfacesRequest(request: NextRequest, plotIdParam?: string)
           reason: snapJson.reason || "canonical_head_schema_stale",
         });
       }
+      if (snapJson?.available === false && !snapJson?.refreshRequired) {
+        const unavailableEnvelope = classifyPublicationEnvelopeState({
+          snapshot: snapJson,
+          validationState: "valid",
+        });
+        if (unavailableEnvelope.state === "withheld") {
+          return NextResponse.json({
+            available: false,
+            status: "withheld",
+            reason: "awaiting_scientific_admission",
+            terminal: true,
+            plot_id: snapJson.plot_id || plotId,
+            plotId: snapJson.plot_id || plotId,
+            ...(snapJson.snapshot_id ? { snapshot_id: snapJson.snapshot_id, snapshotId: snapJson.snapshot_id } : {}),
+            ...(snapJson.published_at ? { published_at: snapJson.published_at, publishedAt: snapJson.published_at } : {}),
+            ...(snapJson.observation_window ? { observation_window: snapJson.observation_window, observationWindow: snapJson.observation_window } : {}),
+          });
+        }
+      }
       if (snapJson && snapJson.available !== false && snapJson.frontend_payload) {
         // The exact snapshot must pass the same publication integrity gates
         // as the current plot head; a namespace match alone is insufficient.
@@ -165,12 +187,51 @@ async function handleSurfacesRequest(request: NextRequest, plotIdParam?: string)
           };
         }
 
+        const envelopeState = classifyPublicationEnvelopeState({
+          snapshot: snapJson,
+          payload,
+          validationState,
+        });
+
+        if (envelopeState.state === "withheld") {
+          return NextResponse.json({
+            available: false,
+            status: "withheld",
+            reason: "awaiting_scientific_admission",
+            terminal: true,
+            tenant_id,
+            tenantId: tenant_id,
+            farm_id,
+            farmId: farm_id,
+            plot_id,
+            plotId: plot_id,
+            publication_id,
+            publicationId: publication_id,
+            intelligence_snapshot_id,
+            snapshot_id: intelligence_snapshot_id,
+            snapshotId: intelligence_snapshot_id,
+            published_at: published_at || null,
+            publishedAt: published_at || null,
+            observation_window: observation_window || null,
+            observationWindow: observation_window || null,
+            evidence_cutoff_at: null,
+            evidenceCutoffAt: null,
+            publication_authority: snapJson.publication_authority || payload.publication_authority || "DIAGNOSTIC_ONLY",
+            publicationAuthority: snapJson.publication_authority || payload.publication_authority || "DIAGNOSTIC_ONLY",
+            publication_status: payload.publication_status || snapJson.publication_status || null,
+            validation,
+            asmae_proof: payload.asmae_proof || snapJson.asmae_proof || buildDefaultAsmaeProof(),
+          });
+        }
+
         // Bridge validates and transfers authoritative publication envelope without synthesis
-        if (!published_at || !evidence_cutoff_at || !observation_window?.start || !observation_window?.end) {
+        if (envelopeState.state !== "completed_valid" || !published_at || !evidence_cutoff_at || !observation_window?.start || !observation_window?.end) {
           return NextResponse.json(
             {
               available: false,
+              status: "invalid_envelope",
               reason: "publication_identity_temporal_envelope_missing",
+              terminal: true,
               error: "Canonical publication envelope missing authoritative published_at, evidence_cutoff_at, or observation_window",
             },
             { status: 422 }
@@ -315,10 +376,32 @@ async function handleSurfacesRequest(request: NextRequest, plotIdParam?: string)
 
     if (progRes.ok) {
       const workerState = await progRes.json();
+      const workerEnvelope = classifyPublicationEnvelopeState({ workerState });
+      if (workerEnvelope.state === "failed_expired") {
+        return NextResponse.json({
+          available: false,
+          reason: workerEnvelope.reason || "canonical_head_not_published",
+          status: workerEnvelope.status,
+          terminal: true,
+          workerState,
+          plotId,
+        });
+      }
+      if (workerEnvelope.state === "withheld") {
+        return NextResponse.json({
+          available: false,
+          reason: "awaiting_scientific_admission",
+          status: "withheld",
+          terminal: true,
+          workerState,
+          plotId,
+        });
+      }
       return NextResponse.json({
         available: false,
         reason: "canonical_head_not_published",
         status: "generating",
+        terminal: false,
         workerState,
         plotId,
       });
@@ -331,6 +414,7 @@ async function handleSurfacesRequest(request: NextRequest, plotIdParam?: string)
     available: false,
     reason: "canonical_head_unavailable",
     status: "generating",
+    terminal: false,
     plotId,
   });
 }

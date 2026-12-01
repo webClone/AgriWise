@@ -149,6 +149,29 @@ class CropIntervalRecord:
     declared_at: Optional[str] = None
     confirmation_source: str = "unknown"
 
+    @property
+    def canonical_crop_cycle_id(self) -> str:
+        return str(self.record_id or "").strip()
+
+    @property
+    def canonical_confirmed_at(self) -> Optional[str]:
+        return self.known_from or self.declared_at
+
+    def to_canonical_issuance_binding(self) -> Dict[str, Any]:
+        """Return canonical issuance binding payload anchored to ``record_id``."""
+        cycle_id = self.canonical_crop_cycle_id
+        return {
+            "crop_cycle_id": cycle_id,
+            "crop_season_id": cycle_id,
+            "record_id": self.record_id,
+            "crop_code": self.crop_code,
+            "crop_identity_verified": bool(self.verified and self.confirmed and not self.synthetic_rejected),
+            "crop_confirmed_at": self.canonical_confirmed_at,
+            "crop_cycle_start": self.valid_from,
+            "crop_cycle_end": self.valid_to,
+            "confirmation_source": self.confirmation_source,
+        }
+
     def to_dict(self) -> Dict[str, Any]:
         return _to_json_safe(asdict(self))
 

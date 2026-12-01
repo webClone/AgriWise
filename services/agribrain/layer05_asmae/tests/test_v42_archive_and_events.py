@@ -1169,3 +1169,596 @@ def test_v43_p1_02_external_acquisition_adapter_refreshes_weather_when_enabled(t
     assert err_out["weather_refreshed"] is False
     assert "open_meteo_timeout" in str(err_out["weather_refresh_error"])
 
+
+# ===========================================================================
+# 5. V4.4 Tests: ContentAddressedObservationStore, PersistentAcquisitionQueue,
+#    CDSEProcessBandDownloader, & Production Wiring (V4.4-B / V4.4-C / V43-P1-01)
+# ===========================================================================
+
+def _build_mock_cdse_tar_bytes(
+    *,
+    sensor: str,
+    provider_product_id: str,
+    width: int = 12,
+    height: int = 12,
+    exact_binding: bool = True,
+) -> bytes:
+    import io
+    import tarfile
+    import tifffile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        if sensor == "S2":
+            band_arrays = {
+                "B02.tif": np.full((height, width), 0.05, dtype=np.float32),
+                "B03.tif": np.full((height, width), 0.07, dtype=np.float32),
+                "B04.tif": np.full((height, width), 0.08, dtype=np.float32),
+                "B05.tif": np.full((height, width), 0.12, dtype=np.float32),
+                "B08.tif": np.full((height, width), 0.42, dtype=np.float32),
+                "B11.tif": np.full((height, width), 0.18, dtype=np.float32),
+                "B12.tif": np.full((height, width), 0.11, dtype=np.float32),
+                "SCL.tif": np.full((height, width), 4, dtype=np.uint8),
+                "dataMask.tif": np.ones((height, width), dtype=np.uint8),
+            }
+            id_key = "sentinel2ProductId"
+        else:
+            band_arrays = {
+                "VV.tif": np.full((height, width), 0.14, dtype=np.float32),
+                "VH.tif": np.full((height, width), 0.03, dtype=np.float32),
+                "dataMask.tif": np.ones((height, width), dtype=np.uint8),
+            }
+            id_key = "sentinel1ProductId"
+
+        for fname, arr in band_arrays.items():
+            tbuf = io.BytesIO()
+            tifffile.imwrite(tbuf, arr)
+            raw = tbuf.getvalue()
+            ti = tarfile.TarInfo(name=fname)
+            ti.size = len(raw)
+            tar.addfile(ti, io.BytesIO(raw))
+
+        returned_pid = provider_product_id if exact_binding else "WRONG_PRODUCT_ID"
+        userdata = {
+            "expectedProductId": provider_product_id,
+            "unidentifiedTileCount": 0,
+            "tiles": [
+                {
+                    id_key: returned_pid,
+                    "productId": returned_pid,
+                    "tileId": "31SDA",
+                    "orbitId": 108,
+                    "relativeOrbitNumber": 108,
+                    "orbitDirection": "DESCENDING",
+                }
+            ],
+        }
+        ud_bytes = json.dumps(userdata).encode("utf-8")
+        ui = tarfile.TarInfo(name="userdata.json")
+        ui.size = len(ud_bytes)
+        tar.addfile(ui, io.BytesIO(ud_bytes))
+    return buf.getvalue()
+
+
+def test_v44c_observation_store_global_deduplication_and_fail_closed_quota(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """V4.4-C: Global deduplication across plots (old/cmara), non-mutation of existing .SAFE, checksum & quota guards."""
+    import shutil
+    from collections import namedtuple
+    from services.agribrain.layer0.archive.raster_store import RasterStore
+    from services.agribrain.layer05_asmae.history.physical_observation_store import (
+        ContentAddressedObservationStore,
+        ContentIntegrityError,
+        StorageQuotaExceededError,
+    )
+
+    store_root = tmp_path / "obs_store"
+    obs_store = ContentAddressedObservationStore(
+        store_root,
+        max_storage_bytes=5_000_000,
+        min_free_disk_gb=0.0,
+    )
+
+    pid = "S2A_MSIL2A_20150704T103026_N0204_R108_T31SDA.SAFE"
+    bands = {
+        "B04": np.full((8, 8), 0.08, dtype=np.float32),
+        "B08": np.full((8, 8), 0.40, dtype=np.float32),
+        "SCL": np.full((8, 8), 4, dtype=np.uint8),
+        "DATAMASK": np.ones((8, 8), dtype=np.uint8),
+    }
+    meta = {
+        "scene_id": "S2A_MSIL2A_20150704T103026_N0204_R108_T31SDA",
+        "sensor": "S2",
+        "source": "sentinel2",
+        "acquisition_datetime": "2015-07-04T10:30:26Z",
+        "crs": "EPSG:4326",
+        "transform": [2.655, 0.0001, 0.0, 36.512, 0.0, -0.0001],
+        "width": 8,
+        "height": 8,
+        "source_reality": "real_raster",
+        "cloud_score": 0.0,
+        "valid_pixel_fraction": 1.0,
+        "quality_score": 1.0,
+    }
+
+    assert obs_store.has_product("S2", pid) is False
+    put1 = obs_store.put_product(
+        sensor="sentinel2",
+        provider_product_id=pid,
+        bands=bands,
+        metadata=meta,
+        qa_valid_fraction=1.0,
+        exact_product_binding=True,
+    )
+    assert put1["deduplicated_hit"] is False
+    assert obs_store.has_product("S2", pid) is True
+
+    # Second put for overlapping plot hits global dedup without duplicating blob bytes
+    put2 = obs_store.put_product(
+        sensor="S2",
+        provider_product_id=pid,
+        bands=bands,
+        metadata=meta,
+    )
+    assert put2["deduplicated_hit"] is True
+    assert put2["content_sha256"] == put1["content_sha256"]
+    assert put2["blob_dir"] == put1["blob_dir"]
+
+    # Materialize for two distinct plots: old & cmara
+    old_dir = tmp_path / "scenes" / "old"
+    cmara_dir = tmp_path / "scenes" / "cmara"
+    mat_old = obs_store.materialize_for_plot("old", "gh_old", "S2", pid, old_dir)
+    mat_cmara = obs_store.materialize_for_plot("cmara", "gh_cmara", "S2", pid, cmara_dir)
+    assert mat_old.name == pid
+    assert mat_cmara.name == pid
+    assert (mat_old / "B04.npz").is_file()
+    assert (mat_cmara / "B08.npz").is_file()
+    assert (mat_old / "metadata.json").is_file()
+
+    # Compatible with RasterStore.load_band
+    rs = RasterStore()
+    arr_loaded = rs.load_band(str(mat_cmara / "B08.npz"))
+    assert np.allclose(arr_loaded, 0.40)
+
+    # Never mutate existing <id>.SAFE directory if already present
+    sentinel_file = mat_old / "do_not_touch.txt"
+    sentinel_file.write_text("preserved", encoding="utf-8")
+    meta_mtime_before = (mat_old / "metadata.json").stat().st_mtime_ns
+    obs_store.materialize_for_plot("old", "gh_old", "S2", pid, old_dir)
+    assert sentinel_file.read_text(encoding="utf-8") == "preserved"
+    assert (mat_old / "metadata.json").stat().st_mtime_ns == meta_mtime_before
+
+    summary = obs_store.summary()
+    assert summary["unique_stored_products"] == 1
+    assert summary["plot_projections_count"] == 2
+    assert summary["deduplication_ratio"] == pytest.approx(2.0)
+
+    # Quota exceeded fail-closed check
+    tiny_store = ContentAddressedObservationStore(
+        tmp_path / "tiny_store",
+        max_storage_bytes=100,
+        min_free_disk_gb=0.0,
+    )
+    with pytest.raises(StorageQuotaExceededError):
+        tiny_store.put_product(
+            sensor="S2",
+            provider_product_id="S2A_TOO_BIG",
+            bands=bands,
+            metadata=meta,
+        )
+
+    # Low free disk space fail-closed check
+    DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: DiskUsage(10_000_000_000, 9_500_000_000, 500_000_000))
+    low_disk_store = ContentAddressedObservationStore(
+        tmp_path / "low_disk_store",
+        max_storage_bytes=500_000_000,
+        min_free_disk_gb=1.5,
+    )
+    with pytest.raises(StorageQuotaExceededError):
+        low_disk_store.check_quota(1)
+
+    # Tampered blob fails checksum verification with ContentIntegrityError
+    monkeypatch.undo()
+    (Path(put1["blob_dir"]) / "B04.npz").write_bytes(b"corrupted-npz-bytes")
+    with pytest.raises(ContentIntegrityError):
+        obs_store.materialize_for_plot("old", "gh_old_2", "S2", pid, tmp_path / "scenes" / "old2")
+
+
+def test_v44b_persistent_acquisition_queue_priority_dedup_quality_and_retry(tmp_path: Path):
+    """V4.4-B: Persistent SQLite WAL queue priority, quality rejection, idempotency, claim, and retries."""
+    from services.agribrain.layer05_asmae.history.acquisition_queue import (
+        PersistentAcquisitionQueue,
+        STATUS_ADMITTED,
+        STATUS_DOWNLOADED,
+        STATUS_FAILED_RETRYABLE,
+        STATUS_FAILED_TERMINAL,
+        STATUS_IN_PROGRESS,
+        STATUS_PENDING,
+        STATUS_REJECTED_QUALITY,
+        STATUS_SKIPPED_ALREADY_LOCAL,
+    )
+
+    queue = PersistentAcquisitionQueue(tmp_path / "acquisition_queue.sqlite3")
+    manifest = {
+        "manifest_sha256": "abc123manifest",
+        "items": [
+            {
+                "scene_id": "S2A_20250601",
+                "provider_product_id": "S2A_20250601.SAFE",
+                "sensor": "sentinel2",
+                "acquisition_datetime": "2025-06-01T10:30:00Z",
+                "cloud_cover": 5.0,
+            },
+            {
+                "scene_id": "S2A_20150704",
+                "provider_product_id": "S2A_20150704.SAFE",
+                "sensor": "sentinel2",
+                "acquisition_datetime": "2015-07-04T10:30:00Z",
+                "cloud_cover": 10.0,
+            },
+            {
+                "scene_id": "S2A_20160815_CLOUDY",
+                "provider_product_id": "S2A_20160815_CLOUDY.SAFE",
+                "sensor": "sentinel2",
+                "acquisition_datetime": "2016-08-15T10:30:00Z",
+                "cloud_cover": 82.0,
+            },
+            {
+                "scene_id": "S1A_20160301_LOCAL",
+                "provider_product_id": "S1A_20160301_LOCAL.SAFE",
+                "sensor": "sentinel1",
+                "acquisition_datetime": "2016-03-01T06:00:00Z",
+            },
+        ],
+    }
+
+    enq_old = queue.enqueue_from_manifest(
+        "old",
+        "gh_old",
+        manifest,
+        local_scene_ids=("S1A_20160301_LOCAL",),
+        max_s2_cloud_cover=35.0,
+        max_attempts=2,
+    )
+    assert enq_old["enqueued_count"] == 2
+    assert enq_old["skipped_already_local_count"] == 1
+    assert enq_old["rejected_quality_count"] == 1
+    assert enq_old["total_plot_entries"] == 4
+    assert enq_old["unique_products_across_queue"] == 4
+    assert enq_old["dedup_shared_count"] == 0
+
+    # Overlapping manifest for second plot ("cmara") -> shared product metrics reported
+    enq_cmara = queue.enqueue_from_manifest("cmara", "gh_cmara", manifest, max_s2_cloud_cover=35.0)
+    assert enq_cmara["total_plot_entries"] == 8
+    assert enq_cmara["unique_products_across_queue"] == 4
+    assert enq_cmara["dedup_shared_count"] == 4
+
+    # Claim batch for "old": 2015 historical item must be claimed BEFORE 2025 item
+    batch1 = queue.claim_next_batch("old", limit=1)
+    assert len(batch1) == 1
+    assert batch1[0]["provider_product_id"] == "S2A_20150704.SAFE"
+    assert batch1[0]["status"] == STATUS_IN_PROGRESS
+    assert batch1[0]["attempts"] == 1
+
+    # Requeue stale IN_PROGRESS check (fresh won't requeue; max_age_seconds=0 will)
+    assert queue.requeue_stale_in_progress(max_age_seconds=3600.0) == 0
+    assert queue.requeue_stale_in_progress(max_age_seconds=0.0) == 1
+
+    # Re-claim, mark downloaded, then mark admitted; verify re-enqueue never clobbers ADMITTED!
+    batch_re = queue.claim_next_batch("old", limit=1)
+    assert batch_re[0]["provider_product_id"] == "S2A_20150704.SAFE"
+    assert batch_re[0]["attempts"] == 2
+    queue.mark_downloaded(batch_re[0]["job_id"], bytes_downloaded=1234, content_sha256="deadbeef")
+    assert queue.get_job(batch_re[0]["job_id"])["status"] == STATUS_DOWNLOADED
+    queue.mark_admitted(batch_re[0]["job_id"])
+    assert queue.get_job(batch_re[0]["job_id"])["status"] == STATUS_ADMITTED
+
+    enq_repeat = queue.enqueue_from_manifest("old", "gh_old", manifest, local_scene_ids=("S1A_20160301_LOCAL",))
+    assert enq_repeat["already_present_count"] == 4
+    assert queue.get_job(batch_re[0]["job_id"])["status"] == STATUS_ADMITTED
+
+    # Retry exhaustion -> FAILED_RETRYABLE then FAILED_TERMINAL
+    batch2 = queue.claim_next_batch("old", limit=1)
+    assert batch2[0]["provider_product_id"] == "S2A_20250601.SAFE"
+    st1 = queue.mark_failed(batch2[0]["job_id"], "429 rate limit", retryable=True)
+    assert st1 == STATUS_FAILED_RETRYABLE
+    batch2_retry = queue.claim_next_batch("old", limit=1)
+    assert len(batch2_retry) == 1
+    st2 = queue.mark_failed(batch2_retry[0]["job_id"], "429 rate limit again", retryable=True)
+    assert st2 == STATUS_FAILED_TERMINAL
+    assert queue.claim_next_batch("old", limit=5) == []
+
+    summary_old = queue.get_queue_summary(plot_id="old")
+    assert summary_old["status_counts"][STATUS_ADMITTED] == 1
+    assert summary_old["status_counts"][STATUS_FAILED_TERMINAL] == 1
+    assert summary_old["status_counts"][STATUS_SKIPPED_ALREADY_LOCAL] == 1
+    assert summary_old["status_counts"][STATUS_REJECTED_QUALITY] == 1
+    assert summary_old["status_counts"][STATUS_PENDING] == 0
+    assert "sentinel2" in summary_old["by_sensor"]
+    assert "2015" in summary_old["by_year"]
+    assert summary_old["dedup_shared_count"] == 4
+
+
+def test_v44b_cdse_process_band_downloader_dedup_binding_and_admission_compat(tmp_path: Path):
+    """V4.4-B: CDSEProcessBandDownloader decodes TAR, verifies binding, deduplicates across plots, & passes admission checks."""
+    from services.agribrain.layer0.archive.raster_store import RasterStore
+    from services.agribrain.layer05_asmae.history.acquisition_queue import (
+        CDSEProcessBandDownloader,
+        RetryableDownloadError,
+    )
+    from services.agribrain.layer05_asmae.history.physical_observation_store import (
+        ContentAddressedObservationStore,
+    )
+    from services.agribrain.layer05_asmae.history.prospective_forecast_ledger import (
+        load_and_hash_scene_rasters_atomic,
+    )
+    from services.agribrain.layer05_asmae.history.prospective_scoring_pipeline import (
+        _resolve_authoritative_scene_metadata,
+    )
+
+    obs_store = ContentAddressedObservationStore(
+        tmp_path / "obs_store",
+        max_storage_bytes=50_000_000,
+        min_free_disk_gb=0.0,
+    )
+    http_calls: List[Dict[str, Any]] = []
+
+    class _MockResponse:
+        def __init__(self, status_code: int, content: bytes) -> None:
+            self.status_code = status_code
+            self.content = content
+            self.headers = {"x-request-id": "req-v44-test"}
+
+    def _mock_post(url: str, *, json: Dict[str, Any], headers: Dict[str, Any], timeout: float):
+        http_calls.append({"url": url, "payload": json, "headers": headers})
+        data_cfg = json["input"]["data"][0]
+        sensor = "S2" if data_cfg["type"] == "sentinel-2-l2a" else "S1"
+        pid = (
+            "S2A_MSIL2A_20150704T103026_N0204_R108_T31SDA"
+            if sensor == "S2"
+            else "S1A_IW_GRDH_1SDV_20150712T060100"
+        )
+        return _MockResponse(200, _build_mock_cdse_tar_bytes(sensor=sensor, provider_product_id=pid))
+
+    downloader = CDSEProcessBandDownloader(
+        obs_store,
+        token_fn=lambda: "mock-oauth-token",
+        http_post_fn=_mock_post,
+    )
+
+    s2_item = {
+        "scene_id": "S2A_MSIL2A_20150704T103026_N0204_R108_T31SDA",
+        "provider_product_id": "S2A_MSIL2A_20150704T103026_N0204_R108_T31SDA",
+        "sensor": "sentinel2",
+        "acquisition_datetime": "2015-07-04T10:30:26Z",
+        "cloud_cover": 0.0,
+    }
+    old_root = tmp_path / "scenes" / "old"
+    dl_old = downloader.download_item(
+        s2_item,
+        old_root,
+        polygon_geojson=_test_polygon(),
+        plot_id="old",
+        geometry_hash="gh_old",
+    )
+    assert dl_old["deduplicated_hit"] is False
+    assert dl_old["http_request_performed"] is True
+    assert dl_old["exact_product_binding"] is True
+    assert len(http_calls) == 1
+
+    mat_path = Path(dl_old["materialized_dir"])
+    meta = json.loads((mat_path / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["native_evidence_status"] in {"CAPTURED_UNQUALIFIED", "UNATTESTED"}
+    assert isinstance(meta["content_hash"], str) and len(meta["content_hash"]) == 64
+    assert isinstance(meta["provider_response_hash"], str) and len(meta["provider_response_hash"]) == 64
+    assert meta["binding_proof"]["exact_match"] is True
+
+    # Verify SceneProductStore compatibility with canonical admission hashing & metadata validation
+    class _StoreProxy:
+        def __init__(self, base: Path) -> None:
+            self.base_dir = str(base)
+            self.raster_store = RasterStore()
+
+    proxy = _StoreProxy(old_root)
+    computed_hash, safe_dir, loaded_bands = load_and_hash_scene_rasters_atomic(
+        proxy,
+        "old",
+        {"scene_id": s2_item["scene_id"], "provider_product_id": s2_item["provider_product_id"]},
+    )
+    assert computed_hash.startswith("sha256:")
+    auth_meta = _resolve_authoritative_scene_metadata(
+        safe_dir,
+        proxy,
+        {"scene_id": s2_item["scene_id"]},
+        preloaded_bands=loaded_bands,
+    )
+    assert auth_meta["authoritative_metadata_verified"] is True
+    assert auth_meta["source"] == "sentinel2"
+
+    # Second plot ("cmara") downloads same product -> deduplicated_hit=True, ZERO extra HTTP calls!
+    cmara_root = tmp_path / "scenes" / "cmara"
+    dl_cmara = downloader.download_item(
+        s2_item,
+        cmara_root,
+        polygon_geojson=_test_polygon(),
+        plot_id="cmara",
+        geometry_hash="gh_cmara",
+    )
+    assert dl_cmara["deduplicated_hit"] is True
+    assert dl_cmara["http_request_performed"] is False
+    assert len(http_calls) == 1
+    assert (Path(dl_cmara["materialized_dir"]) / "B04.npz").is_file()
+
+    # S1 download verification
+    s1_item = {
+        "scene_id": "S1A_IW_GRDH_1SDV_20150712T060100",
+        "provider_product_id": "S1A_IW_GRDH_1SDV_20150712T060100",
+        "sensor": "sentinel1",
+        "acquisition_datetime": "2015-07-12T06:01:00Z",
+    }
+    dl_s1 = downloader.download_item(
+        s1_item,
+        old_root,
+        polygon_geojson=_test_polygon(),
+        plot_id="old",
+        geometry_hash="gh_old",
+    )
+    assert dl_s1["sensor"] == "S1"
+    assert dl_s1["exact_product_binding"] is True
+    assert (Path(dl_s1["materialized_dir"]) / "VV.npz").is_file()
+
+    # HTTP 429 raises RetryableDownloadError
+    dl_429 = CDSEProcessBandDownloader(
+        obs_store,
+        token_fn=lambda: "mock-oauth-token",
+        http_post_fn=lambda *_a, **_kw: _MockResponse(429, b""),
+    )
+    with pytest.raises(RetryableDownloadError):
+        dl_429.download_item(
+            {
+                "scene_id": "S2A_429_TEST",
+                "provider_product_id": "S2A_429_TEST",
+                "sensor": "sentinel2",
+                "acquisition_datetime": "2015-08-01T10:30:00Z",
+            },
+            old_root,
+            polygon_geojson=_test_polygon(),
+            plot_id="old",
+            geometry_hash="gh_old",
+        )
+
+
+def test_v44_persisted_manifest_consumption_and_main_wiring(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """V43-P1-01: Adapter uses persisted manifest without bounded STAC call; _build_external_acquisition_adapter wires downloader."""
+    from services.agribrain.app.main import _build_external_acquisition_adapter
+    from services.agribrain.layer05_asmae.history.acquisition_queue import (
+        CDSEProcessBandDownloader,
+        PersistentAcquisitionQueue,
+    )
+    from services.agribrain.layer05_asmae.history.physical_observation_store import (
+        ContentAddressedObservationStore,
+    )
+
+    plot_id = "old"
+    gh = "gh_persisted_manifest"
+    store = _DummySceneStore(tmp_path / "real_scenes" / plot_id)
+    obs_store = ContentAddressedObservationStore(
+        tmp_path / "obs_store",
+        max_storage_bytes=50_000_000,
+        min_free_disk_gb=0.0,
+    )
+    queue = PersistentAcquisitionQueue(tmp_path / "acquisition_queue.sqlite3")
+    manifest_path = tmp_path / "manifests" / f"{plot_id}_cdse_2015_manifest.json"
+    manifest = {
+        "queried": True,
+        "query_succeeded": True,
+        "provider": "copernicus_cdse_stac",
+        "start_date": "2015-06-23",
+        "end_date": "2016-12-31",
+        "truncated_by_max_pages": False,
+        "pagination_complete": True,
+        "verified_covered_windows": [{"start_date": "2015-06-23", "end_date": "2016-12-31"}],
+        "items": [
+            {
+                "scene_id": "S2A_MSIL2A_20150704T103026_N0204_R108_T31SDA",
+                "provider_product_id": "S2A_MSIL2A_20150704T103026_N0204_R108_T31SDA",
+                "sensor": "sentinel2",
+                "acquisition_datetime": "2015-07-04T10:30:26Z",
+                "cloud_cover": 2.0,
+                "collection": "sentinel-2-l2a",
+            },
+            {
+                "scene_id": "S1A_IW_GRDH_1SDV_20150712T060100",
+                "provider_product_id": "S1A_IW_GRDH_1SDV_20150712T060100",
+                "sensor": "sentinel1",
+                "acquisition_datetime": "2015-07-12T06:01:00Z",
+                "collection": "sentinel-1-grd",
+            },
+        ],
+    }
+    save_catalogue_manifest(manifest_path, manifest)
+
+    def _fail_if_called_stac(_url: str, _payload: Dict[str, Any]) -> Dict[str, Any]:
+        raise AssertionError("search_plot_archive should NOT be called when pagination_complete manifest exists")
+
+    class _MockResponse:
+        status_code = 200
+        headers = {"x-request-id": "req-manifest"}
+
+        def __init__(self, content: bytes) -> None:
+            self.content = content
+
+    def _mock_post(_url: str, *, json: Dict[str, Any], headers: Dict[str, Any], timeout: float):
+        is_s2 = json["input"]["data"][0]["type"] == "sentinel-2-l2a"
+        pid = (
+            "S2A_MSIL2A_20150704T103026_N0204_R108_T31SDA"
+            if is_s2
+            else "S1A_IW_GRDH_1SDV_20150712T060100"
+        )
+        return _MockResponse(_build_mock_cdse_tar_bytes(sensor="S2" if is_s2 else "S1", provider_product_id=pid))
+
+    downloader = CDSEProcessBandDownloader(
+        obs_store,
+        token_fn=lambda: "mock-token",
+        http_post_fn=_mock_post,
+    )
+    adapter = SatelliteCatalogueAcquisitionAdapter(
+        catalogue_client=CopernicusCDSECatalogueClient(http_post_fn=_fail_if_called_stac),
+        default_polygon_geojson=_test_polygon(),
+        query_external_catalog=True,
+        download_fn=downloader.download_item,
+        default_refresh_weather=False,
+        manifest_path=manifest_path,
+        acquisition_queue=queue,
+        observation_store=obs_store,
+        max_downloads_per_cycle=2,
+    )
+
+    out = adapter.acquire_uncommitted_scenes(
+        plot_id=plot_id,
+        tenant_id="t_v44",
+        geometry_hash=gh,
+        scene_store=store,
+        committed_keys=set(),
+    )
+    assert out["used_persisted_manifest"] is True
+    assert out["external_catalogue_queried"] is True
+    assert out["external_catalogue_succeeded"] is True
+    assert out["external_satellite_download_performed"] is True
+    assert len(out["downloaded_scene_ids"]) == 2
+    assert len(out["scenes"]) == 2
+    assert out["queue_summary"]["status_counts"]["DOWNLOADED"] == 2
+
+    # Verify _build_external_acquisition_adapter in main.py wires non-None download_fn when credentials are set
+    ctx_stub = {
+        "artifacts_dir": str(tmp_path / "artifacts"),
+        "polygon_geojson": _test_polygon(),
+    }
+    monkeypatch.setenv("AGRIBRAIN_OFFLINE", "0")
+    monkeypatch.setenv("SENTINEL_HUB_CLIENT_ID", "test-client-id")
+    monkeypatch.setenv("SENTINEL_HUB_CLIENT_SECRET", "test-client-secret")
+    wired = _build_external_acquisition_adapter(
+        ctx_stub,
+        plot_id="old",
+        tenant_id="t_v44",
+        farm_id="f_v44",
+        query_external_catalog=True,
+        refresh_weather=True,
+    )
+    assert wired.download_fn is not None
+    assert wired.manifest_path == (tmp_path / "artifacts" / "archive_catalogue_manifests" / "old_cdse_2015_manifest.json")
+    assert wired.acquisition_queue is not None
+    assert wired.observation_store is not None
+
+    # Offline mode keeps download_fn=None
+    monkeypatch.setenv("AGRIBRAIN_OFFLINE", "1")
+    offline_wired = _build_external_acquisition_adapter(
+        ctx_stub,
+        plot_id="old",
+        tenant_id="t_v44",
+        farm_id="f_v44",
+        query_external_catalog=False,
+        refresh_weather=False,
+    )
+    assert offline_wired.download_fn is None
+

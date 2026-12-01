@@ -23,7 +23,12 @@ import hashlib
 import json
 import logging
 import math
+import os
 import random
+import threading
+import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1062,16 +1067,31 @@ def _load_scene_raster_observations(
     polygon_geojson: Optional[Dict[str, Any]],
     canonical_grid: Optional[Dict[str, Any]] = None,
     return_grids: bool = False,
+    requested_geometry_hash: Optional[str] = None,
 ) -> Any:
     """Extract EnKF scalar & optional canonical-grid 2D observations from worldline/disk rasters."""
     metrics = dict(obs_record.get("metrics") or {})
     source = str(obs_record.get("source") or "").lower()
     scene_id = str(obs_record.get("scene_id") or "")
-    expected_hash = str(obs_record.get("source_content_hash") or "")
+    expected_hash = str(obs_record.get("source_content_hash") or "").strip()
+    req_gh = str(requested_geometry_hash or "").strip()
+    obs_gh = str(obs_record.get("geometry_hash") or "").strip()
+    cross_geometry = bool(
+        (req_gh and obs_gh and obs_gh != req_gh)
+        or obs_record.get("_requires_raster_requalification")
+    )
     grids_out: Dict[str, np.ndarray] = {}
 
     def _ret(chans: Dict[str, float]) -> Any:
         return (chans, grids_out) if return_grids else chans
+
+    if cross_geometry:
+        if scene_store is None:
+            return _ret({})
+        if canonical_grid is None and polygon_geojson is not None:
+            canonical_grid = build_canonical_parcel_grid(polygon_geojson)
+        if canonical_grid is None:
+            return _ret({})
 
     # Prefer direct raster extraction from cached SceneProductStore when present
     if scene_store is not None:
@@ -1089,11 +1109,17 @@ def _load_scene_raster_observations(
                     if not dm_p.is_file():
                         dm_p = safe_dir / "dataMask.npz"
                     if b04_p.is_file() and b08_p.is_file():
+                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                        meta_hash = str(meta.get("content_hash") or "").strip()
+                        if cross_geometry and expected_hash and meta_hash and meta_hash != expected_hash:
+                            logger.warning("Cross-geometry S2 raster hash mismatch on scene %s; withholding", scene_id)
+                            return _ret({})
                         b04_raw = np.asarray(scene_store.raster_store.load_band(str(b04_p)), dtype=np.float64)
                         b08_raw = np.asarray(scene_store.raster_store.load_band(str(b08_p)), dtype=np.float64)
-                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
                         src_crs = meta.get("crs")
                         src_tf = meta.get("transform")
+                        if cross_geometry and (canonical_grid is None or not src_tf):
+                            return _ret({})
                         if canonical_grid is not None and src_tf:
                             b04 = _reproject_band_to_canonical(b04_raw, src_crs, src_tf, canonical_grid).astype(np.float64)
                             b08 = _reproject_band_to_canonical(b08_raw, src_crs, src_tf, canonical_grid).astype(np.float64)
@@ -1149,10 +1175,16 @@ def _load_scene_raster_observations(
                     vv_p = safe_dir / "VV.npz"
                     vh_p = safe_dir / "VH.npz"
                     if vv_p.is_file():
-                        vv_raw = np.asarray(scene_store.raster_store.load_band(str(vv_p)), dtype=np.float64)
                         meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                        meta_hash = str(meta.get("content_hash") or "").strip()
+                        if cross_geometry and expected_hash and meta_hash and meta_hash != expected_hash:
+                            logger.warning("Cross-geometry S1 raster hash mismatch on scene %s; withholding", scene_id)
+                            return _ret({})
+                        vv_raw = np.asarray(scene_store.raster_store.load_band(str(vv_p)), dtype=np.float64)
                         src_crs = meta.get("crs")
                         src_tf = meta.get("transform")
+                        if cross_geometry and (canonical_grid is None or not src_tf):
+                            return _ret({})
                         raw_inside = _polygon_mask(polygon_geojson, src_tf, vv_raw.shape[0], vv_raw.shape[1])
                         vv_unit = str((meta.get("band_units") or {}).get("VV", "")).lower()
                         vv_is_db = "db" in vv_unit or bool(np.any(vv_raw[raw_inside & np.isfinite(vv_raw)] < 0.0))
@@ -1195,6 +1227,10 @@ def _load_scene_raster_observations(
                             return _ret(extracted_s1)
             except Exception as exc:
                 logger.debug("Fallback to metrics on scene %s (hash=%s): %s", scene_id, expected_hash[:12], exc)
+
+    if cross_geometry:
+        # Never reuse scalar summary metrics extracted under a different geometry
+        return _ret({})
 
     # Fallback directly from verified worldline metrics payload
     obs_out: Dict[str, float] = {}
@@ -1603,58 +1639,329 @@ class HistoricalStateReconstructor:
             for c in range(self.n_zone_cols)
         ]
 
-    def _plot_cp_dir(self, plot_id: str, tenant_id: str, namespace: str) -> Path:
-        d = self.checkpoint_root / tenant_id / namespace / CanonicalWorldlineService._plot_key(plot_id)
+    @staticmethod
+    def _geom_scope_dir_name(geometry_hash: str) -> str:
+        digest = hashlib.sha256(geometry_hash.encode("utf-8")).hexdigest()[:16]
+        return f"geom_{digest}"
+
+    def _plot_cp_dir(
+        self,
+        plot_id: str,
+        tenant_id: str,
+        namespace: str,
+        geometry_hash: Optional[str] = None,
+    ) -> Path:
+        base = self.checkpoint_root / tenant_id / namespace / CanonicalWorldlineService._plot_key(plot_id)
+        gh = str(geometry_hash or "").strip()
+        d = (base / self._geom_scope_dir_name(gh)) if gh else base
         d.mkdir(parents=True, exist_ok=True)
         return d
 
-    def _index_path(self, plot_id: str, tenant_id: str, namespace: str) -> Path:
-        return self._plot_cp_dir(plot_id, tenant_id, namespace) / "checkpoint_index.json"
+    def _index_path(
+        self,
+        plot_id: str,
+        tenant_id: str,
+        namespace: str,
+        geometry_hash: Optional[str] = None,
+    ) -> Path:
+        return self._plot_cp_dir(plot_id, tenant_id, namespace, geometry_hash=geometry_hash) / "checkpoint_index.json"
+
+    @staticmethod
+    def _atomic_write_json(path: Path, payload: Dict[str, Any], *, indent: Optional[int] = None) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(
+            path.suffix + f".{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp"
+        )
+        text = json.dumps(payload, indent=indent, sort_keys=True)
+        with tmp.open("w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        last_err: Optional[OSError] = None
+        for attempt in range(8):
+            try:
+                os.replace(tmp, path)
+                return
+            except OSError as exc:
+                last_err = exc
+                time.sleep(0.01 * (2 ** attempt))
+        tmp.unlink(missing_ok=True)
+        if last_err is not None:
+            raise last_err
+
+    @contextmanager
+    def _checkpoint_write_lock(
+        self,
+        plot_id: str,
+        tenant_id: str = "default_tenant",
+        namespace: str = "default",
+        geometry_hash: Optional[str] = None,
+    ):
+        scope_dir = self._plot_cp_dir(plot_id, tenant_id, namespace, geometry_hash=geometry_hash)
+        lock_path = scope_dir / ".checkpoint_write.lock"
+        descriptor = None
+        for _ in range(200):
+            try:
+                descriptor = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                break
+            except FileExistsError:
+                try:
+                    if time.time() - lock_path.stat().st_mtime > 180.0:
+                        lock_path.unlink(missing_ok=True)
+                        continue
+                except OSError:
+                    pass
+                time.sleep(0.01)
+        if descriptor is None:
+            raise TimeoutError(f"checkpoint write scope is locked: {lock_path}")
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(f"{os.getpid()}:{threading.get_ident()}")
+            yield scope_dir
+        finally:
+            try:
+                lock_path.unlink()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _read_fencing_min_generation(wm_path: Path) -> int:
+        if not wm_path.exists():
+            return 0
+        try:
+            raw = json.loads(wm_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return int(raw.get("min_generation", 0) or 0)
+            return 0
+        except Exception as exc:
+            raise ValueError(f"corrupted_checkpoint_fencing_watermark:{wm_path}") from exc
+
+    def _enforce_and_advance_checkpoint_fencing(
+        self,
+        *,
+        scope_dir: Path,
+        plot_id: str,
+        tenant_id: str,
+        namespace: str,
+        geometry_hash: Optional[str],
+        fencing_guard: Optional[Callable[[], Any]] = None,
+        fencing_generation: Optional[int] = None,
+    ) -> Optional[int]:
+        guard_ret = fencing_guard() if fencing_guard is not None else None
+        eff_gen: Optional[int] = (
+            int(fencing_generation)
+            if fencing_generation is not None
+            else (
+                int(guard_ret)
+                if isinstance(guard_ret, int) and not isinstance(guard_ret, bool)
+                else None
+            )
+        )
+        wm_path = scope_dir / "checkpoint_fencing_watermark.json"
+        scoped_min = self._read_fencing_min_generation(wm_path)
+        gh = str(geometry_hash or "").strip() or None
+        plot_min = 0
+        if gh is not None:
+            plot_wm_path = (
+                self._plot_cp_dir(plot_id, tenant_id, namespace, geometry_hash=None)
+                / "checkpoint_fencing_watermark.json"
+            )
+            plot_min = self._read_fencing_min_generation(plot_wm_path)
+        min_generation = max(scoped_min, plot_min)
+        if eff_gen is not None and eff_gen < min_generation:
+            raise PermissionError(
+                f"stale_fencing_generation_blocked_at_checkpoint_write_boundary:"
+                f"generation={eff_gen}<min_generation={min_generation}"
+            )
+        if eff_gen is not None and eff_gen > scoped_min:
+            self._atomic_write_json(
+                wm_path,
+                {
+                    "plot_id": plot_id,
+                    "tenant_id": tenant_id,
+                    "namespace": namespace,
+                    "geometry_hash": gh,
+                    "min_generation": eff_gen,
+                    "previous_min_generation": scoped_min,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+        return eff_gen
+
+    def advance_fencing_watermark(
+        self,
+        *,
+        plot_id: str,
+        fencing_generation: int,
+        tenant_id: str = "default_tenant",
+        namespace: str = "default",
+        geometry_hash: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Atomically advance the durable checkpoint write-boundary fencing generation watermark."""
+        gen_int = int(fencing_generation)
+        if gen_int < 0:
+            raise ValueError("fencing_generation must be >= 0")
+        gh = str(geometry_hash or "").strip() or None
+        with self._checkpoint_write_lock(plot_id, tenant_id, namespace, geometry_hash=gh) as scope_dir:
+            wm_path = scope_dir / "checkpoint_fencing_watermark.json"
+            prev_min = self._read_fencing_min_generation(wm_path)
+            if gen_int < prev_min:
+                raise PermissionError(
+                    f"stale_fencing_generation_blocked_at_checkpoint_write_boundary:"
+                    f"generation={gen_int}<min_generation={prev_min}"
+                )
+            new_min = max(prev_min, gen_int)
+            payload = {
+                "plot_id": plot_id,
+                "tenant_id": tenant_id,
+                "namespace": namespace,
+                "geometry_hash": gh,
+                "min_generation": new_min,
+                "previous_min_generation": prev_min,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            self._atomic_write_json(wm_path, payload)
+            return payload
 
     def load_checkpoint_index(
-        self, plot_id: str, tenant_id: str = "default_tenant", namespace: str = "default"
+        self,
+        plot_id: str,
+        tenant_id: str = "default_tenant",
+        namespace: str = "default",
+        geometry_hash: Optional[str] = None,
     ) -> Dict[str, Any]:
-        p = self._index_path(plot_id, tenant_id, namespace)
-        if not p.exists():
-            return {"active_chain": [], "historical_chains": [], "latest_worldline_posterior_event_id": None}
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {"active_chain": [], "historical_chains": []}
-        except Exception:
-            return {"active_chain": [], "historical_chains": []}
+        gh = str(geometry_hash or "").strip()
+        p = self._index_path(plot_id, tenant_id, namespace, geometry_hash=gh or None)
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {"active_chain": [], "historical_chains": []}
+            except Exception:
+                return {"active_chain": [], "historical_chains": []}
+        if gh:
+            legacy_p = self._index_path(plot_id, tenant_id, namespace, geometry_hash=None)
+            if legacy_p.exists():
+                try:
+                    legacy_data = json.loads(legacy_p.read_text(encoding="utf-8"))
+                    if isinstance(legacy_data, dict):
+                        filtered_active = [
+                            str(cid)
+                            for cid in (legacy_data.get("active_chain") or [])
+                            if self.load_checkpoint(
+                                plot_id, str(cid), tenant_id, namespace, geometry_hash=gh
+                            ) is not None
+                        ]
+                        filtered_historical: List[Dict[str, Any]] = []
+                        for hc in legacy_data.get("historical_chains") or []:
+                            if not isinstance(hc, dict):
+                                continue
+                            kept_prior = [
+                                str(cid)
+                                for cid in (hc.get("prior_active_chain") or [])
+                                if self.load_checkpoint(
+                                    plot_id, str(cid), tenant_id, namespace, geometry_hash=gh
+                                ) is not None
+                            ]
+                            kept_sup = [
+                                str(cid)
+                                for cid in (hc.get("superseded_checkpoint_ids") or [])
+                                if self.load_checkpoint(
+                                    plot_id, str(cid), tenant_id, namespace, geometry_hash=gh
+                                ) is not None
+                            ]
+                            if kept_prior or kept_sup:
+                                hc_copy = dict(hc)
+                                hc_copy["prior_active_chain"] = kept_prior
+                                hc_copy["superseded_checkpoint_ids"] = kept_sup
+                                filtered_historical.append(hc_copy)
+                        return {
+                            "active_chain": filtered_active,
+                            "historical_chains": filtered_historical,
+                            "latest_worldline_posterior_event_id": (
+                                legacy_data.get("latest_worldline_posterior_event_id")
+                                if filtered_active
+                                else None
+                            ),
+                            "latest_worldline_posterior_event_type": (
+                                legacy_data.get("latest_worldline_posterior_event_type")
+                                if filtered_active
+                                else None
+                            ),
+                        }
+                except Exception:
+                    return {"active_chain": [], "historical_chains": []}
+        return {"active_chain": [], "historical_chains": [], "latest_worldline_posterior_event_id": None}
 
     def load_checkpoint(
-        self, plot_id: str, checkpoint_id: str, tenant_id: str = "default_tenant", namespace: str = "default"
+        self,
+        plot_id: str,
+        checkpoint_id: str,
+        tenant_id: str = "default_tenant",
+        namespace: str = "default",
+        geometry_hash: Optional[str] = None,
     ) -> Optional[PosteriorCheckpoint]:
-        cp_path = self._plot_cp_dir(plot_id, tenant_id, namespace) / "checkpoints" / f"{checkpoint_id}.json"
-        if not cp_path.exists():
-            return None
-        try:
-            return PosteriorCheckpoint.from_dict(json.loads(cp_path.read_text(encoding="utf-8")))
-        except Exception as exc:
-            logger.warning("Failed loading posterior checkpoint %s: %s", checkpoint_id, exc)
-            return None
+        gh = str(geometry_hash or "").strip()
+        base_dir = self._plot_cp_dir(plot_id, tenant_id, namespace, geometry_hash=None)
+        candidates: List[Path] = []
+        if gh:
+            candidates.append(
+                self._plot_cp_dir(plot_id, tenant_id, namespace, geometry_hash=gh)
+                / "checkpoints"
+                / f"{checkpoint_id}.json"
+            )
+            candidates.append(base_dir / "checkpoints" / f"{checkpoint_id}.json")
+        else:
+            candidates.append(base_dir / "checkpoints" / f"{checkpoint_id}.json")
+            if base_dir.is_dir():
+                for geom_dir in sorted(base_dir.glob("geom_*")):
+                    if geom_dir.is_dir():
+                        candidates.append(geom_dir / "checkpoints" / f"{checkpoint_id}.json")
+        for cp_path in candidates:
+            if not cp_path.exists():
+                continue
+            try:
+                cp = PosteriorCheckpoint.from_dict(json.loads(cp_path.read_text(encoding="utf-8")))
+                if gh and str(cp.geometry_hash or "").strip() != gh:
+                    return None
+                return cp
+            except Exception as exc:
+                logger.warning("Failed loading posterior checkpoint %s: %s", checkpoint_id, exc)
+                return None
+        return None
 
     def _save_checkpoint(
         self,
         cp: PosteriorCheckpoint,
         spatial_arrays: Optional[Dict[str, np.ndarray]] = None,
+        fencing_guard: Optional[Callable[[], Any]] = None,
+        fencing_generation: Optional[int] = None,
     ) -> None:
-        cp_dir = self._plot_cp_dir(cp.plot_id, cp.tenant_id, cp.namespace) / "checkpoints"
-        cp_dir.mkdir(parents=True, exist_ok=True)
-        if spatial_arrays:
-            npz_name = f"{cp.checkpoint_id}.npz"
-            npz_path = cp_dir / npz_name
-            if not npz_path.exists():
-                tmp_npz = cp_dir / f"{cp.checkpoint_id}.tmp.npz"
-                np.savez_compressed(tmp_npz, **spatial_arrays)
-                tmp_npz.replace(npz_path)
-            cp.spatial_artifact = npz_name
-        target = cp_dir / f"{cp.checkpoint_id}.json"
-        if not target.exists():
-            tmp = target.with_suffix(".tmp")
-            tmp.write_text(json.dumps(cp.to_dict(), sort_keys=True), encoding="utf-8")
-            tmp.replace(target)
+        gh = str(cp.geometry_hash or "").strip() or None
+        with self._checkpoint_write_lock(
+            cp.plot_id, cp.tenant_id, cp.namespace, geometry_hash=gh
+        ) as scope_dir:
+            self._enforce_and_advance_checkpoint_fencing(
+                scope_dir=scope_dir,
+                plot_id=cp.plot_id,
+                tenant_id=cp.tenant_id,
+                namespace=cp.namespace,
+                geometry_hash=gh,
+                fencing_guard=fencing_guard,
+                fencing_generation=fencing_generation,
+            )
+            cp_dir = scope_dir / "checkpoints"
+            cp_dir.mkdir(parents=True, exist_ok=True)
+            if spatial_arrays:
+                npz_name = f"{cp.checkpoint_id}.npz"
+                npz_path = cp_dir / npz_name
+                if not npz_path.exists():
+                    tmp_npz = cp_dir / f"{cp.checkpoint_id}.{os.getpid()}.{threading.get_ident()}.tmp.npz"
+                    np.savez_compressed(tmp_npz, **spatial_arrays)
+                    tmp_npz.replace(npz_path)
+                cp.spatial_artifact = npz_name
+            target = cp_dir / f"{cp.checkpoint_id}.json"
+            if not target.exists():
+                self._atomic_write_json(target, cp.to_dict())
 
     def _load_spatial_arrays(
         self,
@@ -1662,9 +1969,21 @@ class HistoricalStateReconstructor:
     ) -> Optional[Dict[str, np.ndarray]]:
         if not cp.spatial_artifact:
             return None
-        cp_dir = self._plot_cp_dir(cp.plot_id, cp.tenant_id, cp.namespace) / "checkpoints"
-        npz_path = cp_dir / str(cp.spatial_artifact)
-        if not npz_path.exists():
+        gh = str(cp.geometry_hash or "").strip() or None
+        candidates: List[Path] = []
+        if gh:
+            candidates.append(
+                self._plot_cp_dir(cp.plot_id, cp.tenant_id, cp.namespace, geometry_hash=gh)
+                / "checkpoints"
+                / str(cp.spatial_artifact)
+            )
+        candidates.append(
+            self._plot_cp_dir(cp.plot_id, cp.tenant_id, cp.namespace, geometry_hash=None)
+            / "checkpoints"
+            / str(cp.spatial_artifact)
+        )
+        npz_path = next((cand for cand in candidates if cand.exists()), None)
+        if npz_path is None:
             return None
         try:
             with np.load(npz_path, allow_pickle=False) as d:
@@ -1674,12 +1993,29 @@ class HistoricalStateReconstructor:
             return None
 
     def _save_checkpoint_index(
-        self, plot_id: str, tenant_id: str, namespace: str, index_data: Dict[str, Any]
+        self,
+        plot_id: str,
+        tenant_id: str,
+        namespace: str,
+        index_data: Dict[str, Any],
+        geometry_hash: Optional[str] = None,
+        fencing_guard: Optional[Callable[[], Any]] = None,
+        fencing_generation: Optional[int] = None,
     ) -> None:
-        p = self._index_path(plot_id, tenant_id, namespace)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(index_data, indent=2, sort_keys=True), encoding="utf-8")
-        tmp.replace(p)
+        gh = str(geometry_hash or "").strip() or None
+        with self._checkpoint_write_lock(
+            plot_id, tenant_id, namespace, geometry_hash=gh
+        ) as scope_dir:
+            self._enforce_and_advance_checkpoint_fencing(
+                scope_dir=scope_dir,
+                plot_id=plot_id,
+                tenant_id=tenant_id,
+                namespace=namespace,
+                geometry_hash=gh,
+                fencing_guard=fencing_guard,
+                fencing_generation=fencing_generation,
+            )
+            self._atomic_write_json(scope_dir / "checkpoint_index.json", index_data, indent=2)
 
     def load_qualified_observations(
         self,
@@ -1689,8 +2025,11 @@ class HistoricalStateReconstructor:
         knowledge_cutoff_K: Any,
         tenant_id: str = "default_tenant",
         namespace: str = "default",
+        geometry_hash: Optional[str] = None,
+        allow_raster_requalification_from_other_geometry: bool = False,
+        stats_out: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
-        """Query canonical OBSERVATION_QUALIFIED events filtered at (T, K)."""
+        """Query canonical OBSERVATION_QUALIFIED events filtered at (T, K) and optionally scoped by geometry_hash."""
         events = self.worldline.select_eligible_events(
             plot_id=plot_id,
             event_type="OBSERVATION_QUALIFIED",
@@ -1700,6 +2039,56 @@ class HistoricalStateReconstructor:
             namespace=namespace,
             fail_on_corrupt=True,
         )
+        gh = str(geometry_hash or "").strip()
+        excluded_other_geometry_obs_count = 0
+        requalified_other_geometry_obs_count = 0
+        if gh:
+            filtered_events: List[Dict[str, Any]] = []
+            for ev in events:
+                oq = (ev.get("payload") or {}).get("observation_qualified") or {}
+                obs_gh = str(oq.get("geometry_hash") or ev.get("geometry_hash") or "").strip()
+                if obs_gh and obs_gh != gh:
+                    if not allow_raster_requalification_from_other_geometry:
+                        excluded_other_geometry_obs_count += 1
+                        continue
+                    has_raster = False
+                    if self.scene_store is not None:
+                        store_base = Path(getattr(self.scene_store, "base_dir", ""))
+                        safe_dir = _resolve_safe_dir(store_base, plot_id, oq)
+                        if safe_dir is not None and (safe_dir / "metadata.json").is_file():
+                            src_l = str(oq.get("source") or "").lower()
+                            if "sentinel2" in src_l or src_l == "s2":
+                                has_raster = (safe_dir / "B04.npz").is_file() and (safe_dir / "B08.npz").is_file()
+                            elif "sentinel1" in src_l or src_l == "s1":
+                                has_raster = (safe_dir / "VV.npz").is_file()
+                            else:
+                                has_raster = (
+                                    ((safe_dir / "B04.npz").is_file() and (safe_dir / "B08.npz").is_file())
+                                    or (safe_dir / "VV.npz").is_file()
+                                )
+                    if not has_raster:
+                        excluded_other_geometry_obs_count += 1
+                        continue
+                    ev_copy = dict(ev)
+                    ev_copy["_requires_raster_requalification"] = True
+                    if isinstance(ev.get("payload"), dict):
+                        payload_copy = dict(ev["payload"])
+                        oq_copy = dict(oq)
+                        oq_copy["_requires_raster_requalification"] = True
+                        if not str(oq_copy.get("geometry_hash") or "").strip():
+                            oq_copy["geometry_hash"] = obs_gh
+                        payload_copy["observation_qualified"] = oq_copy
+                        ev_copy["payload"] = payload_copy
+                    filtered_events.append(ev_copy)
+                    requalified_other_geometry_obs_count += 1
+                else:
+                    filtered_events.append(ev)
+            events = filtered_events
+
+        if stats_out is not None:
+            stats_out["excluded_other_geometry_obs_count"] = excluded_other_geometry_obs_count
+            stats_out["requalified_other_geometry_obs_count"] = requalified_other_geometry_obs_count
+
         events.sort(
             key=lambda ev: (
                 _parse_utc_iso(ev.get("observation_or_valid_time") or ev.get("effective_at")),
@@ -2436,6 +2825,8 @@ class HistoricalStateReconstructor:
         enforce_weather_publication_lag: bool = True,
         strict_weather_availability: bool = False,
         fencing_guard: Optional[Callable[[], Any]] = None,
+        fencing_generation: Optional[int] = None,
+        allow_raster_requalification_from_other_geometry: bool = False,
     ) -> Dict[str, Any]:
         """Reconstruct 13-state posterior history incrementally or via non-destructive late-arrival replay."""
         now_utc = datetime.now(timezone.utc).isoformat()
@@ -2446,12 +2837,16 @@ class HistoricalStateReconstructor:
         soil_ctx = dict(soil_context or {})
         mgmt_events = list(management_events or [])
 
+        obs_filter_stats: Dict[str, Any] = {}
         eligible_events = self.load_qualified_observations(
             plot_id=plot_id,
             valid_time_T=cutoff_T,
             knowledge_cutoff_K=cutoff_K,
             tenant_id=tenant_id,
             namespace=namespace,
+            geometry_hash=geometry_hash,
+            allow_raster_requalification_from_other_geometry=allow_raster_requalification_from_other_geometry,
+            stats_out=obs_filter_stats,
         )
         if not eligible_events:
             return {
@@ -2459,12 +2854,17 @@ class HistoricalStateReconstructor:
                 "plot_id": plot_id,
                 "geometry_hash": geometry_hash,
                 "observation_count": 0,
+                "excluded_other_geometry_obs_count": int(obs_filter_stats.get("excluded_other_geometry_obs_count", 0)),
+                "geometry_scoped_observations_enforced": True,
+                "geometry_scoped_checkpoint_index": True,
                 "checkpoints": [],
                 "trajectory": [],
             }
 
         ordered_obs_ids = [str(ev["event_id"]) for ev in eligible_events]
-        index_data = self.load_checkpoint_index(plot_id, tenant_id, namespace)
+        index_data = self.load_checkpoint_index(
+            plot_id, tenant_id, namespace, geometry_hash=geometry_hash
+        )
         active_cp_ids: List[str] = list(index_data.get("active_chain") or [])
         prior_worldline_posterior_id = index_data.get("latest_worldline_posterior_event_id")
         k_dt_obj = _parse_utc_iso(cutoff_K)
@@ -2472,7 +2872,9 @@ class HistoricalStateReconstructor:
         loaded_chain: List[PosteriorCheckpoint] = []
         invalidated_cp_ids: List[str] = []
         for idx_cp, cp_id in enumerate(active_cp_ids):
-            cp = self.load_checkpoint(plot_id, cp_id, tenant_id, namespace)
+            cp = self.load_checkpoint(
+                plot_id, cp_id, tenant_id, namespace, geometry_hash=geometry_hash
+            )
             if cp is None:
                 invalidated_cp_ids.extend(active_cp_ids[idx_cp:])
                 break
@@ -2518,7 +2920,9 @@ class HistoricalStateReconstructor:
 
         # Determine whether to resume cleanly from tail checkpoint, anchor before late arrivals, or run cold
         prev_tail_cp: Optional[PosteriorCheckpoint] = (
-            self.load_checkpoint(plot_id, active_cp_ids[-1], tenant_id, namespace)
+            self.load_checkpoint(
+                plot_id, active_cp_ids[-1], tenant_id, namespace, geometry_hash=geometry_hash
+            )
             if active_cp_ids
             else None
         )
@@ -2813,6 +3217,7 @@ class HistoricalStateReconstructor:
                 polygon_geojson,
                 canonical_grid=canonical_grid,
                 return_grids=True,
+                requested_geometry_hash=geometry_hash,
             )
             prior_means, prior_stds, _, _, _ = _summarize_13_state_ensemble(ensemble, self.node_ids)
             prior_predictions = self._predict_pre_update_channels(
@@ -2933,7 +3338,7 @@ class HistoricalStateReconstructor:
                     has_spatial_observations=has_spatial_obs,
                 )
 
-            metrics = dict(payload.get("metrics") or {})
+            metrics = {} if ev.get("_requires_raster_requalification") else dict(payload.get("metrics") or {})
 
             step_entry = {
                 "step_index": global_i,
@@ -3079,7 +3484,12 @@ class HistoricalStateReconstructor:
                 )
                 if fencing_guard is not None:
                     fencing_guard()
-                self._save_checkpoint(cp_obj, spatial_arrays=sp_arrays)
+                self._save_checkpoint(
+                    cp_obj,
+                    spatial_arrays=sp_arrays,
+                    fencing_guard=fencing_guard,
+                    fencing_generation=fencing_generation,
+                )
                 new_checkpoints.append(cp_obj)
                 segment_buffer.clear()
                 parent_cp_id = cp_id
@@ -3153,6 +3563,7 @@ class HistoricalStateReconstructor:
                 crop_fusion=crop_fusion,
                 domain_chronology=domain_chronology,
                 use_cross_layer_priors=use_cross_layer_priors,
+                allow_raster_requalification_from_other_geometry=allow_raster_requalification_from_other_geometry,
             )
 
         dom_identity = getattr(domain_chronology, "identity", None) if domain_chronology is not None else None
@@ -3334,6 +3745,8 @@ class HistoricalStateReconstructor:
                 namespace=namespace,
                 tenant_id=tenant_id,
                 effective_at=tail_checkpoint.cutoff_valid_time,
+                fencing_guard=fencing_guard,
+                fencing_generation=fencing_generation,
             )
             emitted_event_id = committed.get("event_id")
 
@@ -3350,6 +3763,9 @@ class HistoricalStateReconstructor:
                 "latest_worldline_posterior_event_type": emitted_event_type,
                 "updated_at": now_utc,
             },
+            geometry_hash=geometry_hash,
+            fencing_guard=fencing_guard,
+            fencing_generation=fencing_generation,
         )
 
         # Build canonical spatial maps for tail state if real rasters were assimilated
@@ -3386,6 +3802,9 @@ class HistoricalStateReconstructor:
             "input_manifest_hash": tail_hashes["input_manifest_hash"],
             "use_cross_layer_priors": bool(use_cross_layer_priors),
             "observation_count": len(ordered_obs_ids),
+            "excluded_other_geometry_obs_count": int(obs_filter_stats.get("excluded_other_geometry_obs_count", 0)),
+            "geometry_scoped_observations_enforced": True,
+            "geometry_scoped_checkpoint_index": True,
             "newly_assimilated_count": len(pending_events),
             "resumed_from_checkpoint_id": anchor_cp.checkpoint_id if anchor_cp else None,
             "tail_checkpoint_id": tail_checkpoint.checkpoint_id,
@@ -3443,6 +3862,7 @@ class HistoricalStateReconstructor:
         crop_fusion: Optional[Dict[str, Any]] = None,
         domain_chronology: Optional[Any] = None,
         use_cross_layer_priors: bool = True,
+        allow_raster_requalification_from_other_geometry: bool = False,
     ) -> Dict[str, Any]:
         """Read-only causal time-travel query at (valid_time_T, knowledge_cutoff_K)."""
         t_dt = _parse_utc_iso(valid_time_T)
@@ -3455,12 +3875,16 @@ class HistoricalStateReconstructor:
         base_crop_ctx = dict(crop_context or {"crop_type": "unknown", "crop_coefficient": 0.80})
         soil_ctx = dict(soil_context or {})
         mgmt_all = list(management_events or [])
+        q_obs_filter_stats: Dict[str, Any] = {}
         eligible_events = self.load_qualified_observations(
             plot_id=plot_id,
             valid_time_T=t_dt.isoformat(),
             knowledge_cutoff_K=k_dt.isoformat(),
             tenant_id=tenant_id,
             namespace=namespace,
+            geometry_hash=geometry_hash,
+            allow_raster_requalification_from_other_geometry=allow_raster_requalification_from_other_geometry,
+            stats_out=q_obs_filter_stats,
         )
         # Strictly respect knowledge_cutoff_K so scenes committed after K never leak into available_dates!
         all_obs_all_time = self.load_qualified_observations(
@@ -3469,6 +3893,8 @@ class HistoricalStateReconstructor:
             knowledge_cutoff_K=k_dt.isoformat(),
             tenant_id=tenant_id,
             namespace=namespace,
+            geometry_hash=geometry_hash,
+            allow_raster_requalification_from_other_geometry=allow_raster_requalification_from_other_geometry,
         )
         available_dates = [
             str(ev.get("observation_or_valid_time") or ev.get("effective_at") or "")[:10]
@@ -3481,8 +3907,12 @@ class HistoricalStateReconstructor:
                 "available": False,
                 "reason": "no_qualified_observations_before_cutoff",
                 "plot_id": plot_id,
+                "geometry_hash": geometry_hash,
                 "valid_time_T": t_dt.isoformat(),
                 "knowledge_cutoff_K": k_dt.isoformat(),
+                "excluded_other_geometry_obs_count": int(q_obs_filter_stats.get("excluded_other_geometry_obs_count", 0)),
+                "geometry_scoped_observations_enforced": True,
+                "geometry_scoped_checkpoint_index": True,
                 "eligible_event_ids": [],
                 "available_dates": sorted(set(available_dates)),
                 "spatial_surfaces": [],
@@ -3493,10 +3923,14 @@ class HistoricalStateReconstructor:
             }
 
         ordered_ids = [str(ev["event_id"]) for ev in eligible_events]
-        index_data = self.load_checkpoint_index(plot_id, tenant_id, namespace)
+        index_data = self.load_checkpoint_index(
+            plot_id, tenant_id, namespace, geometry_hash=geometry_hash
+        )
         active_cps: List[PosteriorCheckpoint] = []
         for cp_id in index_data.get("active_chain") or []:
-            cp = self.load_checkpoint(plot_id, cp_id, tenant_id, namespace)
+            cp = self.load_checkpoint(
+                plot_id, cp_id, tenant_id, namespace, geometry_hash=geometry_hash
+            )
             if cp is None:
                 break
             cp_obs_len = len(cp.assimilated_observation_ids)
@@ -3747,6 +4181,7 @@ class HistoricalStateReconstructor:
                 polygon_geojson,
                 canonical_grid=canonical_grid,
                 return_grids=True,
+                requested_geometry_hash=geometry_hash,
             )
             prior_preds = self._predict_pre_update_channels(
                 ensemble, self.node_ids, obs_channels, payload,
@@ -3838,7 +4273,7 @@ class HistoricalStateReconstructor:
                 "committed_at": str(ev.get("committed_at") or ""),
                 "elapsed_days": round(elapsed_days, 3),
                 "obs_channels": obs_channels,
-                "raw_metrics": dict(payload.get("metrics") or {}),
+                "raw_metrics": {} if ev.get("_requires_raster_requalification") else dict(payload.get("metrics") or {}),
                 "prior_predictions": prior_preds,
                 "prior_state_means": copy.deepcopy(q_step_priors),
                 "posterior_state_means": step_means,
@@ -3982,7 +4417,13 @@ class HistoricalStateReconstructor:
             pay_oq = (ev.get("payload") or {}).get("observation_qualified") or {}
             ev_chans = (
                 _load_scene_raster_observations(
-                    pay_oq, self.scene_store, plot_id, polygon_geojson, canonical_grid=None, return_grids=False,
+                    pay_oq,
+                    self.scene_store,
+                    plot_id,
+                    polygon_geojson,
+                    canonical_grid=canonical_grid,
+                    return_grids=False,
+                    requested_geometry_hash=geometry_hash,
                 )
                 if ev_obs_dt.isoformat() not in obs_dts_present
                 else {}
@@ -4226,6 +4667,9 @@ class HistoricalStateReconstructor:
             "resumed_from_checkpoint_id": anchor_cp.checkpoint_id if anchor_cp else None,
             "eligible_event_ids": ordered_ids,
             "assimilated_observation_count": len(eligible_events),
+            "excluded_other_geometry_obs_count": int(q_obs_filter_stats.get("excluded_other_geometry_obs_count", 0)),
+            "geometry_scoped_observations_enforced": True,
+            "geometry_scoped_checkpoint_index": True,
             "last_observation_time": prev_scene_time.isoformat() if prev_scene_time else None,
             "days_since_last_observation": round(state_age_days, 2),
             "available_dates": sorted(set(available_dates)),

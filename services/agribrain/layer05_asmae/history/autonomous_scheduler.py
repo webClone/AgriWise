@@ -54,6 +54,59 @@ class LeaseLostError(AutonomousSchedulerError):
     """Raised when a worker's plot lease expired or was superseded by a newer fencing generation."""
 
 
+class EventHistoryImmutabilityError(ValueError):
+    """Raised on any attempt to mutate, overwrite, or fork persisted event hypothesis revisions."""
+
+
+_EVENT_HISTORY_GENESIS_HASH = "0" * 64
+
+
+def _norm_cutoff_iso(raw_val: str) -> str:
+    txt = str(raw_val or "").strip()
+    if not txt:
+        return ""
+    parsed = _parse_utc_iso(txt)
+    if parsed is not None:
+        return parsed.astimezone(timezone.utc).isoformat()
+    return txt
+
+
+def _compute_event_revision_sha256(
+    *,
+    scope_hash: str,
+    event_key: str,
+    cycle_id: str,
+    as_of_cutoff: str,
+    knowledge_cutoff_at: str,
+    event_type: Optional[str],
+    epistemic_classification: Optional[str],
+    prior_top_hypothesis: Optional[str],
+    revised_top_hypothesis: Optional[str],
+    prior_confidence: Optional[float],
+    revised_confidence: Optional[float],
+    rewrites_historical_knowledge: bool,
+    revision_json: str,
+    prev_revision_sha256: str,
+) -> str:
+    body = {
+        "scope_hash": str(scope_hash),
+        "event_key": str(event_key),
+        "cycle_id": str(cycle_id),
+        "as_of_cutoff": str(as_of_cutoff),
+        "knowledge_cutoff_at": str(knowledge_cutoff_at),
+        "event_type": event_type,
+        "epistemic_classification": epistemic_classification,
+        "prior_top_hypothesis": prior_top_hypothesis,
+        "revised_top_hypothesis": revised_top_hypothesis,
+        "prior_confidence": float(prior_confidence) if prior_confidence is not None else None,
+        "revised_confidence": float(revised_confidence) if revised_confidence is not None else None,
+        "rewrites_historical_knowledge": bool(rewrites_historical_knowledge),
+        "revision_json": str(revision_json),
+        "prev_revision_sha256": str(prev_revision_sha256),
+    }
+    return hashlib.sha256(_canonical_json(body).encode("utf-8")).hexdigest()
+
+
 def _canonical_json(payload: Any) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str, ensure_ascii=True)
 
@@ -226,6 +279,9 @@ def _ensure_scheduler_schema(conn: sqlite3.Connection) -> None:
             rewrites_historical_knowledge INTEGER NOT NULL DEFAULT 0,
             recorded_at TEXT NOT NULL,
             revision_json TEXT NOT NULL,
+            revision_sha256 TEXT,
+            prev_revision_sha256 TEXT,
+            knowledge_cutoff_at TEXT,
             PRIMARY KEY (scope_hash, event_key, cycle_id)
         );
 
@@ -241,6 +297,19 @@ def _ensure_scheduler_schema(conn: sqlite3.Connection) -> None:
     }
     if "fencing_generation" not in cols:
         conn.execute("ALTER TABLE cycle_runs ADD COLUMN fencing_generation INTEGER NOT NULL DEFAULT 0;")
+
+    # Safe schema migration for pre-V4.4 SQLite DB files lacking immutable hash-chain / bitemporal columns
+    ev_cols = {
+        str(r["name"])
+        for r in conn.execute("PRAGMA table_info(event_hypothesis_revisions);").fetchall()
+    }
+    for col_name, col_type in (
+        ("revision_sha256", "TEXT"),
+        ("prev_revision_sha256", "TEXT"),
+        ("knowledge_cutoff_at", "TEXT"),
+    ):
+        if col_name not in ev_cols:
+            conn.execute(f"ALTER TABLE event_hypothesis_revisions ADD COLUMN {col_name} {col_type};")
 
 
 class PlotLeaseHandle:
@@ -548,6 +617,7 @@ class AutonomousLifecycleScheduler:
         *,
         lock_ttl_seconds: Optional[float] = None,
         now_utc: Optional[datetime] = None,
+        ledger: Optional[Any] = None,
     ) -> Iterator[PlotLeaseHandle]:
         """Acquire a fenced, renewable SQLite-WAL + lockfile plot lease with monotonic fencing_generation."""
         scope_hash = compute_plot_scope_hash(tenant_id, farm_id, plot_id, geometry_hash, namespace)
@@ -663,6 +733,14 @@ class AutonomousLifecycleScheduler:
             clock_anchor_mono=anchor_mono,
         )
         try:
+            if ledger is not None and hasattr(ledger, "advance_fencing_watermark"):
+                ledger.advance_fencing_watermark(
+                    plot_id=str(plot_id).strip(),
+                    tenant_id=str(tenant_id).strip(),
+                    farm_id=str(farm_id).strip(),
+                    geometry_hash=str(geometry_hash).strip(),
+                    fencing_generation=fencing_gen,
+                )
             yield handle
         finally:
             with contextlib.suppress(Exception):
@@ -1063,11 +1141,16 @@ class AutonomousLifecycleScheduler:
             raw_lifecycles = list(raw_lifecycles) if isinstance(raw_lifecycles, tuple) else []
 
         recorded_keys: List[str] = []
-        default_cutoff = str(
-            intervention_report.get("effective_cutoff")
-            or intervention_report.get("knowledge_cutoff_K")
+        idempotent_skipped = 0
+        default_cutoff = _norm_cutoff_iso(
+            str(
+                intervention_report.get("effective_cutoff")
+                or intervention_report.get("knowledge_cutoff_K")
+                or now_iso
+            ).strip()
             or now_iso
-        ).strip() or now_iso
+        )
+        report_k_cutoff = _norm_cutoff_iso(str(intervention_report.get("knowledge_cutoff_K") or "").strip())
 
         for idx, lc in enumerate(raw_lifecycles):
             if not isinstance(lc, Mapping):
@@ -1089,12 +1172,25 @@ class AutonomousLifecycleScheduler:
             if not event_key:
                 continue
 
-            as_of_cutoff = str(
-                s5.get("as_of_cutoff")
-                or s6.get("as_of_cutoff")
-                or lc_dict.get("as_of_cutoff")
+            as_of_cutoff = _norm_cutoff_iso(
+                str(
+                    s5.get("as_of_cutoff")
+                    or s6.get("as_of_cutoff")
+                    or lc_dict.get("as_of_cutoff")
+                    or default_cutoff
+                ).strip()
                 or default_cutoff
-            ).strip() or default_cutoff
+            )
+            knowledge_cutoff_at = _norm_cutoff_iso(
+                str(
+                    s5.get("knowledge_cutoff_at")
+                    or s6.get("knowledge_cutoff_at")
+                    or lc_dict.get("knowledge_cutoff_at")
+                    or report_k_cutoff
+                    or as_of_cutoff
+                ).strip()
+                or as_of_cutoff
+            )
 
             epistemic_cls = str(
                 lc_dict.get("epistemic_classification")
@@ -1137,14 +1233,193 @@ class AutonomousLifecycleScheduler:
                 s5.get("rewrites_historical_knowledge", lc_dict.get("rewrites_historical_knowledge", False))
             ) else 0
 
+            event_id_val = str(lc_dict.get("event_id") or s5.get("event_id") or s6.get("event_id") or "").strip() or None
+            acq_time_val = (
+                str(
+                    lc_dict.get("acquisition_time")
+                    or s5.get("acquisition_time")
+                    or s6.get("acquisition_time")
+                    or event_ts
+                    or ""
+                ).strip()
+                or None
+            )
+            raw_obs_ids = (
+                lc_dict.get("source_observation_ids")
+                if lc_dict.get("source_observation_ids") is not None
+                else (
+                    s5.get("source_observation_ids")
+                    if s5.get("source_observation_ids") is not None
+                    else s6.get("source_observation_ids")
+                )
+            )
+            source_obs_ids_val = (
+                [str(x).strip() for x in raw_obs_ids if str(x).strip()]
+                if isinstance(raw_obs_ids, (list, tuple))
+                else []
+            )
+            spatial_support_val = (
+                lc_dict.get("spatial_support")
+                if lc_dict.get("spatial_support") is not None
+                else (
+                    lc_dict.get("spatial_support_signature")
+                    if lc_dict.get("spatial_support_signature") is not None
+                    else (
+                        s5.get("spatial_support_signature")
+                        if s5.get("spatial_support_signature") is not None
+                        else s6.get("spatial_support_signature")
+                    )
+                )
+            )
+            raw_cyc_rev_idx = (
+                s5.get("cycle_revision_index")
+                if s5.get("cycle_revision_index") is not None
+                else (
+                    s6.get("cycle_revision_index")
+                    if s6.get("cycle_revision_index") is not None
+                    else lc_dict.get("cycle_revision_index")
+                )
+            )
+            cycle_rev_idx_val = int(raw_cyc_rev_idx) if raw_cyc_rev_idx is not None else None
+            raw_prior_cnt = (
+                s5.get("prior_revision_count")
+                if s5.get("prior_revision_count") is not None
+                else (
+                    s6.get("prior_revision_count")
+                    if s6.get("prior_revision_count") is not None
+                    else lc_dict.get("prior_revision_count")
+                )
+            )
+            prior_rev_count_val = int(raw_prior_cnt) if raw_prior_cnt is not None else None
+
+            def _build_compact_revision_json(eff_prev_sha: str) -> str:
+                compact_obj: Dict[str, Any] = {
+                    "event_key": event_key,
+                    "event_id": event_id_val,
+                    "event_type": event_type,
+                    "epistemic_classification": epistemic_cls,
+                    "as_of_cutoff": as_of_cutoff,
+                    "knowledge_cutoff_at": knowledge_cutoff_at,
+                    "acquisition_time": acq_time_val,
+                    "source_observation_ids": source_obs_ids_val,
+                    "spatial_support": spatial_support_val,
+                    "prior_top_hypothesis": prior_top_hyp,
+                    "revised_top_hypothesis": revised_top_hyp,
+                    "top_hypothesis": revised_top_hyp,
+                    "prior_confidence": prior_conf,
+                    "revised_confidence": revised_conf,
+                    "cycle_revision_index": cycle_rev_idx_val,
+                    "prior_revision_count": prior_rev_count_val,
+                    "previous_cycle_top_hypothesis": (
+                        s5.get("previous_cycle_top_hypothesis")
+                        if s5.get("previous_cycle_top_hypothesis") is not None
+                        else lc_dict.get("previous_cycle_top_hypothesis")
+                    ),
+                    "previous_cycle_confidence": self._coerce_float_or_none(
+                        s5.get("previous_cycle_confidence")
+                        if s5.get("previous_cycle_confidence") is not None
+                        else lc_dict.get("previous_cycle_confidence")
+                    ),
+                    "confidence_delta_since_prior_cycle": self._coerce_float_or_none(
+                        s5.get("confidence_delta_since_prior_cycle")
+                        if s5.get("confidence_delta_since_prior_cycle") is not None
+                        else lc_dict.get("confidence_delta_since_prior_cycle")
+                    ),
+                    "prev_revision_sha256": eff_prev_sha,
+                    "rewrites_historical_knowledge": bool(rewrites_flag),
+                }
+                return _canonical_json(compact_obj)
+
+            existing = conn.execute(
+                """
+                SELECT * FROM event_hypothesis_revisions
+                WHERE scope_hash = ? AND event_key = ? AND cycle_id = ?
+                LIMIT 1
+                """,
+                (scope_hash, event_key, cycle_id),
+            ).fetchone()
+            if existing is not None:
+                existing_prev_sha = str(existing["prev_revision_sha256"] or _EVENT_HISTORY_GENESIS_HASH)
+                existing_rev_sha = str(existing["revision_sha256"] or "").strip()
+                canon_revision_json = _build_compact_revision_json(existing_prev_sha)
+                if existing_rev_sha:
+                    candidate_sha = _compute_event_revision_sha256(
+                        scope_hash=scope_hash,
+                        event_key=event_key,
+                        cycle_id=cycle_id,
+                        as_of_cutoff=as_of_cutoff,
+                        knowledge_cutoff_at=knowledge_cutoff_at,
+                        event_type=event_type,
+                        epistemic_classification=epistemic_cls,
+                        prior_top_hypothesis=prior_top_hyp,
+                        revised_top_hypothesis=revised_top_hyp,
+                        prior_confidence=prior_conf,
+                        revised_confidence=revised_conf,
+                        rewrites_historical_knowledge=bool(rewrites_flag),
+                        revision_json=canon_revision_json,
+                        prev_revision_sha256=existing_prev_sha,
+                    )
+                    is_identical = existing_rev_sha == candidate_sha
+                else:
+                    is_identical = (
+                        str(existing["revision_json"] or "") == canon_revision_json
+                        and _norm_cutoff_iso(str(existing["as_of_cutoff"] or "")) == as_of_cutoff
+                        and existing["event_type"] == event_type
+                        and existing["epistemic_classification"] == epistemic_cls
+                        and existing["prior_top_hypothesis"] == prior_top_hyp
+                        and existing["revised_top_hypothesis"] == revised_top_hyp
+                        and existing["prior_confidence"] == prior_conf
+                        and existing["revised_confidence"] == revised_conf
+                        and bool(existing["rewrites_historical_knowledge"]) == bool(rewrites_flag)
+                    )
+                if is_identical:
+                    idempotent_skipped += 1
+                    continue
+                raise EventHistoryImmutabilityError(
+                    f"immutable_event_hypothesis_revision_conflict:"
+                    f"scope={scope_hash}:event_key={event_key}:cycle_id={cycle_id}"
+                )
+
+            prev_row = conn.execute(
+                """
+                SELECT revision_sha256 FROM event_hypothesis_revisions
+                WHERE scope_hash = ? AND event_key = ?
+                ORDER BY rowid DESC
+                LIMIT 1
+                """,
+                (scope_hash, event_key),
+            ).fetchone()
+            prev_rev_sha = (
+                str(prev_row["revision_sha256"])
+                if prev_row is not None and prev_row["revision_sha256"]
+                else _EVENT_HISTORY_GENESIS_HASH
+            )
+            canon_revision_json = _build_compact_revision_json(prev_rev_sha)
+            rev_sha = _compute_event_revision_sha256(
+                scope_hash=scope_hash,
+                event_key=event_key,
+                cycle_id=cycle_id,
+                as_of_cutoff=as_of_cutoff,
+                knowledge_cutoff_at=knowledge_cutoff_at,
+                event_type=event_type,
+                epistemic_classification=epistemic_cls,
+                prior_top_hypothesis=prior_top_hyp,
+                revised_top_hypothesis=revised_top_hyp,
+                prior_confidence=prior_conf,
+                revised_confidence=revised_conf,
+                rewrites_historical_knowledge=bool(rewrites_flag),
+                revision_json=canon_revision_json,
+                prev_revision_sha256=prev_rev_sha,
+            )
+
             conn.execute(
                 """
-                INSERT OR REPLACE INTO event_hypothesis_revisions (
+                INSERT INTO event_hypothesis_revisions (
                     scope_hash, event_key, cycle_id, as_of_cutoff, event_type,
                     epistemic_classification, prior_top_hypothesis, revised_top_hypothesis,
                     prior_confidence, revised_confidence, rewrites_historical_knowledge,
-                    recorded_at, revision_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    recorded_at, revision_json, revision_sha256, prev_revision_sha256, knowledge_cutoff_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     scope_hash,
@@ -1159,7 +1434,10 @@ class AutonomousLifecycleScheduler:
                     revised_conf,
                     rewrites_flag,
                     now_iso,
-                    _canonical_json(lc_dict),
+                    canon_revision_json,
+                    rev_sha,
+                    prev_rev_sha,
+                    knowledge_cutoff_at,
                 ),
             )
             recorded_keys.append(event_key)
@@ -1168,6 +1446,7 @@ class AutonomousLifecycleScheduler:
             "scope_hash": scope_hash,
             "cycle_id": cycle_id,
             "revisions_recorded": len(recorded_keys),
+            "idempotent_skipped": idempotent_skipped,
             "event_keys": recorded_keys,
         }
 
@@ -1176,34 +1455,53 @@ class AutonomousLifecycleScheduler:
         scope_hash: str,
         *,
         event_key: Optional[str] = None,
+        as_of_knowledge_cutoff: Optional[str] = None,
         limit: int = 200,
     ) -> List[Dict[str, Any]]:
-        """Return persisted append-only event/hypothesis revision history for a plot scope (V4.3-G)."""
+        """Return persisted append-only event/hypothesis revision history for a plot scope (V4.3-G / V43-P2-01)."""
+        clean_scope = str(scope_hash).strip()
+        eff_cutoff_iso: Optional[str] = None
+        eff_cutoff_dt: Optional[datetime] = None
+        if as_of_knowledge_cutoff is not None and str(as_of_knowledge_cutoff).strip() != "":
+            eff_cutoff_iso = _norm_cutoff_iso(str(as_of_knowledge_cutoff))
+            parsed_c = _parse_utc_iso(eff_cutoff_iso)
+            eff_cutoff_dt = parsed_c.astimezone(timezone.utc) if parsed_c is not None else None
+
+        where_parts = ["scope_hash = ?"]
+        params: List[Any] = [clean_scope]
+        if event_key is not None and str(event_key).strip():
+            where_parts.append("event_key = ?")
+            params.append(str(event_key).strip())
+        if eff_cutoff_iso is not None:
+            where_parts.append("COALESCE(NULLIF(knowledge_cutoff_at, ''), as_of_cutoff) <= ?")
+            params.append(eff_cutoff_iso)
+
+        order_sql = (
+            "recorded_at ASC, as_of_cutoff ASC, cycle_id ASC"
+            if (event_key is not None and str(event_key).strip())
+            else "recorded_at ASC, as_of_cutoff ASC, event_key ASC, cycle_id ASC"
+        )
+        params.append(max(1, int(limit)))
+
         with contextlib.closing(_open_scheduler_sqlite(self.db_path)) as conn:
             _ensure_scheduler_schema(conn)
-            if event_key is not None and str(event_key).strip():
-                rows = conn.execute(
-                    """
-                    SELECT * FROM event_hypothesis_revisions
-                    WHERE scope_hash = ? AND event_key = ?
-                    ORDER BY recorded_at ASC, as_of_cutoff ASC, cycle_id ASC
-                    LIMIT ?
-                    """,
-                    (str(scope_hash).strip(), str(event_key).strip(), max(1, int(limit))),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM event_hypothesis_revisions
-                    WHERE scope_hash = ?
-                    ORDER BY recorded_at ASC, as_of_cutoff ASC, event_key ASC, cycle_id ASC
-                    LIMIT ?
-                    """,
-                    (str(scope_hash).strip(), max(1, int(limit))),
-                ).fetchall()
+            rows = conn.execute(
+                f"""
+                SELECT * FROM event_hypothesis_revisions
+                WHERE {" AND ".join(where_parts)}
+                ORDER BY {order_sql}
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
 
         results: List[Dict[str, Any]] = []
         for row in rows:
+            row_cutoff_raw = str(row["knowledge_cutoff_at"] or row["as_of_cutoff"] or "").strip()
+            if eff_cutoff_dt is not None and row_cutoff_raw:
+                row_cutoff_dt = _parse_utc_iso(row_cutoff_raw)
+                if row_cutoff_dt is not None and row_cutoff_dt.astimezone(timezone.utc) > eff_cutoff_dt:
+                    continue
             revision_obj: Optional[Dict[str, Any]] = None
             with contextlib.suppress(Exception):
                 parsed = json.loads(row["revision_json"] or "{}")
@@ -1214,6 +1512,7 @@ class AutonomousLifecycleScheduler:
                 "event_key": row["event_key"],
                 "cycle_id": row["cycle_id"],
                 "as_of_cutoff": row["as_of_cutoff"],
+                "knowledge_cutoff_at": row["knowledge_cutoff_at"] or row["as_of_cutoff"],
                 "event_type": row["event_type"],
                 "epistemic_classification": row["epistemic_classification"],
                 "prior_top_hypothesis": row["prior_top_hypothesis"],
@@ -1222,9 +1521,86 @@ class AutonomousLifecycleScheduler:
                 "revised_confidence": row["revised_confidence"],
                 "rewrites_historical_knowledge": bool(row["rewrites_historical_knowledge"]),
                 "recorded_at": row["recorded_at"],
+                "revision_sha256": row["revision_sha256"],
+                "prev_revision_sha256": row["prev_revision_sha256"],
                 "revision": revision_obj,
             })
         return results
+
+    def verify_event_history_chain(
+        self,
+        scope_hash: str,
+        *,
+        raise_on_error: bool = False,
+    ) -> Dict[str, Any]:
+        """Validate prev_revision_sha256 linking and revision_sha256 integrity across persisted rows for a scope."""
+        clean_scope = str(scope_hash).strip()
+        with contextlib.closing(_open_scheduler_sqlite(self.db_path)) as conn:
+            _ensure_scheduler_schema(conn)
+            rows = conn.execute(
+                """
+                SELECT rowid, * FROM event_hypothesis_revisions
+                WHERE scope_hash = ?
+                ORDER BY rowid ASC
+                """,
+                (clean_scope,),
+            ).fetchall()
+
+        errors: List[str] = []
+        expected_prev_by_key: Dict[str, str] = {}
+        for idx, row in enumerate(rows):
+            ev_key = str(row["event_key"] or "")
+            cyc_id = str(row["cycle_id"] or "")
+            stored_sha = str(row["revision_sha256"] or "").strip()
+            stored_prev = str(row["prev_revision_sha256"] or "").strip()
+            expected_prev = expected_prev_by_key.get(ev_key, _EVENT_HISTORY_GENESIS_HASH)
+
+            if not stored_sha or not stored_prev:
+                errors.append(
+                    f"missing_revision_hash:idx={idx}:event_key={ev_key}:cycle_id={cyc_id}"
+                )
+                continue
+            if stored_prev != expected_prev:
+                errors.append(
+                    f"prev_revision_sha256_mismatch:idx={idx}:event_key={ev_key}:cycle_id={cyc_id}:"
+                    f"stored={stored_prev}!=expected={expected_prev}"
+                )
+            k_cutoff = str(row["knowledge_cutoff_at"] or row["as_of_cutoff"] or "")
+            expected_sha = _compute_event_revision_sha256(
+                scope_hash=str(row["scope_hash"]),
+                event_key=ev_key,
+                cycle_id=cyc_id,
+                as_of_cutoff=str(row["as_of_cutoff"]),
+                knowledge_cutoff_at=k_cutoff,
+                event_type=row["event_type"],
+                epistemic_classification=row["epistemic_classification"],
+                prior_top_hypothesis=row["prior_top_hypothesis"],
+                revised_top_hypothesis=row["revised_top_hypothesis"],
+                prior_confidence=row["prior_confidence"],
+                revised_confidence=row["revised_confidence"],
+                rewrites_historical_knowledge=bool(row["rewrites_historical_knowledge"]),
+                revision_json=str(row["revision_json"] or ""),
+                prev_revision_sha256=stored_prev,
+            )
+            if stored_sha != expected_sha:
+                errors.append(
+                    f"revision_sha256_mismatch:idx={idx}:event_key={ev_key}:cycle_id={cyc_id}:"
+                    f"stored={stored_sha}!=expected={expected_sha}"
+                )
+            expected_prev_by_key[ev_key] = stored_sha
+
+        if raise_on_error and errors:
+            raise EventHistoryImmutabilityError("; ".join(errors[:5]))
+
+        return {
+            "scope_hash": clean_scope,
+            "chain_valid": len(errors) == 0,
+            "valid": len(errors) == 0,
+            "revision_count": len(rows),
+            "event_key_count": len(expected_prev_by_key),
+            "head_hashes_by_event_key": expected_prev_by_key,
+            "errors": errors,
+        }
 
     def record_event_hypothesis_revisions(
         self,
@@ -1496,6 +1872,10 @@ class AutonomousLifecycleScheduler:
         merged_kwargs: Dict[str, Any] = dict(run_cycle_kwargs or {})
         merged_kwargs.update(extra_cycle_kwargs)
 
+        eff_ledger = (
+            getattr(lifecycle, "ledger", None)
+            or getattr(getattr(lifecycle, "scoring_pipeline", None), "ledger", None)
+        )
         with self.acquire_plot_lock(
             t_id,
             f_id,
@@ -1504,6 +1884,7 @@ class AutonomousLifecycleScheduler:
             ns,
             lock_ttl_seconds=lock_ttl_seconds,
             now_utc=now_utc,
+            ledger=eff_ledger,
         ) as lease:
             started_dt = _utc_now(now_utc)
             started_iso = started_dt.isoformat()
@@ -1597,7 +1978,7 @@ class AutonomousLifecycleScheduler:
             if "prior_event_history" not in call_kwargs and self._callable_accepts_kwarg(
                 run_cycle_fn, "prior_event_history"
             ):
-                call_kwargs["prior_event_history"] = self.get_event_hypothesis_history(scope_hash)
+                call_kwargs["prior_event_history"] = self.get_event_hypothesis_history(scope_hash, limit=5000)
 
             # Background lease renewal heartbeat daemon while lifecycle.run_cycle executes
             hb_stop = threading.Event()
@@ -2202,6 +2583,7 @@ __all__ = [
     "AutonomousSchedulerWorker",
     "CYCLE_STATUS_VALUES",
     "DEFAULT_DB_FILENAME",
+    "EventHistoryImmutabilityError",
     "LeaseLostError",
     "PlotCycleLockedError",
     "PlotLeaseHandle",

@@ -761,8 +761,20 @@ def test_fastapi_historical_intelligence_endpoint_auth_and_tenant_isolation():
         )
         assert r2018.status_code == 200
         d18 = r2018.json()
+        r_live = client.get(
+            "/v2/plots/6a09d9e91dd0c7ed6fce7d50/historical-intelligence",
+            headers=_signed_headers(
+                "6a09d9e91dd0c7ed6fce7d50", "697ddd3bd4195b809226a67b", "69ad7b6f7e6843e8234afcf6",
+            ),
+        )
+        assert r_live.status_code == 200
+        d_live = r_live.json()
         assert d18["available"] is True
-        assert d18["assimilated_observation_count"] == 40
+        assert 40 <= d18["assimilated_observation_count"] < d_live["assimilated_observation_count"]
+        assert all(
+            str(st.get("acquisition_time") or "")[:10] <= "2018-07-15"
+            for st in (d18.get("trajectory") or [])
+        )
         assert d18["spatial_estimation_mode"] == "inferred_state_anomaly_field"
         import re as _re
         assert _re.match(
@@ -771,7 +783,11 @@ def test_fastapi_historical_intelligence_endpoint_auth_and_tenant_isolation():
         )
         assert d18["temporal_query_scope"]["is_full_tail_epoch"] is False
         assert d18["cross_layer_ablation"] == {}
-        assert d18["retrovalidation_summary"]["summary"]["n_evaluated_points"] < 90
+        assert (
+            0
+            < d18["retrovalidation_summary"]["summary"]["n_evaluated_points"]
+            < d_live["retrovalidation_summary"]["summary"]["n_evaluated_points"]
+        )
         assert d18["worldline_authority"] == "ARCHIVE_POSTERIOR_DIAGNOSTIC"
 
 
@@ -1294,5 +1310,369 @@ def test_intraday_1030_forecast_byte_identical_under_afternoon_weather_and_futur
     ev_b = HistoricalRetrovalidator().evaluate(res_b["trajectory"], {"daily_weather": weather_b, "crop_context": {"crop_type": "citrus", "crop_coefficient": 0.75}, "soil_context": {}})
     assert ev_a["multi_horizon"]["uses_issuance_day_complete_daily_weather"] is False
     assert ev_a["multi_horizon"]["hindcast_realized_weather_reference"] != ev_b["multi_horizon"]["hindcast_realized_weather_reference"]
+
+
+def test_v44a_geometry_edit_g1_to_g2_isolates_observations_metrics_fallback_and_checkpoint_index(tmp_path: Path):
+    """V44-A: Editing plot geometry G1->G2 isolates observations, blocks cross-geometry metrics fallback, and scopes checkpoint index."""
+    from services.agribrain.layer05_asmae.history.historical_state_reconstructor import (
+        _load_scene_raster_observations,
+    )
+
+    wl = CanonicalWorldlineService(root=tmp_path / "wl", require_durable_anchor=False)
+    plot_id = "afroun_geom_edit_plot"
+    g1_hash = "sha256:g1_full_parcel_hash_001"
+    g2_hash = "sha256:g2_west_subparcel_hash_002"
+
+    # G1 covers [2.6555..2.6625], G2 covers only the west quarter [2.6555..2.6575]
+    poly_g1 = {
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[2.6555, 36.5072], [2.6625, 36.5072], [2.6625, 36.5105], [2.6555, 36.5105], [2.6555, 36.5072]]],
+        },
+    }
+    poly_g2 = {
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[2.6555, 36.5072], [2.6575, 36.5072], [2.6575, 36.5105], [2.6555, 36.5105], [2.6555, 36.5072]]],
+        },
+    }
+
+    scenes_dir = tmp_path / "scenes"
+    scenes_dir.mkdir(parents=True, exist_ok=True)
+    store = SceneProductStore.__new__(SceneProductStore)
+    store.plot_id = plot_id
+    store.run_id = None
+    store.provider_product_id = None
+    store.base_dir = str(scenes_dir)
+    store.raster_store = RasterStore()
+
+    # Raster-backed S2 scene with strong west-to-east NDVI gradient (west ~0.25, east ~0.85)
+    raster_sid = "S2A_MSIL2A_20240415"
+    sdir = scenes_dir / raster_sid
+    sdir.mkdir(parents=True, exist_ok=True)
+    h, w = 20, 40
+    dx = (2.6625 - 2.6555) / w
+    dy = (36.5105 - 36.5072) / h
+    ndvi_ramp = np.linspace(0.25, 0.85, w, dtype=np.float32)[None, :].repeat(h, axis=0)
+    b04 = np.full((h, w), 0.10, dtype=np.float32)
+    b08 = (b04 * (1.0 + ndvi_ramp) / np.maximum(0.05, 1.0 - ndvi_ramp)).astype(np.float32)
+    b11 = (b08 * 0.75).astype(np.float32)
+    scl = np.full((h, w), 4, dtype=np.int16)
+    store.raster_store.save_band(str(sdir / "B04.npz"), b04)
+    store.raster_store.save_band(str(sdir / "B08.npz"), b08)
+    store.raster_store.save_band(str(sdir / "B11.npz"), b11)
+    store.raster_store.save_band(str(sdir / "SCL.npz"), scl)
+    expected_raster_hash = "g1rastercontenthash".ljust(64, "0")
+    (sdir / "metadata.json").write_text(
+        json.dumps({
+            "scene_id": raster_sid,
+            "sensor": "sentinel2",
+            "acquisition_datetime": "2024-04-15T10:30:00+00:00",
+            "crs": "EPSG:4326",
+            "transform": [2.6555, dx, 0.0, 36.5105, 0.0, -dy],
+            "width": w,
+            "height": h,
+            "content_hash": expected_raster_hash,
+        }),
+        encoding="utf-8",
+    )
+
+    g1_metrics_only_scene = {
+        "scene_id": "S2A_METRICS_ONLY_20240310",
+        "acquisition_time": "2024-03-10T10:30:00+00:00",
+        "source": "sentinel2",
+        "product_level": "L2A",
+        "cloud_score": 0.04,
+        "quality_score": 0.96,
+        "valid_pixel_fraction": 0.98,
+        "source_content_hash": "g1metricsonly".ljust(64, "0"),
+        "metrics": {"ndvi_mean": 0.77, "ndmi_mean": 0.24},
+    }
+    g1_raster_scene = {
+        "scene_id": raster_sid,
+        "acquisition_time": "2024-04-15T10:30:00+00:00",
+        "source": "sentinel2",
+        "product_level": "L2A",
+        "cloud_score": 0.04,
+        "quality_score": 0.96,
+        "valid_pixel_fraction": 0.98,
+        "source_content_hash": expected_raster_hash,
+        "metrics": {"ndvi_mean": 0.55, "ndmi_mean": 0.14},
+    }
+    _commit_obs_sequence(wl, plot_id, g1_hash, [g1_metrics_only_scene, g1_raster_scene])
+
+    weather = _build_synthetic_weather(2024, 2024)
+    recon = HistoricalStateReconstructor(
+        worldline=wl,
+        checkpoint_root=tmp_path / "cp",
+        scene_store=store,
+        n_ensemble=10,
+        checkpoint_stride=2,
+    )
+
+    # 1. Reconstruct under G1
+    res_g1 = recon.reconstruct(
+        plot_id=plot_id,
+        geometry_hash=g1_hash,
+        daily_weather=weather,
+        polygon_geojson=poly_g1,
+        emit_worldline_posterior=False,
+    )
+    assert res_g1["status"] == "COMPLETED"
+    assert res_g1["observation_count"] == 2
+    assert res_g1["excluded_other_geometry_obs_count"] == 0
+    assert res_g1["geometry_scoped_observations_enforced"] is True
+    assert res_g1["geometry_scoped_checkpoint_index"] is True
+
+    g1_index_path = recon._index_path(plot_id, "default_tenant", "default", geometry_hash=g1_hash)
+    assert g1_index_path.is_file()
+    g1_index_before = recon.load_checkpoint_index(plot_id, geometry_hash=g1_hash)
+    assert len(g1_index_before["active_chain"]) >= 1
+
+    # 2. Direct cross-geometry raster extraction must NEVER fall back to G1's scalar metrics
+    withheld_no_store = _load_scene_raster_observations(
+        {**g1_metrics_only_scene, "geometry_hash": g1_hash},
+        store,
+        plot_id,
+        poly_g2,
+        requested_geometry_hash=g2_hash,
+    )
+    assert withheld_no_store == {}
+    withheld_bad_hash = _load_scene_raster_observations(
+        {**g1_raster_scene, "geometry_hash": g1_hash, "source_content_hash": "wronghash".ljust(64, "0")},
+        store,
+        plot_id,
+        poly_g2,
+        requested_geometry_hash=g2_hash,
+    )
+    assert withheld_bad_hash == {}
+
+    # 3. Edit plot to G2 with default requalification=False: G1 observations excluded, G1 index untouched
+    res_g2_default = recon.reconstruct(
+        plot_id=plot_id,
+        geometry_hash=g2_hash,
+        daily_weather=weather,
+        polygon_geojson=poly_g2,
+        emit_worldline_posterior=False,
+    )
+    assert res_g2_default["status"] == "no_qualified_observations"
+    assert res_g2_default["observation_count"] == 0
+    assert res_g2_default["excluded_other_geometry_obs_count"] == 2
+    assert res_g2_default["geometry_scoped_observations_enforced"] is True
+    assert res_g2_default["geometry_scoped_checkpoint_index"] is True
+
+    q_g2_default = recon.query_as_of(
+        plot_id=plot_id,
+        geometry_hash=g2_hash,
+        valid_time_T="2024-06-01T00:00:00+00:00",
+        knowledge_cutoff_K="2027-01-01T00:00:00+00:00",
+        daily_weather=weather,
+        polygon_geojson=poly_g2,
+    )
+    assert q_g2_default["available"] is False
+    assert q_g2_default["excluded_other_geometry_obs_count"] == 2
+    assert q_g2_default["geometry_scoped_observations_enforced"] is True
+    assert q_g2_default["geometry_scoped_checkpoint_index"] is True
+    assert recon.load_checkpoint_index(plot_id, geometry_hash=g1_hash) == g1_index_before
+
+    # 4. With allow_raster_requalification_from_other_geometry=True:
+    #    metrics-only G1 event is still excluded; raster-backed G1 event is re-projected onto G2 (west ~0.25-0.42 < 0.45)
+    req_obs = recon.load_qualified_observations(
+        plot_id=plot_id,
+        valid_time_T="2024-06-01T00:00:00+00:00",
+        knowledge_cutoff_K="2027-01-01T00:00:00+00:00",
+        geometry_hash=g2_hash,
+        allow_raster_requalification_from_other_geometry=True,
+    )
+    assert len(req_obs) == 1
+    assert req_obs[0]["_requires_raster_requalification"] is True
+
+    res_g2_req = recon.reconstruct(
+        plot_id=plot_id,
+        geometry_hash=g2_hash,
+        daily_weather=weather,
+        polygon_geojson=poly_g2,
+        emit_worldline_posterior=False,
+        allow_raster_requalification_from_other_geometry=True,
+    )
+    assert res_g2_req["status"] == "COMPLETED"
+    assert res_g2_req["observation_count"] == 1
+    assert res_g2_req["excluded_other_geometry_obs_count"] == 1
+    assert res_g2_req["trajectory"][0]["raw_metrics"] == {}
+    g2_ndvi = res_g2_req["trajectory"][0]["obs_channels"]["ndvi"]
+    assert g2_ndvi < 0.45
+    assert abs(g2_ndvi - 0.55) > 0.10
+
+    g2_index_path = recon._index_path(plot_id, "default_tenant", "default", geometry_hash=g2_hash)
+    assert g2_index_path.is_file()
+    assert g2_index_path != g1_index_path
+    assert recon.load_checkpoint_index(plot_id, geometry_hash=g1_hash) == g1_index_before
+
+    # 5. Legacy unscoped checkpoint index backward-compatibility filters strictly by cp.geometry_hash
+    legacy_recon = HistoricalStateReconstructor(
+        worldline=wl,
+        checkpoint_root=tmp_path / "cp_legacy",
+        scene_store=store,
+        n_ensemble=10,
+        checkpoint_stride=2,
+    )
+    g1_cp = recon.load_checkpoint(plot_id, g1_index_before["active_chain"][0], geometry_hash=g1_hash)
+    assert g1_cp is not None
+    legacy_base = legacy_recon._plot_cp_dir(plot_id, "default_tenant", "default", geometry_hash=None)
+    (legacy_base / "checkpoints").mkdir(parents=True, exist_ok=True)
+    (legacy_base / "checkpoints" / f"{g1_cp.checkpoint_id}.json").write_text(
+        json.dumps(g1_cp.to_dict()), encoding="utf-8"
+    )
+    (legacy_base / "checkpoint_index.json").write_text(
+        json.dumps({"active_chain": [g1_cp.checkpoint_id], "historical_chains": [], "latest_worldline_posterior_event_id": "evt_g1"}),
+        encoding="utf-8",
+    )
+    assert legacy_recon.load_checkpoint_index(plot_id, geometry_hash=g1_hash)["active_chain"] == [g1_cp.checkpoint_id]
+    assert legacy_recon.load_checkpoint_index(plot_id, geometry_hash=g2_hash)["active_chain"] == []
+    assert legacy_recon.load_checkpoint(plot_id, g1_cp.checkpoint_id, geometry_hash=g2_hash) is None
+
+
+def test_v44d_worldline_and_checkpoint_write_boundary_fencing_blocks_paused_worker_after_takeover(tmp_path: Path):
+    """V44-D: Paused generation-1 worker is blocked at worldline & checkpoint write boundaries after generation-2 takeover."""
+    from services.agribrain.world_model.canonical_worldline import WorldlineEventProposal
+
+    wl = CanonicalWorldlineService(root=tmp_path / "wl_v44d", require_durable_anchor=False)
+    recon = HistoricalStateReconstructor(
+        worldline=wl,
+        checkpoint_root=tmp_path / "cp_v44d",
+        n_ensemble=8,
+        checkpoint_stride=4,
+    )
+    plot_id = "v44d_fenced_plot"
+    geom_hash = "sha256:v44d_geom_001"
+    weather = _build_synthetic_weather(2024, 2024)
+
+    seed_scene = {
+        "scene_id": "S2_20240501",
+        "acquisition_time": "2024-05-01T10:30:00+00:00",
+        "source": "sentinel2",
+        "product_level": "L2A",
+        "cloud_score": 0.04,
+        "quality_score": 0.96,
+        "valid_pixel_fraction": 0.98,
+        "source_content_hash": "v44dseed".ljust(64, "0"),
+        "metrics": {"ndvi_mean": 0.52, "ndmi_mean": 0.16},
+    }
+    _commit_obs_sequence(wl, plot_id, geom_hash, [seed_scene])
+
+    # Worker A obtains generation 1 lease and passes initial pre-check, then pauses
+    worker_a_gen = 1
+
+    # Worker B takes over and advances durable write-boundary watermarks to generation 2
+    wm_wl = wl.advance_fencing_watermark(plot_id=plot_id, fencing_generation=2)
+    wm_cp_scoped = recon.advance_fencing_watermark(
+        plot_id=plot_id, fencing_generation=2, geometry_hash=geom_hash
+    )
+    wm_cp_base = recon.advance_fencing_watermark(plot_id=plot_id, fencing_generation=2)
+    assert wm_wl["min_generation"] == 2
+    assert wm_cp_scoped["min_generation"] == 2
+    assert wm_cp_base["min_generation"] == 2
+
+    head_before = wl.load_head(plot_id)
+    events_before = len(wl.load_all_events(plot_id))
+    cp_index_before = recon.load_checkpoint_index(plot_id, geometry_hash=geom_hash)
+
+    # Worker A resumes and attempts worldline commit_proposal + checkpoint writes with stale gen=1
+    stale_proposal = WorldlineEventProposal(
+        event_type="OBSERVATION_QUALIFIED",
+        geometry_version=geom_hash[:16],
+        evidence_set_hash="staleworkera".ljust(64, "0"),
+        payload={
+            "observation_qualified": {
+                "scene_id": "S2_20240515_STALE_A",
+                "acquisition_time": "2024-05-15T10:30:00+00:00",
+                "source": "sentinel2",
+                "geometry_hash": geom_hash,
+                "source_content_hash": "staleworkera".ljust(64, "0"),
+                "metrics": {"ndvi_mean": 0.11},
+            }
+        },
+        model_version="asmae_v0.5.0",
+        calibration_version="cal_v1",
+        authority_contract_version="authority_v1",
+        authority_ref="worker_a_stale",
+        state_schema_version=STATE_SCHEMA_VERSION,
+        observation_or_valid_time="2024-05-15T10:30:00+00:00",
+    )
+
+    with pytest.raises(PermissionError, match="stale_fencing_generation_blocked_at_worldline_write_boundary"):
+        wl.commit_proposal(
+            plot_id=plot_id,
+            proposal=stale_proposal,
+            effective_at="2024-05-15T10:30:00+00:00",
+            fencing_generation=worker_a_gen,
+        )
+
+    with pytest.raises(PermissionError, match="stale_fencing_generation_blocked_at_checkpoint_write_boundary"):
+        recon._save_checkpoint_index(
+            plot_id,
+            "default_tenant",
+            "default",
+            {"active_chain": ["stale_cp_a"], "historical_chains": []},
+            geometry_hash=geom_hash,
+            fencing_generation=worker_a_gen,
+        )
+
+    with pytest.raises(PermissionError, match="stale_fencing_generation_blocked_at_checkpoint_write_boundary"):
+        recon.reconstruct(
+            plot_id=plot_id,
+            geometry_hash=geom_hash,
+            daily_weather=weather,
+            emit_worldline_posterior=False,
+            fencing_generation=worker_a_gen,
+        )
+
+    # Zero Worker-A mutations on worldline or checkpoint store
+    assert wl.load_head(plot_id) == head_before
+    assert len(wl.load_all_events(plot_id)) == events_before
+    assert recon.load_checkpoint_index(plot_id, geometry_hash=geom_hash) == cp_index_before
+
+    # Worker B (generation 2) succeeds cleanly on both boundaries
+    committed_b = wl.commit_proposal(
+        plot_id=plot_id,
+        proposal=WorldlineEventProposal(
+            event_type="OBSERVATION_QUALIFIED",
+            geometry_version=geom_hash[:16],
+            evidence_set_hash="freshworkerb".ljust(64, "0"),
+            payload={
+                "observation_qualified": {
+                    "scene_id": "S2_20240520_FRESH_B",
+                    "acquisition_time": "2024-05-20T10:30:00+00:00",
+                    "source": "sentinel2",
+                    "geometry_hash": geom_hash,
+                    "source_content_hash": "freshworkerb".ljust(64, "0"),
+                    "metrics": {"ndvi_mean": 0.66, "ndmi_mean": 0.21},
+                }
+            },
+            model_version="asmae_v0.5.0",
+            calibration_version="cal_v1",
+            authority_contract_version="authority_v1",
+            authority_ref="worker_b_active",
+            state_schema_version=STATE_SCHEMA_VERSION,
+            observation_or_valid_time="2024-05-20T10:30:00+00:00",
+        ),
+        effective_at="2024-05-20T10:30:00+00:00",
+        fencing_generation=2,
+    )
+    assert committed_b["event_id"]
+    res_b = recon.reconstruct(
+        plot_id=plot_id,
+        geometry_hash=geom_hash,
+        daily_weather=weather,
+        emit_worldline_posterior=True,
+        fencing_generation=2,
+    )
+    assert res_b["status"] == "COMPLETED"
+    assert res_b["observation_count"] == 2
+
 
 

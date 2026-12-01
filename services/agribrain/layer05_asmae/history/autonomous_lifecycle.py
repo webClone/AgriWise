@@ -38,10 +38,15 @@ from services.agribrain.world_model.canonical_worldline import (
 
 from .controlled_learning import (
     ASMAECandidateModelExecutor,
+    ASMAEProductionGridCandidateModelExecutor,
     ASMAESpatialCandidateModelExecutor,
     ControlledScientificLearner,
+    LEARNING_MODE_CAUSAL_FORECASTING_REPLAY,
 )
-from .historical_state_reconstructor import HistoricalStateReconstructor
+from .historical_state_reconstructor import (
+    HistoricalStateReconstructor,
+    build_canonical_parcel_grid,
+)
 from .intervention_intelligence import CausalInterventionEvaluator
 from .prospective_forecast_ledger import (
     ObservationQualificationError,
@@ -90,6 +95,61 @@ def _supports_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
         if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg_name:
             return True
     return False
+
+
+def _advance_component_fencing_watermark(
+    component: Any,
+    *,
+    plot_id: str,
+    tenant_id: str,
+    farm_id: str,
+    geometry_hash: str,
+    namespace: str,
+    fencing_generation: Optional[int],
+    fencing_guard: Optional[Callable[[], Any]] = None,
+) -> None:
+    """Safely invoke ``advance_fencing_watermark`` on a lifecycle component if supported."""
+    if fencing_generation is None or component is None or not hasattr(component, "advance_fencing_watermark"):
+        return
+    fn = getattr(component, "advance_fencing_watermark", None)
+    if not callable(fn):
+        return
+    gen_int = int(fencing_generation)
+    default_kwargs: Dict[str, Any] = {
+        "plot_id": plot_id,
+        "tenant_id": tenant_id,
+        "farm_id": farm_id,
+        "geometry_hash": geometry_hash,
+        "namespace": namespace,
+        "fencing_generation": gen_int,
+    }
+    if fencing_guard is not None:
+        default_kwargs["fencing_guard"] = fencing_guard
+    candidate_kwargs: Dict[str, Any] = {
+        **default_kwargs,
+        "generation": gen_int,
+        "watermark": gen_int,
+    }
+    try:
+        sig = inspect.signature(fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_var_kw:
+            call_kwargs = {
+                k: v for k, v in default_kwargs.items()
+            }
+            for alias in ("generation", "watermark"):
+                if alias in sig.parameters:
+                    call_kwargs[alias] = candidate_kwargs[alias]
+        else:
+            call_kwargs = {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
+        fn(**call_kwargs)
+    except (TypeError, ValueError):
+        fn(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            geometry_hash=geometry_hash,
+            fencing_generation=gen_int,
+        )
 
 
 def _resolve_plot_scene_dir(scene_store: Any, plot_id: str) -> Optional[Path]:
@@ -463,8 +523,13 @@ class AutonomousWorldModelLifecycle:
         plot_id: str,
         tenant_id: str,
         namespace: str,
+        geometry_hash: Optional[str] = None,
     ) -> Optional[str]:
-        idx = self.reconstructor.load_checkpoint_index(plot_id, tenant_id, namespace)
+        idx_fn = self.reconstructor.load_checkpoint_index
+        if geometry_hash and _supports_kwarg(idx_fn, "geometry_hash"):
+            idx = idx_fn(plot_id, tenant_id, namespace, geometry_hash=geometry_hash)
+        else:
+            idx = idx_fn(plot_id, tenant_id, namespace)
         chain = list(idx.get("active_chain") or [])
         return str(chain[-1]) if chain else None
 
@@ -628,6 +693,101 @@ class AutonomousWorldModelLifecycle:
             projected.append(scr)
         return projected
 
+    def _load_production_grid_and_frozen_checkpoints(
+        self,
+        *,
+        plot_id: str,
+        tenant_id: str,
+        namespace: str,
+        geometry_hash: Optional[str] = None,
+        polygon_geojson: Optional[Dict[str, Any]],
+        recon_out: Mapping[str, Any],
+    ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Resolve real canonical parcel grid + frozen prior spatial checkpoints from reconstructor."""
+        eff_grid: Optional[Dict[str, Any]] = (
+            build_canonical_parcel_grid(polygon_geojson) if polygon_geojson else None
+        )
+        recon_grid = recon_out.get("canonical_grid")
+        if isinstance(recon_grid, Mapping):
+            if eff_grid is None:
+                eff_grid = dict(recon_grid)
+            else:
+                merged = dict(eff_grid)
+                for k, v in recon_grid.items():
+                    if v is not None and (k != "inside_mask" or merged.get("inside_mask") is None):
+                        merged[k] = v
+                eff_grid = merged
+
+        eff_geom = str(geometry_hash or "").strip()
+        frozen_checkpoints: List[Dict[str, Any]] = []
+        if hasattr(self.reconstructor, "load_checkpoint_index") and hasattr(self.reconstructor, "load_checkpoint"):
+            idx_fn = self.reconstructor.load_checkpoint_index
+            cp_fn = self.reconstructor.load_checkpoint
+            try:
+                if eff_geom and _supports_kwarg(idx_fn, "geometry_hash"):
+                    cp_idx = idx_fn(plot_id, tenant_id, namespace, geometry_hash=eff_geom)
+                else:
+                    cp_idx = idx_fn(plot_id, tenant_id, namespace)
+            except Exception:
+                cp_idx = {}
+            for cp_id in list((cp_idx or {}).get("active_chain") or ()):
+                try:
+                    if eff_geom and _supports_kwarg(cp_fn, "geometry_hash"):
+                        cp = cp_fn(plot_id, str(cp_id), tenant_id, namespace, geometry_hash=eff_geom)
+                    else:
+                        cp = cp_fn(plot_id, str(cp_id), tenant_id, namespace)
+                except Exception:
+                    cp = None
+                if cp is None:
+                    continue
+                cp_geom = str(
+                    cp.get("geometry_hash") if isinstance(cp, Mapping) else (getattr(cp, "geometry_hash", None) or "")
+                ).strip()
+                if eff_geom and cp_geom and cp_geom != eff_geom:
+                    continue
+                comm_at: Optional[str] = None
+                seg = getattr(cp, "trajectory_segment", None) or ()
+                if seg:
+                    last_seg = seg[-1]
+                    if isinstance(last_seg, Mapping):
+                        raw_c = (
+                            last_seg.get("committed_at")
+                            if last_seg.get("committed_at") is not None
+                            else last_seg.get("knowledge_committed_at")
+                        )
+                        if raw_c is not None and str(raw_c).strip():
+                            comm_at = str(raw_c)
+                cp_entry: Dict[str, Any] = {
+                    "checkpoint_id": getattr(cp, "checkpoint_id", str(cp_id)),
+                    "geometry_hash": cp_geom or eff_geom or None,
+                    "cutoff_valid_time": getattr(cp, "cutoff_valid_time", None),
+                    "last_obs_time": getattr(cp, "last_obs_time", None),
+                    "knowledge_cutoff_time": getattr(cp, "knowledge_cutoff_time", None),
+                    "committed_at": comm_at,
+                    "input_manifest_hash": getattr(cp, "input_manifest_hash", None),
+                    "model_version": getattr(cp, "model_version", None),
+                    "model_config_id": getattr(cp, "model_version", None),
+                    "last_obs_event_id": getattr(cp, "last_obs_event_id", None),
+                    "state_means": dict(getattr(cp, "state_means", None) or {}),
+                    "state_stds": dict(getattr(cp, "state_stds", None) or {}),
+                    "state_covariance": getattr(cp, "state_covariance", None),
+                    "per_node_means": dict(getattr(cp, "per_node_means", None) or {}),
+                    "per_node_stds": dict(getattr(cp, "per_node_stds", None) or {}),
+                    "trajectory_segment": list(seg),
+                }
+                if hasattr(self.reconstructor, "_load_spatial_arrays"):
+                    try:
+                        sp_arrs = self.reconstructor._load_spatial_arrays(cp)
+                    except Exception:
+                        sp_arrs = None
+                    if isinstance(sp_arrs, Mapping):
+                        for arr_k in ("spatial_delta", "spatial_var", "spatial_obs_count", "inside_mask"):
+                            if arr_k in sp_arrs:
+                                cp_entry[arr_k] = sp_arrs[arr_k]
+                frozen_checkpoints.append(cp_entry)
+
+        return eff_grid, frozen_checkpoints
+
     # ------------------------------------------------------------------
     # Full 6-stage continuous cycle
     # ------------------------------------------------------------------
@@ -706,6 +866,21 @@ class AutonomousWorldModelLifecycle:
         )
         executed_dt = datetime.now(timezone.utc)
         executed_iso = executed_dt.isoformat()
+
+        if fencing_generation is not None:
+            if fencing_guard is not None:
+                fencing_guard()
+            for comp in (self.worldline, self.reconstructor, self.ledger):
+                _advance_component_fencing_watermark(
+                    comp,
+                    plot_id=p_id,
+                    tenant_id=t_id,
+                    farm_id=f_id,
+                    geometry_hash=g_hash,
+                    namespace=namespace,
+                    fencing_generation=fencing_generation,
+                    fencing_guard=fencing_guard,
+                )
 
         # ---------------- Stage 1: Discover ----------------
         discovery_skipped_reason: Optional[str] = None
@@ -822,24 +997,33 @@ class AutonomousWorldModelLifecycle:
         # CRITICAL CAUSAL INVARIANT: Capture checkpoint ID and score pending forecasts
         # STRICTLY BEFORE reconstruct() assimilates the newly admitted observation(s)!
         pre_assimilation_checkpoint_id = self._current_tail_checkpoint_id(
-            plot_id=p_id, tenant_id=t_id, namespace=namespace
+            plot_id=p_id, tenant_id=t_id, namespace=namespace, geometry_hash=g_hash
         )
 
-        rec_out = self.ledger.reconcile_with_worldline(
-            plot_id=p_id,
-            tenant_id=t_id,
-            farm_id=f_id,
-            geometry_hash=g_hash,
-            worldline=self.worldline,
-            namespace=namespace,
-            scene_store=eff_store,
-            polygon_geojson=polygon_geojson,
-            as_of_time=eff_as_of_iso,
-            prediction_source=prediction_source,
-        )
+        reconcile_fn = self.ledger.reconcile_with_worldline
+        reconcile_kwargs: Dict[str, Any] = {
+            "plot_id": p_id,
+            "tenant_id": t_id,
+            "farm_id": f_id,
+            "geometry_hash": g_hash,
+            "worldline": self.worldline,
+            "namespace": namespace,
+            "scene_store": eff_store,
+            "polygon_geojson": polygon_geojson,
+            "as_of_time": eff_as_of_iso,
+            "prediction_source": prediction_source,
+        }
+        if fencing_guard is not None:
+            if _supports_kwarg(reconcile_fn, "fencing_guard"):
+                reconcile_kwargs["fencing_guard"] = fencing_guard
+            else:
+                fencing_guard()
+        if fencing_generation is not None and _supports_kwarg(reconcile_fn, "fencing_generation"):
+            reconcile_kwargs["fencing_generation"] = fencing_generation
+        rec_out = reconcile_fn(**reconcile_kwargs)
 
         post_score_checkpoint_id = self._current_tail_checkpoint_id(
-            plot_id=p_id, tenant_id=t_id, namespace=namespace
+            plot_id=p_id, tenant_id=t_id, namespace=namespace, geometry_hash=g_hash
         )
         checkpoint_unchanged_during_scoring = (
             post_score_checkpoint_id == pre_assimilation_checkpoint_id
@@ -913,11 +1097,15 @@ class AutonomousWorldModelLifecycle:
                 recon_kwargs["fencing_guard"] = fencing_guard
             else:
                 fencing_guard()
+        if fencing_generation is not None and _supports_kwarg(recon_fn, "fencing_generation"):
+            recon_kwargs["fencing_generation"] = fencing_generation
         recon_out = recon_fn(**recon_kwargs)
         post_assimilation_checkpoint_id = (
             str(recon_out.get("tail_checkpoint_id"))
             if recon_out.get("tail_checkpoint_id")
-            else self._current_tail_checkpoint_id(plot_id=p_id, tenant_id=t_id, namespace=namespace)
+            else self._current_tail_checkpoint_id(
+                plot_id=p_id, tenant_id=t_id, namespace=namespace, geometry_hash=g_hash
+            )
         )
         stage4_assimilation = {
             "status": recon_out.get("status"),
@@ -1043,14 +1231,36 @@ class AutonomousWorldModelLifecycle:
         )
 
         if candidate_model_executor is None and recon_trajectory:
-            eff_candidate_executor: Optional[Any] = ASMAESpatialCandidateModelExecutor(
-                trajectory=recon_trajectory,
-                daily_weather=eff_daily_weather,
-                crop_context=crop_context,
-                soil_context=soil_context,
-                management_events=management_events,
+            eff_canonical_grid, frozen_checkpoints = self._load_production_grid_and_frozen_checkpoints(
+                plot_id=p_id,
+                tenant_id=t_id,
+                namespace=namespace,
+                geometry_hash=g_hash,
                 polygon_geojson=polygon_geojson,
+                recon_out=recon_out,
             )
+            if eff_canonical_grid is not None or polygon_geojson is not None:
+                eff_candidate_executor: Optional[Any] = ASMAEProductionGridCandidateModelExecutor(
+                    canonical_grid=eff_canonical_grid,
+                    frozen_checkpoints=frozen_checkpoints,
+                    polygon_geojson=polygon_geojson,
+                    trajectory=recon_trajectory,
+                    daily_weather=eff_daily_weather,
+                    crop_context=crop_context,
+                    soil_context=soil_context,
+                    management_events=management_events,
+                    learning_replay_mode=LEARNING_MODE_CAUSAL_FORECASTING_REPLAY,
+                )
+            else:
+                eff_candidate_executor = ASMAESpatialCandidateModelExecutor(
+                    trajectory=recon_trajectory,
+                    daily_weather=eff_daily_weather,
+                    crop_context=crop_context,
+                    soil_context=soil_context,
+                    management_events=management_events,
+                    polygon_geojson=polygon_geojson,
+                    learning_replay_mode=LEARNING_MODE_CAUSAL_FORECASTING_REPLAY,
+                )
         else:
             eff_candidate_executor = candidate_model_executor
 
@@ -1072,6 +1282,8 @@ class AutonomousWorldModelLifecycle:
         }
         if _supports_kwarg(learn_fn, "require_tier3_spatial_qualification"):
             learn_kwargs["require_tier3_spatial_qualification"] = True
+        if _supports_kwarg(learn_fn, "require_production_grid_qualification"):
+            learn_kwargs["require_production_grid_qualification"] = True
         learning_proposal = learn_fn(**learn_kwargs)
 
         learning_projection_count = len(projected_learning_scores)

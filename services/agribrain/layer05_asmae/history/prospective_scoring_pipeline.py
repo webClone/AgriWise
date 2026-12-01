@@ -423,6 +423,10 @@ def load_canonical_plot_domain_context(
     confirmed_management: List[Dict[str, Any]] = []
     crop_identity_verified = False
     crop_confirmed_at: Optional[str] = None
+    crop_cycle_id: Optional[str] = None
+    crop_season_id: Optional[str] = None
+    crop_cycle_start: Optional[str] = None
+    crop_cycle_end: Optional[str] = None
 
     if scoped_dom_path.is_file():
         try:
@@ -500,17 +504,33 @@ def load_canonical_plot_domain_context(
                         or getattr(domain_chronology.identity, "crop_declared_at", None)
                     )
                     active_cycle_id = str(
-                        (active_cycle or {}).get("cycle_id")
+                        (active_cycle or {}).get("record_id")
+                        or (active_cycle or {}).get("crop_cycle_id")
+                        or (active_cycle or {}).get("cycle_id")
                         or (active_cycle or {}).get("crop_season_id")
                         or ""
                     ).strip()
+                    crop_cycle_start = (active_cycle or {}).get("valid_from") or (active_cycle or {}).get("crop_cycle_start")
+                    crop_cycle_end = (active_cycle or {}).get("valid_to") or (active_cycle or {}).get("crop_cycle_end")
+                    crop_cycle_id = active_cycle_id or None
+                    crop_season_id = active_cycle_id or None
                     crop_context = {
                         **base_crop,
                         "crop": verified_crop,
                         "crop_type": verified_crop,
                         "crop_identity_verified": True,
                         "crop_confirmed_at": crop_confirmed_at,
-                        **({"crop_season_id": active_cycle_id} if active_cycle_id else {}),
+                        **(
+                            {
+                                "record_id": active_cycle_id,
+                                "crop_cycle_id": active_cycle_id,
+                                "crop_season_id": active_cycle_id,
+                            }
+                            if active_cycle_id
+                            else {}
+                        ),
+                        **({"crop_cycle_start": crop_cycle_start} if crop_cycle_start is not None else {}),
+                        **({"crop_cycle_end": crop_cycle_end} if crop_cycle_end is not None else {}),
                     }
                 for m_rec in getattr(domain_chronology, "management_records", ()) or ():
                     m_dict = m_rec.to_dict() if hasattr(m_rec, "to_dict") else dict(m_rec)
@@ -547,6 +567,10 @@ def load_canonical_plot_domain_context(
         "confirmed_management": confirmed_management,
         "crop_identity_verified": crop_identity_verified,
         "crop_confirmed_at": crop_confirmed_at,
+        "crop_cycle_id": crop_cycle_id,
+        "crop_season_id": crop_season_id,
+        "crop_cycle_start": crop_cycle_start,
+        "crop_cycle_end": crop_cycle_end,
     }
 
 
@@ -605,6 +629,7 @@ class CanonicalForecastIssuanceService:
         forecast_id_prefix: str = "canon",
         skip_reconstruct_if_fresh: bool = False,
         fencing_guard: Optional[Callable[[], Any]] = None,
+        fencing_generation: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Load canonical scoped context, run strict-causal reconstruction, and record V4 issuances."""
         p_id = str(plot_id or "").strip()
@@ -684,12 +709,118 @@ class CanonicalForecastIssuanceService:
         issued_ids: List[str] = []
         duplicate_ids: List[str] = []
         crop_post_payload = dict(q_out.get("crop_context_as_of") or {})
-        if canon_ctx.get("crop_confirmed_at") and not crop_post_payload.get("crop_confirmed_at"):
-            crop_post_payload["crop_confirmed_at"] = canon_ctx["crop_confirmed_at"]
-        if isinstance(eff_crop, Mapping):
-            eff_cs_id = str(eff_crop.get("crop_season_id") or eff_crop.get("cycle_id") or "").strip()
-            if eff_cs_id and not crop_post_payload.get("crop_season_id"):
-                crop_post_payload["crop_season_id"] = eff_cs_id
+
+        # V44-B: Embed canonical crop-cycle binding (record_id -> crop_cycle_id == crop_season_id,
+        # crop_confirmed_at, crop_cycle_start, crop_cycle_end, crop_identity_verified) frozen at issuance.
+        chron_binding: Dict[str, Any] = {}
+        if eff_chron is not None and hasattr(eff_chron, "as_of"):
+            try:
+                dom_as_of_iss = eff_chron.as_of(issue_dt, knowledge_cutoff_K=issue_dt)
+            except Exception:
+                dom_as_of_iss = {}
+            active_cyc = dom_as_of_iss.get("active_crop_cycle") if isinstance(dom_as_of_iss, Mapping) else None
+            if isinstance(active_cyc, Mapping):
+                active_rec_id = str(
+                    active_cyc.get("record_id")
+                    or active_cyc.get("crop_cycle_id")
+                    or active_cyc.get("cycle_id")
+                    or active_cyc.get("crop_season_id")
+                    or ""
+                ).strip()
+                matched_iv = next(
+                    (
+                        iv
+                        for iv in (getattr(eff_chron, "crop_intervals", ()) or ())
+                        if hasattr(iv, "to_canonical_issuance_binding")
+                        and str(getattr(iv, "record_id", "") or "").strip() == active_rec_id
+                    ),
+                    None,
+                )
+                if matched_iv is not None:
+                    chron_binding = dict(matched_iv.to_canonical_issuance_binding())
+                else:
+                    chron_binding = {
+                        "record_id": active_rec_id,
+                        "crop_cycle_id": active_rec_id,
+                        "crop_season_id": active_rec_id,
+                        "crop_identity_verified": bool(
+                            dom_as_of_iss.get("crop_verified_as_of_k")
+                            and active_cyc.get("verified")
+                            and active_cyc.get("confirmed")
+                            and not active_cyc.get("synthetic_rejected")
+                        ),
+                        "crop_confirmed_at": (
+                            active_cyc.get("known_from")
+                            or active_cyc.get("declared_at")
+                            or getattr(getattr(eff_chron, "identity", None), "crop_declared_at", None)
+                        ),
+                        "crop_cycle_start": active_cyc.get("valid_from") or active_cyc.get("crop_cycle_start"),
+                        "crop_cycle_end": active_cyc.get("valid_to") or active_cyc.get("crop_cycle_end"),
+                    }
+
+        eff_crop_map = eff_crop if isinstance(eff_crop, Mapping) else {}
+        resolved_cycle_id = str(
+            crop_post_payload.get("record_id")
+            or crop_post_payload.get("crop_cycle_id")
+            or crop_post_payload.get("crop_season_id")
+            or crop_post_payload.get("cycle_id")
+            or chron_binding.get("record_id")
+            or chron_binding.get("crop_cycle_id")
+            or eff_crop_map.get("record_id")
+            or eff_crop_map.get("crop_cycle_id")
+            or eff_crop_map.get("cycle_id")
+            or eff_crop_map.get("crop_season_id")
+            or canon_ctx.get("crop_cycle_id")
+            or canon_ctx.get("crop_season_id")
+            or ""
+        ).strip()
+        if resolved_cycle_id:
+            crop_post_payload.setdefault("record_id", resolved_cycle_id)
+            crop_post_payload["crop_cycle_id"] = resolved_cycle_id
+            crop_post_payload["crop_season_id"] = resolved_cycle_id
+
+        resolved_confirmed_at = (
+            crop_post_payload.get("crop_confirmed_at")
+            or chron_binding.get("crop_confirmed_at")
+            or eff_crop_map.get("crop_confirmed_at")
+            or eff_crop_map.get("known_from")
+            or eff_crop_map.get("declared_at")
+            or canon_ctx.get("crop_confirmed_at")
+        )
+        if resolved_confirmed_at is not None and str(resolved_confirmed_at).strip() != "":
+            crop_post_payload["crop_confirmed_at"] = resolved_confirmed_at
+
+        resolved_cycle_start = (
+            crop_post_payload.get("crop_cycle_start")
+            or chron_binding.get("crop_cycle_start")
+            or eff_crop_map.get("crop_cycle_start")
+            or eff_crop_map.get("valid_from")
+            or eff_crop_map.get("season_start")
+            or canon_ctx.get("crop_cycle_start")
+        )
+        if resolved_cycle_start is not None and str(resolved_cycle_start).strip() != "":
+            crop_post_payload["crop_cycle_start"] = resolved_cycle_start
+
+        resolved_cycle_end = (
+            crop_post_payload.get("crop_cycle_end")
+            or chron_binding.get("crop_cycle_end")
+            or eff_crop_map.get("crop_cycle_end")
+            or eff_crop_map.get("valid_to")
+            or eff_crop_map.get("season_end")
+            or canon_ctx.get("crop_cycle_end")
+        )
+        if resolved_cycle_end is not None and str(resolved_cycle_end).strip() != "":
+            crop_post_payload["crop_cycle_end"] = resolved_cycle_end
+
+        if "crop_identity_verified" not in crop_post_payload:
+            if "crop_identity_verified" in chron_binding:
+                crop_post_payload["crop_identity_verified"] = bool(chron_binding["crop_identity_verified"])
+            elif "crop_identity_verified" in eff_crop_map:
+                crop_post_payload["crop_identity_verified"] = bool(eff_crop_map["crop_identity_verified"])
+            else:
+                crop_post_payload["crop_identity_verified"] = bool(canon_ctx.get("crop_identity_verified", False))
+        elif eff_chron is None and not crop_post_payload.get("crop_identity_verified") and eff_crop_map.get("crop_identity_verified"):
+            crop_post_payload["crop_identity_verified"] = True
 
         for fc_entry in q_out.get("causal_forecasts") or []:
             h_days = int(fc_entry.get("horizon_days") or 0)
@@ -736,6 +867,7 @@ class CanonicalForecastIssuanceService:
                     enforce_server_clock=True,
                     server_now_override=issue_dt,
                     fencing_guard=fencing_guard,
+                    fencing_generation=fencing_generation,
                 )
                 issued_ids.append(fid)
             except ImmutableIssuanceError:
@@ -1157,6 +1289,7 @@ class ProspectiveObservationScoringPipeline:
         strict_weather_availability: bool = True,
         enforce_weather_publication_lag: bool = True,
         fencing_guard: Optional[Callable[[], Any]] = None,
+        fencing_generation: Optional[int] = None,
         **extra_kwargs: Any,
     ) -> Dict[str, Any]:
         """Authoritatively ingest/verify a physical observation, score matching forecasts, and update qualification."""
@@ -1289,6 +1422,7 @@ class ProspectiveObservationScoringPipeline:
             strict_weather_availability=strict_weather_availability,
             enforce_weather_publication_lag=enforce_weather_publication_lag,
             fencing_guard=fencing_guard,
+            fencing_generation=fencing_generation,
         )
 
         qualification = self.evaluate_continuous_qualification(
@@ -1339,6 +1473,7 @@ class ProspectiveObservationScoringPipeline:
         forecast_id_prefix: str = "canon",
         skip_reconstruct_if_fresh: bool = False,
         fencing_guard: Optional[Callable[[], Any]] = None,
+        fencing_generation: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Delegate live prospective forecast issuance to CanonicalForecastIssuanceService (P2-02 / V4-P1-03)."""
         eff_recon = reconstructor or self.reconstructor
@@ -1371,6 +1506,7 @@ class ProspectiveObservationScoringPipeline:
             forecast_id_prefix=forecast_id_prefix,
             skip_reconstruct_if_fresh=skip_reconstruct_if_fresh,
             fencing_guard=fencing_guard,
+            fencing_generation=fencing_generation,
         )
 
     def reconcile_plot_prospective_scores(
@@ -1397,6 +1533,7 @@ class ProspectiveObservationScoringPipeline:
         strict_weather_availability: bool = True,
         enforce_weather_publication_lag: bool = True,
         fencing_guard: Optional[Callable[[], Any]] = None,
+        fencing_generation: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Idempotently match & score pending forecasts in the 4-part scope, optionally issuing the next cycle."""
         p_id = str(plot_id or "").strip()
@@ -1423,6 +1560,8 @@ class ProspectiveObservationScoringPipeline:
             polygon_geojson=polygon_geojson,
             as_of_time=as_of_time,
             prediction_source=prediction_source,
+            fencing_guard=fencing_guard,
+            fencing_generation=fencing_generation,
         )
 
         next_cycle_ids: List[str] = []
@@ -1446,6 +1585,7 @@ class ProspectiveObservationScoringPipeline:
                 strict_weather_availability=strict_weather_availability,
                 enforce_weather_publication_lag=enforce_weather_publication_lag,
                 fencing_guard=fencing_guard,
+                fencing_generation=fencing_generation,
             )
             next_cycle_ids = list(issue_out.get("issued_forecast_ids") or [])
 
@@ -1488,6 +1628,7 @@ class ProspectiveObservationScoringPipeline:
         plot_scopes: Optional[Sequence[Mapping[str, Any]]] = None,
         crop_identity_verified: Optional[bool] = None,
         crop_confirmed_at: Optional[str] = None,
+        authoritative_crop_cycles: Optional[Sequence[Mapping[str, Any]]] = None,
         as_of_time: Optional[str] = None,
         valid_time_T: Optional[str] = None,
         knowledge_cutoff_K: Optional[str] = None,
@@ -1667,6 +1808,7 @@ class ProspectiveObservationScoringPipeline:
         spatial_rmses: List[float] = []
         inferred_crop_verified_flags: List[bool] = []
         issuance_crop_confirmed_dts: List[datetime] = []
+        any_iss_crop_after_iss_cutoff = False
 
         param_crop_confirmed_after_cutoff = False
         if (
@@ -1677,6 +1819,31 @@ class ProspectiveObservationScoringPipeline:
             cc_param_check_dt = _norm_utc_iso(crop_confirmed_at, field_name="crop_confirmed_at")
             if cc_param_check_dt > eff_knowledge_cutoff:
                 param_crop_confirmed_after_cutoff = True
+
+        auth_cycles_by_id: Dict[str, Mapping[str, Any]] = {}
+        for cyc_item in (authoritative_crop_cycles or ()):
+            if not isinstance(cyc_item, Mapping):
+                continue
+            cid_val = str(
+                cyc_item.get("crop_cycle_id")
+                or cyc_item.get("crop_season_id")
+                or cyc_item.get("record_id")
+                or cyc_item.get("cycle_id")
+                or cyc_item.get("id")
+                or ""
+            ).strip()
+            if cid_val:
+                auth_cycles_by_id[cid_val] = cyc_item
+
+        def _parse_cycle_bound_utc(raw_val: Any, *, is_end: bool) -> Optional[datetime]:
+            if raw_val is None or str(raw_val).strip() == "":
+                return None
+            txt = str(raw_val).strip()
+            if not is_end and len(txt) == 10 and txt[4] == "-" and txt[7] == "-":
+                parsed = _parse_utc_iso(f"{txt}T00:00:00+00:00")
+            else:
+                parsed = _parse_utc_iso(txt)
+            return parsed.astimezone(timezone.utc) if parsed is not None else None
 
         for scope_prefix, pid, s, iss_match in qualifying_receipts:
             distinct_plot_ids.add(pid)
@@ -1729,19 +1896,13 @@ class ProspectiveObservationScoringPipeline:
             crop_post = iss_match.get("crop_posterior") or {}
             iss_crop_verified = bool(crop_post.get("crop_identity_verified"))
             inferred_crop_verified_flags.append(iss_crop_verified)
-            cc_raw = crop_post.get("crop_confirmed_at")
-            iss_crop_after_cutoff = param_crop_confirmed_after_cutoff
-            if cc_raw:
-                cc_p = _parse_utc_iso(str(cc_raw))
-                if cc_p is not None:
-                    cc_utc = cc_p.astimezone(timezone.utc)
-                    issuance_crop_confirmed_dts.append(cc_utc)
-                    if eff_knowledge_cutoff is not None and cc_utc > eff_knowledge_cutoff:
-                        iss_crop_after_cutoff = True
 
-            # V42-P1-06: Track ONLY explicit authoritative verified crop-cycle IDs (NEVER fabricate crop_code_year!)
+            # V42-P1-06 / V43-P1-05 / V44-B: Track ONLY explicit authoritative verified crop-cycle IDs
+            # with strict per-issuance bitemporal chronology (NEVER let scoring-time crop_identity_verified=True promote!).
             explicit_cs = str(
-                crop_post.get("crop_season_id")
+                crop_post.get("crop_cycle_id")
+                or crop_post.get("crop_season_id")
+                or crop_post.get("record_id")
                 or crop_post.get("cycle_id")
                 or ""
             ).strip()
@@ -1751,12 +1912,69 @@ class ProspectiveObservationScoringPipeline:
                 and not explicit_cs_low.startswith("unverified")
                 and not explicit_cs_low.startswith("unknown")
             )
-            eff_iss_crop_verified = (
-                bool(crop_identity_verified)
-                if crop_identity_verified is not None
-                else iss_crop_verified
+            matched_auth_cycle = auth_cycles_by_id.get(explicit_cs) if explicit_cs else None
+
+            cc_raw = crop_post.get("crop_confirmed_at")
+            if (cc_raw is None or str(cc_raw).strip() == "") and matched_auth_cycle is not None:
+                cc_raw = matched_auth_cycle.get("crop_confirmed_at") or matched_auth_cycle.get("confirmed_at")
+            cc_utc: Optional[datetime] = None
+            iss_crop_after_cutoff = param_crop_confirmed_after_cutoff
+            iss_k_raw = (
+                iss_match.get("knowledge_cutoff_at")
+                or iss_match.get("knowledge_cutoff_time")
+                or iss_match.get("issued_at")
             )
-            if eff_iss_crop_verified and not iss_crop_after_cutoff and is_authoritative_cs:
+            iss_k_parsed = _parse_utc_iso(str(iss_k_raw)) if iss_k_raw else None
+            iss_k_utc = iss_k_parsed.astimezone(timezone.utc) if iss_k_parsed is not None else None
+            if cc_raw is not None and str(cc_raw).strip() != "":
+                cc_p = _parse_utc_iso(str(cc_raw))
+                if cc_p is not None:
+                    cc_utc = cc_p.astimezone(timezone.utc)
+                    issuance_crop_confirmed_dts.append(cc_utc)
+                    if iss_k_utc is not None and cc_utc > iss_k_utc:
+                        iss_crop_after_cutoff = True
+                        any_iss_crop_after_iss_cutoff = True
+                    if eff_knowledge_cutoff is not None and cc_utc > eff_knowledge_cutoff:
+                        iss_crop_after_cutoff = True
+                    elif eff_knowledge_cutoff is None and cc_utc > obs_dt_utc:
+                        iss_crop_after_cutoff = True
+
+            cycle_bounds_ok = True
+            raw_cycle_start = (
+                crop_post.get("crop_cycle_start")
+                or crop_post.get("season_start")
+                or (
+                    (matched_auth_cycle.get("crop_cycle_start") or matched_auth_cycle.get("season_start"))
+                    if matched_auth_cycle is not None
+                    else None
+                )
+            )
+            raw_cycle_end = (
+                crop_post.get("crop_cycle_end")
+                or crop_post.get("season_end")
+                or (
+                    (matched_auth_cycle.get("crop_cycle_end") or matched_auth_cycle.get("season_end"))
+                    if matched_auth_cycle is not None
+                    else None
+                )
+            )
+            if raw_cycle_start is not None and str(raw_cycle_start).strip() != "":
+                cs_dt = _parse_cycle_bound_utc(raw_cycle_start, is_end=False)
+                if cs_dt is None or obs_dt_utc < cs_dt:
+                    cycle_bounds_ok = False
+            if raw_cycle_end is not None and str(raw_cycle_end).strip() != "":
+                ce_dt = _parse_cycle_bound_utc(raw_cycle_end, is_end=True)
+                if ce_dt is None or obs_dt_utc > ce_dt:
+                    cycle_bounds_ok = False
+
+            eff_iss_crop_verified = (iss_crop_verified is True) and (crop_identity_verified is not False)
+            if (
+                eff_iss_crop_verified
+                and is_authoritative_cs
+                and cc_utc is not None
+                and not iss_crop_after_cutoff
+                and cycle_bounds_ok
+            ):
                 cs_label = explicit_cs
                 verified_crop_season_tags.add(cs_label)
             else:
@@ -1851,9 +2069,10 @@ class ProspectiveObservationScoringPipeline:
         spatial_verified_score_count = len(spatial_rmses)
         mean_spatial_rmse = round(sum(spatial_rmses) / len(spatial_rmses), 6) if spatial_rmses else None
 
-        # P1-05 / V4-P1-04: Crop identity verification strictly as of `eff_knowledge_cutoff` (K)
-        if crop_identity_verified is not None:
-            crop_verified_bool = bool(crop_identity_verified)
+        # P1-05 / V4-P1-04 / V43-P1-05: Crop identity verification strictly from historical issuances as of `eff_knowledge_cutoff` (K).
+        # Caller-supplied crop_identity_verified=False may restrict/deny, never promote unverified issuances.
+        if crop_identity_verified is False:
+            crop_verified_bool = False
         else:
             crop_verified_bool = bool(inferred_crop_verified_flags) and all(inferred_crop_verified_flags)
 
@@ -1866,6 +2085,9 @@ class ProspectiveObservationScoringPipeline:
             resolved_crop_confirmed_iso = max(issuance_crop_confirmed_dts).isoformat()
 
         crop_confirmed_after_cutoff = False
+        if any_iss_crop_after_iss_cutoff and crop_verified_bool:
+            crop_verified_bool = False
+            crop_confirmed_after_cutoff = True
         if eff_knowledge_cutoff is not None and crop_verified_bool:
             if crop_confirmed_at is not None and str(crop_confirmed_at).strip() != "":
                 cc_param_dt = _norm_utc_iso(crop_confirmed_at, field_name="crop_confirmed_at")
@@ -1996,6 +2218,7 @@ class ProspectiveObservationScoringPipeline:
             "crop_identity_verified": crop_verified_bool,
             "crop_identity_verified_as_of": crop_verified_bool,
             "crop_confirmed_after_as_of_cutoff": crop_confirmed_after_cutoff,
+            "per_issuance_bitemporal_chronology_enforced": True,
             "spatial_verified_score_count": spatial_verified_score_count,
             "mean_spatial_rmse": mean_spatial_rmse,
             "legacy_preserved_readonly_count": legacy_preserved_readonly_count,

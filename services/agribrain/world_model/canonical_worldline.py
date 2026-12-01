@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
 from services.agribrain.scientific_contracts.exceptions import ContractViolation
 
@@ -1198,6 +1198,44 @@ class CanonicalWorldlineService:
 
         return violations
 
+    def _fencing_watermark_path(
+        self, plot_id: str, tenant_id: str = "default_tenant", namespace: str = "default"
+    ) -> Path:
+        return self._plot_dir(plot_id, tenant_id, namespace) / "fencing_watermark.json"
+
+    def advance_fencing_watermark(
+        self,
+        *,
+        plot_id: str,
+        fencing_generation: int,
+        tenant_id: str = "default_tenant",
+        namespace: str = "default",
+    ) -> Dict[str, Any]:
+        """Atomically advance the durable per-plot write-boundary fencing generation watermark."""
+        gen_int = int(fencing_generation)
+        if gen_int < 0:
+            raise ValueError("fencing_generation must be >= 0")
+        with self._head_lock(plot_id, tenant_id, namespace):
+            wm_path = self._fencing_watermark_path(plot_id, tenant_id, namespace)
+            wm_data = self._read(wm_path)
+            prev_min = int(wm_data.get("min_generation", 0) or 0)
+            if gen_int < prev_min:
+                raise PermissionError(
+                    f"stale_fencing_generation_blocked_at_worldline_write_boundary:"
+                    f"generation={gen_int}<min_generation={prev_min}"
+                )
+            new_min = max(prev_min, gen_int)
+            payload = {
+                "tenant_id": tenant_id,
+                "namespace": namespace,
+                "plot_id": plot_id,
+                "min_generation": new_min,
+                "previous_min_generation": prev_min,
+                "updated_at": _now(),
+            }
+            self._atomic(wm_path, payload)
+            return payload
+
     def commit_proposal(
         self,
         *,
@@ -1206,6 +1244,8 @@ class CanonicalWorldlineService:
         namespace: str = "default",
         tenant_id: str = "default_tenant",
         effective_at: Optional[Any] = None,
+        fencing_guard: Optional[Callable[[], Any]] = None,
+        fencing_generation: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Validate and commit a worldline event proposal.
 
@@ -1294,7 +1334,26 @@ class CanonicalWorldlineService:
         }
 
         event_path = self._event_path(plot_id, event_id, tenant_id, namespace)
+        wm_path = self._fencing_watermark_path(plot_id, tenant_id, namespace)
         with self._head_lock(plot_id, tenant_id, namespace):
+            guard_ret = fencing_guard() if fencing_guard is not None else None
+            eff_generation: Optional[int] = (
+                int(fencing_generation)
+                if fencing_generation is not None
+                else (
+                    int(guard_ret)
+                    if isinstance(guard_ret, int) and not isinstance(guard_ret, bool)
+                    else None
+                )
+            )
+            wm_data = self._read(wm_path)
+            min_generation = int(wm_data.get("min_generation", 0) or 0)
+            if eff_generation is not None and eff_generation < min_generation:
+                raise PermissionError(
+                    f"stale_fencing_generation_blocked_at_worldline_write_boundary:"
+                    f"generation={eff_generation}<min_generation={min_generation}"
+                )
+
             if event_path.exists():
                 # Idempotent — same proposal produces same ID
                 existing = self._read(event_path)
@@ -1315,6 +1374,15 @@ class CanonicalWorldlineService:
                         "latest_event_id": event_id,
                         "latest_event_type": proposal.event_type,
                         "latest_by_type": latest_by_type,
+                        "updated_at": _now(),
+                    })
+                if eff_generation is not None and eff_generation > min_generation:
+                    self._atomic(wm_path, {
+                        "tenant_id": tenant_id,
+                        "namespace": namespace,
+                        "plot_id": plot_id,
+                        "min_generation": eff_generation,
+                        "previous_min_generation": min_generation,
                         "updated_at": _now(),
                     })
                 logger.info(
@@ -1345,6 +1413,15 @@ class CanonicalWorldlineService:
                 "latest_by_type": latest_by_type,
                 "updated_at": _now(),
             })
+            if eff_generation is not None and eff_generation > min_generation:
+                self._atomic(wm_path, {
+                    "tenant_id": tenant_id,
+                    "namespace": namespace,
+                    "plot_id": plot_id,
+                    "min_generation": eff_generation,
+                    "previous_min_generation": min_generation,
+                    "updated_at": _now(),
+                })
 
         logger.info(
             "Committed worldline event %s (type=%s, seq=%d)",

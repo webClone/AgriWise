@@ -19,10 +19,11 @@ import { resolve } from "node:path";
 
 const root = resolve(process.cwd());
 const contract = await import(pathToFileURL(resolve(root, "src/lib/agribrain/parcel-assessment-contract.mjs")));
+const l10State = await import(pathToFileURL(resolve(root, "src/lib/agribrain/layer10-request-state.mjs")));
 let text = fs.readFileSync(resolve(root, "src/hooks/useParcelAssessment.tsx"), "utf8");
 text = text.replace(/^import[\s\S]*?from\s+["'][^"']+["'];\s*/gm, "")
   .replace(/^export\s*\{[\s\S]*?\};\s*/gm, "");
-text = stripTypeScriptTypes(text, { mode: "transform" }).replace(/export /g, "");
+text = stripTypeScriptTypes(text, { mode: "strip" }).replace(/export /g, "");
 
 const G1 = { type: "Polygon", coordinates: [[[0,0],[1,0],[1,1],[0,0]]] };
 const G2 = { type: "Polygon", coordinates: [[[0,0],[2,0],[2,2],[0,0]]] };
@@ -48,6 +49,8 @@ function makeHarness(currentGeometry = G1, currentCrop = "C1", initialHead = pub
   let onRun = null;
   const mock = {
     ...contract,
+    classifyPublicationEnvelopeState: l10State.classifyPublicationEnvelopeState,
+    shouldStopPublicationPolling: l10State.shouldStopPublicationPolling,
     createContext: () => ({ Provider: "Provider" }),
     useContext: () => null,
     useState: value => {
