@@ -92,6 +92,14 @@ const CANONICAL_INTEGRITY_FLAGS = Object.freeze([
   "lineageValid",
 ]);
 
+const CANONICAL_REPORTED_INTEGRITY_FLAGS = Object.freeze([
+  "temporalBindingValid",
+  "numericalBindingValid",
+  "authorityAgreementValid",
+  "replayReceiptValid",
+  "nodeAgreementValid",
+]);
+
 const CANONICAL_CONTRACT_FLAGS = Object.freeze([
   "schemaValid",
   "contractValid",
@@ -130,8 +138,15 @@ export function classifyCanonicalHeadValidation(validation) {
   if (!CANONICAL_INTEGRITY_FLAGS.every((key) => flags[key] === true)) {
     return "corrupt";
   }
-  // Enforce authoritative temporal and numerical binding if reported
-  if (flags.temporalBindingValid === false || flags.numericalBindingValid === false) {
+  // Enforce authoritative temporal, numerical, authority-agreement, and replay-receipt
+  // integrity flags whenever reported so poisoned snapshots fail closed.
+  if (
+    flags.temporalBindingValid === false
+    || flags.numericalBindingValid === false
+    || (flags.authorityAgreementValid !== undefined && flags.authorityAgreementValid !== true)
+    || (flags.replayReceiptValid !== undefined && flags.replayReceiptValid !== true)
+    || (flags.nodeAgreementValid !== undefined && flags.nodeAgreementValid !== true)
+  ) {
     return "corrupt";
   }
   if (!CANONICAL_CONTRACT_FLAGS.every((key) => flags[key] === true)) {

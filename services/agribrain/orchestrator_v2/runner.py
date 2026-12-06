@@ -2014,7 +2014,7 @@ def run_orchestrator(
     asmae_submission_context = None
     asmae_run_record = {
         "requested": True,
-        "status": "skipped",
+        "status": "pending",
         "reason": "not_started",
         "mode": "quick_visual",
         "run_id": None,
@@ -2068,7 +2068,12 @@ def run_orchestrator(
 
                 from layer05_asmae.history.archive_metrics_store import ArchiveMetricsStore
                 metrics_store = ArchiveMetricsStore()
-                info = metrics_store.get_latest_metrics_info(inputs.plot_id)
+                info = metrics_store.get_latest_metrics_info(
+                    inputs.plot_id,
+                    geometry_hash=inputs.geometry_hash,
+                    tenant_id=inputs.tenant_id,
+                    farm_id=inputs.farm_id,
+                )
                 
                 archive_metrics = {}
                 archive_baselines = {}
@@ -2251,7 +2256,12 @@ def run_orchestrator(
                 env_pkg = (l0_output.layer0_source_packages.get("environment") or [None])[0] if l0_output else None
                 weather_archive = _weather_records_from_source_package(env_pkg)
                 from layer05_asmae.history.archive_metrics_store import ArchiveMetricsStore
-                info = ArchiveMetricsStore().get_latest_metrics_info(inputs.plot_id)
+                info = ArchiveMetricsStore().get_latest_metrics_info(
+                    inputs.plot_id,
+                    geometry_hash=inputs.geometry_hash,
+                    tenant_id=inputs.tenant_id,
+                    farm_id=inputs.farm_id,
+                )
                 archive_data = info.get("data", {}) if info else {}
                 standard_retro_residuals = dict(archive_data.get("retrovalidation_metrics", {}) or {})
                 r2_val = standard_retro_residuals.get("r2")
@@ -2337,31 +2347,58 @@ def run_orchestrator(
                 asmae_submission_context = standard_context
                 job = asmae_runner._run_background_standard_asmae(
                     inputs.plot_namespace, asmae_scientific_run_id, standard_context
-                )
+                ) or {}
+                job_status = str(job.get("status") or "").strip()
+                job_id = job.get("job_id")
+                if job_status == "not_eligible" or (
+                    not job_id and job_status in ("", "not_eligible")
+                ):
+                    record_status = "not_eligible"
+                    record_reason = (
+                        job.get("reason")
+                        or job.get("failure_code")
+                        or "NOT_ELIGIBLE_NO_EXECUTABLE_SPATIAL_SCENE"
+                    )
+                    record_error = job.get("error")
+                else:
+                    record_status = job_status or (
+                        "queued" if job_id else "not_eligible"
+                    )
+                    record_reason = job.get("reason")
+                    record_error = job.get("error")
                 asmae_run_record = {
                     "requested": True,
-                    "status": "queued",
-                    "reason": None,
+                    "status": record_status,
+                    "reason": record_reason,
                     "mode": "standard",
                     "run_id": job.get("run_id") or asmae_scientific_run_id,
                     "request_lineage_id": job.get("request_lineage_id") or asmae_scientific_run_id,
-                    "job_id": job.get("job_id"),
+                    "job_id": job_id,
                     "output_ref": job.get("job_ref"),
-                    "error": None
+                    "error": record_error,
                 }
-        else:
+                if record_status == "not_eligible":
+                    asmae_run_record["failure_code"] = (
+                        job.get("failure_code") or record_reason
+                    )
+                    asmae_run_record["acquisition_required"] = bool(
+                        job.get("acquisition_required", True)
+                    )
+        elif asmae_run_record.get("status") != "skipped":
             permissions = asmae_runner.execution_permissions(inputs.plot_id)
             if not inputs.plot_id or not str(inputs.plot_id).strip():
                 asmae_skip_reason = "empty_or_missing_plot_id"
             elif permissions.get("emergency_kill_active"):
                 asmae_skip_reason = "global_emergency_kill_switch"
+            elif permissions.get("asmae_enabled_disabled"):
+                asmae_skip_reason = "asmae_disabled_by_policy"
             else:
                 asmae_skip_reason = "compute_permission_denied"
             asmae_run_record = {
                 "requested": True,
                 "status": "skipped",
                 "reason": asmae_skip_reason,
-                "mode": "quick_visual",
+                "mode": asmae_mode,
                 "run_id": None,
                 "error": None
             }

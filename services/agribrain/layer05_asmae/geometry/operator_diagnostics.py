@@ -150,17 +150,27 @@ def check_condition_number(
 ) -> OperatorDiagnostic:
     """Check condition number proxy for ill-conditioned operators.
 
-    High condition number → unstable inversion → poor state estimates.
+    High condition number or missing/degenerate matrix (H_matrix is None or
+    condition_number_proxy <= 0.0) → unstable/invalid operator.
     """
-    passed = operator.condition_number_proxy < max_condition
+    cond_proxy = getattr(operator, "condition_number_proxy", 0.0)
+    has_matrix = getattr(operator, "H_matrix", None) is not None
+    passed = bool(
+        has_matrix
+        and isinstance(cond_proxy, (int, float))
+        and not isinstance(cond_proxy, bool)
+        and math.isfinite(cond_proxy)
+        and 0.0 < cond_proxy < max_condition
+    )
 
     return OperatorDiagnostic(
         test_name="condition_number",
         passed=passed,
         details={
             "operator_id": operator.operator_id,
-            "condition_proxy": operator.condition_number_proxy,
+            "condition_proxy": cond_proxy,
             "max_condition": max_condition,
+            "has_matrix": has_matrix,
         },
         severity="warning" if not passed else "info",
     )

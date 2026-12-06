@@ -20,6 +20,8 @@ Bridges live physical satellite/sensor arrivals in ``SceneProductStore`` and
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
 import math
 from datetime import datetime, timezone
@@ -29,6 +31,15 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 import numpy as np
 
 from services.agribrain.geometry_contract import compute_geometry_hash
+
+try:
+    from services.agribrain.common.plot_namespace import (
+        resolve_and_validate_fencing_generation,
+    )
+except ImportError:  # pragma: no cover - short PYTHONPATH fallback
+    from common.plot_namespace import (  # type: ignore[no-redef]
+        resolve_and_validate_fencing_generation,
+    )
 from services.agribrain.world_model.canonical_worldline import (
     CanonicalWorldlineService,
     WorldlineEventProposal,
@@ -58,6 +69,42 @@ from .prospective_forecast_ledger import (
     load_and_hash_scene_rasters_atomic,
 )
 from .world_model_contracts import canonical_domain_cache_path
+
+
+def _supports_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg_name:
+            return True
+    return False
+
+
+def _compute_expected_scope_hash(
+    *,
+    tenant_id: str,
+    farm_id: Optional[str],
+    plot_id: str,
+    geometry_hash: Optional[str],
+    namespace: str,
+) -> Optional[str]:
+    t_id = str(tenant_id or "").strip()
+    f_id = str(farm_id or "").strip()
+    p_id = str(plot_id or "").strip()
+    g_hash = str(geometry_hash or "").strip()
+    ns = str(namespace or "default").strip() or "default"
+    if not (t_id and f_id and p_id and g_hash):
+        return None
+    canonical = json.dumps(
+        [t_id, f_id, p_id, g_hash, ns],
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _sensor_family(source_raw: str) -> str:
@@ -667,42 +714,67 @@ class CanonicalForecastIssuanceService:
 
         # P1-04 / V4-P1-03: Live prospective forecasts enforce both publication lag and strict `available_at`
         if not skip_reconstruct_if_fresh:
-            self.reconstructor.reconstruct(
-                plot_id=p_id,
-                geometry_hash=g_hash,
-                tenant_id=t_id,
-                namespace=namespace,
-                valid_time_T=issue_iso,
-                knowledge_cutoff_K=issue_iso,
-                daily_weather=eff_weather,
-                crop_context=eff_crop,
-                soil_context=eff_soil,
-                management_events=eff_mgmt,
-                polygon_geojson=eff_poly,
-                emit_worldline_posterior=False,
-                crop_fusion=eff_fusion,
-                domain_chronology=eff_chron,
-                enforce_weather_publication_lag=bool(enforce_weather_publication_lag),
-                strict_weather_availability=bool(strict_weather_availability),
-            )
-        q_out = self.reconstructor.query_as_of(
-            plot_id=p_id,
-            geometry_hash=g_hash,
-            valid_time_T=issue_iso,
-            knowledge_cutoff_K=issue_iso,
-            tenant_id=t_id,
-            namespace=namespace,
-            daily_weather=eff_weather,
-            crop_context=eff_crop,
-            soil_context=eff_soil,
-            management_events=eff_mgmt,
-            polygon_geojson=eff_poly,
-            forecast_horizons_days=forecast_horizons_days,
-            crop_fusion=eff_fusion,
-            domain_chronology=eff_chron,
-            enforce_weather_publication_lag=bool(enforce_weather_publication_lag),
-            strict_weather_availability=bool(strict_weather_availability),
-        )
+            recon_fn = self.reconstructor.reconstruct
+            recon_kwargs: Dict[str, Any] = {
+                "plot_id": p_id,
+                "geometry_hash": g_hash,
+                "tenant_id": t_id,
+                "namespace": namespace,
+                "valid_time_T": issue_iso,
+                "knowledge_cutoff_K": issue_iso,
+                "daily_weather": eff_weather,
+                "crop_context": eff_crop,
+                "soil_context": eff_soil,
+                "management_events": eff_mgmt,
+                "polygon_geojson": eff_poly,
+                "emit_worldline_posterior": False,
+                "crop_fusion": eff_fusion,
+                "domain_chronology": eff_chron,
+                "enforce_weather_publication_lag": bool(enforce_weather_publication_lag),
+                "strict_weather_availability": bool(strict_weather_availability),
+            }
+            if _supports_kwarg(recon_fn, "farm_id"):
+                recon_kwargs["farm_id"] = f_id
+            if fencing_guard is not None:
+                if _supports_kwarg(recon_fn, "fencing_guard"):
+                    recon_kwargs["fencing_guard"] = fencing_guard
+                else:
+                    resolve_and_validate_fencing_generation(
+                        fencing_guard=fencing_guard,
+                        fencing_generation=fencing_generation,
+                        expected_scope_hash=_compute_expected_scope_hash(
+                            tenant_id=t_id,
+                            farm_id=f_id,
+                            plot_id=p_id,
+                            geometry_hash=g_hash,
+                            namespace=namespace,
+                        ),
+                    )
+            if fencing_generation is not None and _supports_kwarg(recon_fn, "fencing_generation"):
+                recon_kwargs["fencing_generation"] = fencing_generation
+            recon_fn(**recon_kwargs)
+        query_fn = self.reconstructor.query_as_of
+        query_kwargs: Dict[str, Any] = {
+            "plot_id": p_id,
+            "geometry_hash": g_hash,
+            "valid_time_T": issue_iso,
+            "knowledge_cutoff_K": issue_iso,
+            "tenant_id": t_id,
+            "namespace": namespace,
+            "daily_weather": eff_weather,
+            "crop_context": eff_crop,
+            "soil_context": eff_soil,
+            "management_events": eff_mgmt,
+            "polygon_geojson": eff_poly,
+            "forecast_horizons_days": forecast_horizons_days,
+            "crop_fusion": eff_fusion,
+            "domain_chronology": eff_chron,
+            "enforce_weather_publication_lag": bool(enforce_weather_publication_lag),
+            "strict_weather_availability": bool(strict_weather_availability),
+        }
+        if _supports_kwarg(query_fn, "farm_id"):
+            query_kwargs["farm_id"] = f_id
+        q_out = query_fn(**query_kwargs)
 
         cycle_id = f"{p_id}_{issue_dt.strftime('%Y%m%dT%H%M%SZ')}"
         prefix_clean = str(forecast_id_prefix or "canon").strip() or "canon"
@@ -1011,8 +1083,10 @@ class ProspectiveObservationScoringPipeline:
         qualified_scene: Mapping[str, Any],
         polygon_geojson: Optional[Dict[str, Any]] = None,
         namespace: str = "default",
+        farm_id: Optional[str] = None,
         scene_store: Any = None,
         fencing_guard: Optional[Callable[[], Any]] = None,
+        fencing_generation: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Single canonical physical observation qualification, atomic raster binding, and worldline commit (V4-P1-02)."""
         forbidden_caller_keys = {"y_obs", "forged_y_obs", "obs_committed_at", "committed_at"}
@@ -1026,6 +1100,7 @@ class ProspectiveObservationScoringPipeline:
 
         p_id = str(plot_id or "").strip()
         t_id = str(tenant_id or "").strip()
+        f_id = str(farm_id or "").strip() or None
         g_hash = str(geometry_hash or "").strip()
         if not p_id or not t_id or not g_hash:
             raise ProspectiveLedgerError(
@@ -1177,7 +1252,20 @@ class ProspectiveObservationScoringPipeline:
                 matched_existing = ev
                 break
 
+        expected_scope_hash = _compute_expected_scope_hash(
+            tenant_id=t_id,
+            farm_id=f_id,
+            plot_id=p_id,
+            geometry_hash=g_hash,
+            namespace=namespace,
+        )
         if matched_existing is not None:
+            if fencing_guard is not None or fencing_generation is not None:
+                resolve_and_validate_fencing_generation(
+                    fencing_guard=fencing_guard,
+                    fencing_generation=fencing_generation,
+                    expected_scope_hash=expected_scope_hash,
+                )
             already_committed = True
             committed_event = matched_existing
         else:
@@ -1203,7 +1291,7 @@ class ProspectiveObservationScoringPipeline:
             }
             proposal = WorldlineEventProposal(
                 event_type="OBSERVATION_QUALIFIED",
-                geometry_version=g_hash[:32],
+                geometry_version=g_hash,
                 evidence_set_hash=computed_hash,
                 payload={"observation_qualified": oq_payload},
                 model_version="asmae_archive_observation_v1",
@@ -1213,16 +1301,34 @@ class ProspectiveObservationScoringPipeline:
                 state_schema_version="observation_qualified_v1",
                 observation_or_valid_time=acq_iso,
             )
-            # V42-P1-03: Commit-boundary fencing guard immediately before worldline commit
-            if fencing_guard is not None:
-                fencing_guard()
-            committed_event = self.worldline.commit_proposal(
-                plot_id=p_id,
-                proposal=proposal,
-                tenant_id=t_id,
-                namespace=namespace,
-                effective_at=acq_iso,
-            )
+            # V42-P1-03 / V45-D: Commit-boundary fencing guard & 5-tuple scope forwarded into worldline commit
+            commit_fn = self.worldline.commit_proposal
+            commit_kwargs: Dict[str, Any] = {
+                "plot_id": p_id,
+                "proposal": proposal,
+                "tenant_id": t_id,
+                "namespace": namespace,
+                "effective_at": acq_iso,
+            }
+            if f_id is not None and _supports_kwarg(commit_fn, "farm_id"):
+                commit_kwargs["farm_id"] = f_id
+            if _supports_kwarg(commit_fn, "geometry_hash"):
+                commit_kwargs["geometry_hash"] = g_hash
+            supports_guard = _supports_kwarg(commit_fn, "fencing_guard")
+            supports_gen = _supports_kwarg(commit_fn, "fencing_generation")
+            if fencing_guard is not None and supports_guard:
+                commit_kwargs["fencing_guard"] = fencing_guard
+            if fencing_generation is not None and supports_gen:
+                commit_kwargs["fencing_generation"] = fencing_generation
+            if (fencing_guard is not None and not supports_guard) or (
+                fencing_generation is not None and not supports_gen
+            ):
+                resolve_and_validate_fencing_generation(
+                    fencing_guard=fencing_guard,
+                    fencing_generation=fencing_generation,
+                    expected_scope_hash=expected_scope_hash,
+                )
+            committed_event = commit_fn(**commit_kwargs)
 
         return {
             "event_id": str(committed_event.get("event_id") or ""),
@@ -1246,8 +1352,10 @@ class ProspectiveObservationScoringPipeline:
         qualified_scene: Mapping[str, Any],
         polygon_geojson: Optional[Dict[str, Any]] = None,
         namespace: str = "default",
+        farm_id: Optional[str] = None,
         scene_store: Any = None,
         fencing_guard: Optional[Callable[[], Any]] = None,
+        fencing_generation: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Delegate verified observation admission to the single canonical admit_verified_scene_to_worldline path."""
         return self.admit_verified_scene_to_worldline(
@@ -1257,8 +1365,10 @@ class ProspectiveObservationScoringPipeline:
             qualified_scene=qualified_scene,
             polygon_geojson=polygon_geojson,
             namespace=namespace,
+            farm_id=farm_id,
             scene_store=scene_store,
             fencing_guard=fencing_guard,
+            fencing_generation=fencing_generation,
         )
 
     def ingest_and_score_observation(
@@ -1340,8 +1450,10 @@ class ProspectiveObservationScoringPipeline:
                 qualified_scene=qualified_scene,
                 polygon_geojson=polygon_geojson,
                 namespace=namespace,
+                farm_id=f_id,
                 scene_store=eff_scene_store,
                 fencing_guard=fencing_guard,
+                fencing_generation=fencing_generation,
             )
             already_committed = bool(admitted["already_committed"])
             committed_event = admitted["committed_event"]

@@ -52,6 +52,7 @@ class CoregistrationResult:
     method: str = "identity"    # identity | gradient | phase | manual
     accepted: bool = True
     rejection_reason: str = ""
+    cross_sensor_grid_aligned: bool = False
 
     # Diagnostics
     peak_ratio: float = 0.0    # Phase correlation peak sharpness
@@ -72,6 +73,7 @@ class CoregistrationResult:
             "method": self.method,
             "accepted": self.accepted,
             "rejection_reason": self.rejection_reason,
+            "cross_sensor_grid_aligned": self.cross_sensor_grid_aligned,
         }
 
 
@@ -217,32 +219,134 @@ def _phase_registration(moving: Any, fixed: Any) -> Tuple[float, float, float, f
 
     moving = np.asarray(moving, dtype=float)
     fixed = np.asarray(fixed, dtype=float)
+    if moving.shape != fixed.shape:
+        raise ValueError('shape_mismatch_for_phase_registration')
+    if moving.ndim != 2 or min(moving.shape) < 3:
+        raise ValueError('insufficient_common_image_support')
+
     valid = np.isfinite(moving) & np.isfinite(fixed)
     if int(np.count_nonzero(valid)) < max(64, int(valid.size * 0.05)):
         raise ValueError('insufficient_common_image_support')
 
-    moving_work = np.where(valid, moving, np.nan)
-    fixed_work = np.where(valid, fixed, np.nan)
-    moving_work = np.where(valid, moving_work - np.nanmean(moving_work), 0.0)
-    fixed_work = np.where(valid, fixed_work - np.nanmean(fixed_work), 0.0)
+    # Mean-fill invalid pixels before computing gradients so mask boundaries
+    # do not introduce hard-contrast zero-step artifacts before FFT.
+    moving_mean = float(np.mean(moving[valid]))
+    fixed_mean = float(np.mean(fixed[valid]))
+    moving_filled = np.where(valid, moving, moving_mean) - moving_mean
+    fixed_filled = np.where(valid, fixed, fixed_mean) - fixed_mean
 
     # Gradients make the registration less sensitive to seasonal radiometry.
-    moving_y, moving_x = np.gradient(moving_work)
-    fixed_y, fixed_x = np.gradient(fixed_work)
-    moving_work = np.hypot(moving_x, moving_y)
-    fixed_work = np.hypot(fixed_x, fixed_y)
-    moving_work -= float(np.mean(moving_work))
-    fixed_work -= float(np.mean(fixed_work))
+    moving_y, moving_x = np.gradient(moving_filled)
+    fixed_y, fixed_x = np.gradient(fixed_filled)
 
-    window = np.outer(np.hanning(fixed.shape[0]), np.hanning(fixed.shape[1]))
-    moving_fft = np.fft.fft2(moving_work * window)
-    fixed_fft = np.fft.fft2(fixed_work * window)
+    # Dilate invalid mask by 1 pixel (8-connected) and zero gradient edges
+    # touching invalid/masked pixels.
+    invalid = ~valid
+    if np.any(invalid):
+        padded = np.pad(invalid, 1, mode='constant', constant_values=False)
+        dilated_invalid = (
+            padded[1:-1, 1:-1]
+            | padded[:-2, 1:-1] | padded[2:, 1:-1]
+            | padded[1:-1, :-2] | padded[1:-1, 2:]
+            | padded[:-2, :-2] | padded[:-2, 2:]
+            | padded[2:, :-2] | padded[2:, 2:]
+        )
+    else:
+        dilated_invalid = invalid
+    interior_valid = ~dilated_invalid
+
+    if int(np.count_nonzero(interior_valid)) < max(16, int(valid.size * 0.02)):
+        raise ValueError('insufficient_common_image_support')
+
+    moving_x = np.where(interior_valid, moving_x, 0.0)
+    moving_y = np.where(interior_valid, moving_y, 0.0)
+    fixed_x = np.where(interior_valid, fixed_x, 0.0)
+    fixed_y = np.where(interior_valid, fixed_y, 0.0)
+
+    moving_grad = np.hypot(moving_x, moving_y)
+    fixed_grad = np.hypot(fixed_x, fixed_y)
+
+    moving_energy = float(np.sum(moving_grad * moving_grad))
+    fixed_energy = float(np.sum(fixed_grad * fixed_grad))
+    if (
+        not (math.isfinite(moving_energy) and math.isfinite(fixed_energy))
+        or moving_energy <= 1e-18
+        or fixed_energy <= 1e-18
+    ):
+        raise ValueError('insufficient_gradient_energy')
+
+    moving_grad_mean = float(np.mean(moving_grad[interior_valid]))
+    fixed_grad_mean = float(np.mean(fixed_grad[interior_valid]))
+    moving_work = np.where(interior_valid, moving_grad - moving_grad_mean, 0.0)
+    fixed_work = np.where(interior_valid, fixed_grad - fixed_grad_mean, 0.0)
+
+    # Apply a 2D Hann apodization window over the overlap support bounding box,
+    # with smooth cosine tapering at any internal mask boundaries.
+    rows, cols = np.nonzero(interior_valid)
+    r0, r1 = int(rows.min()), int(rows.max())
+    c0, c1 = int(cols.min()), int(cols.max())
+    box_h = r1 - r0 + 1
+    box_w = c1 - c0 + 1
+    if box_h < 3 or box_w < 3:
+        raise ValueError('insufficient_common_image_support')
+
+    window = np.zeros_like(fixed_work, dtype=float)
+    bbox_win = np.outer(np.hanning(box_h), np.hanning(box_w))
+    window[r0:r1 + 1, c0:c1 + 1] = bbox_win
+
+    if np.any(dilated_invalid[r0:r1 + 1, c0:c1 + 1]):
+        taper_width = max(2, min(8, min(box_h, box_w) // 6))
+        sub_valid = interior_valid[r0:r1 + 1, c0:c1 + 1]
+        dist = np.zeros((box_h, box_w), dtype=float)
+        eroded = sub_valid.copy()
+        for step in range(1, taper_width + 1):
+            p = np.pad(eroded, 1, mode='constant', constant_values=True)
+            eroded = (
+                p[1:-1, 1:-1]
+                & p[:-2, 1:-1] & p[2:, 1:-1]
+                & p[1:-1, :-2] & p[1:-1, 2:]
+            )
+            dist = np.where(eroded, float(step), dist)
+            if not np.any(eroded):
+                break
+        hole_taper = np.where(
+            sub_valid,
+            0.5 * (
+                1.0
+                - np.cos(
+                    math.pi
+                    * np.minimum(dist + 1.0, float(taper_width))
+                    / float(taper_width)
+                )
+            ),
+            0.0,
+        )
+        window[r0:r1 + 1, c0:c1 + 1] *= hole_taper
+
+    moving_win = moving_work * window
+    fixed_win = fixed_work * window
+    if (
+        float(np.sum(moving_win * moving_win)) <= 1e-18
+        or float(np.sum(fixed_win * fixed_win)) <= 1e-18
+    ):
+        raise ValueError('insufficient_gradient_energy')
+
+    moving_fft = np.fft.fft2(moving_win)
+    fixed_fft = np.fft.fft2(fixed_win)
     cross_power = fixed_fft * np.conj(moving_fft)
     magnitude = np.abs(cross_power)
-    cross_power /= np.where(magnitude > 1e-12, magnitude, 1.0)
+    if not np.any(magnitude > 1e-12):
+        raise ValueError('insufficient_gradient_energy')
+    cross_power = np.where(
+        magnitude > 1e-12,
+        cross_power / np.where(magnitude > 1e-12, magnitude, 1.0),
+        0.0,
+    )
     correlation = np.abs(np.fft.ifft2(cross_power))
     peak_index = np.unravel_index(int(np.argmax(correlation)), correlation.shape)
     peak_value = float(correlation[peak_index])
+    if not math.isfinite(peak_value) or peak_value <= 1e-12:
+        raise ValueError('insufficient_gradient_energy')
 
     excluded = correlation.copy()
     row, col = int(peak_index[0]), int(peak_index[1])
@@ -268,6 +372,60 @@ def _phase_registration(moving: Any, fixed: Any) -> Tuple[float, float, float, f
         col_shift -= correlation.shape[1]
     confidence = max(0.0, min(1.0, (peak_ratio - 1.0) / 2.0))
     return row_shift, col_shift, peak_ratio, confidence
+
+
+def _verify_grid_parity(scene: Any, reference: Any) -> Tuple[bool, str]:
+    """Verify CRS, north-up affine transform, pixel scale, and grid-origin parity."""
+    try:
+        from rasterio.crs import CRS
+
+        same_crs = (
+            CRS.from_user_input(getattr(scene, 'crs', None))
+            == CRS.from_user_input(getattr(reference, 'crs', None))
+        )
+    except Exception:
+        same_crs = str(getattr(scene, 'crs', '')) == str(getattr(reference, 'crs', ''))
+    if not same_crs:
+        return False, 'crs_mismatch'
+
+    try:
+        scene_affine = affine_from_gdal(getattr(scene, 'transform', []))
+        ref_affine = affine_from_gdal(getattr(reference, 'transform', []))
+        sx, sy = pixel_size_xy(getattr(scene, 'transform', []))
+        rx, ry = pixel_size_xy(getattr(reference, 'transform', []))
+    except Exception:
+        return False, 'invalid_transform'
+
+    if (
+        abs(float(scene_affine.b)) > 1e-8
+        or abs(float(scene_affine.d)) > 1e-8
+        or abs(float(ref_affine.b)) > 1e-8
+        or abs(float(ref_affine.d)) > 1e-8
+    ):
+        return False, 'non_north_up_transform'
+
+    if (
+        abs(sx - rx) > max(1e-3, 0.01 * rx)
+        or abs(sy - ry) > max(1e-3, 0.01 * ry)
+    ):
+        return False, 'pixel_size_mismatch'
+
+    dx = float(scene_affine.c) - float(ref_affine.c)
+    dy = float(scene_affine.f) - float(ref_affine.f)
+    tol_x = max(1e-3, 0.01 * rx)
+    tol_y = max(1e-3, 0.01 * ry)
+    coincident = abs(dx) <= tol_x and abs(dy) <= tol_y
+    rem_x = abs(dx) % rx
+    rem_y = abs(dy) % ry
+    lattice_aligned = (
+        min(rem_x, abs(rx - rem_x)) <= tol_x
+        and min(rem_y, abs(ry - rem_y)) <= tol_y
+        and abs(dx) <= MAX_SHIFT_THRESHOLD_M
+        and abs(dy) <= MAX_SHIFT_THRESHOLD_M
+    )
+    if not (coincident or lattice_aligned):
+        return False, 'origin_mismatch'
+    return True, 'aligned'
 
 
 def coregister_scene_to_reference(
@@ -296,10 +454,33 @@ def coregister_scene_to_reference(
 
     moving, fixed, band_name = _common_registration_band(scene, reference)
     x_size, y_size = pixel_size_xy(reference.transform)
-    if moving is None or fixed is None or method == 'identity':
-        result.method = 'geospatial_grid_only'
-        result.confidence = 0.25
+    if moving is None or fixed is None:
+        grid_aligned, align_reason = _verify_grid_parity(scene, reference)
+        result.cross_sensor_grid_aligned = grid_aligned
         result.shift_uncertainty_m = max(x_size, y_size)
+        result.accepted = False
+        if grid_aligned:
+            result.method = 'geospatial_grid_only'
+            result.confidence = 0.25
+            result.rejection_reason = 'cross_sensor_alignment_unverified'
+        else:
+            result.method = 'cross_sensor_grid_mismatch'
+            result.confidence = 0.0
+            result.rejection_reason = f'cross_sensor_{align_reason}'
+        return result
+    if method == 'identity':
+        grid_aligned, align_reason = _verify_grid_parity(scene, reference)
+        result.cross_sensor_grid_aligned = grid_aligned
+        result.shift_uncertainty_m = max(x_size, y_size)
+        if grid_aligned:
+            result.method = 'geospatial_grid_only'
+            result.confidence = 0.25
+            result.accepted = True
+        else:
+            result.method = 'geospatial_grid_mismatch'
+            result.confidence = 0.0
+            result.accepted = False
+            result.rejection_reason = align_reason
         return result
 
     try:

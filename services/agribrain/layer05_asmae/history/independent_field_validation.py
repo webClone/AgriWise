@@ -262,31 +262,50 @@ def _sample_spatial_surface_at_coord(
     surface_type: str = "ASMAE_ROOT_ZONE_WATER",
     *,
     reading_ts: Optional[datetime] = None,
+    k_limit_dt: Optional[datetime] = None,
     rejected_non_causal_out: Optional[List[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Sample local pixel prediction, uncertainty, and local resolution at probe (lat, lng) strictly causally."""
     for surf in spatial_surfaces or []:
         if not isinstance(surf, dict) or surf.get("surface_type") != surface_type:
             continue
-        if reading_ts is not None:
+        if reading_ts is not None or k_limit_dt is not None:
             raw_surf_t = surf.get("valid_time_T") or surf.get("as_of_valid_time") or surf.get("acquisition_time")
             raw_surf_k = surf.get("knowledge_cutoff_K")
+            if k_limit_dt is not None and (not raw_surf_t or not raw_surf_k):
+                if rejected_non_causal_out is not None:
+                    rejected_non_causal_out.append("missing_surface_causal_timestamps")
+                continue
             if raw_surf_t:
                 try:
-                    if _parse_dt(raw_surf_t) > reading_ts:
-                        if rejected_non_causal_out is not None:
-                            rejected_non_causal_out.append("future_valid_time_surface")
-                        continue
+                    surf_t = _parse_dt(raw_surf_t)
                 except Exception:
-                    pass
+                    if rejected_non_causal_out is not None:
+                        rejected_non_causal_out.append("unparseable_surface_valid_time")
+                    continue
+                if reading_ts is not None and surf_t > reading_ts:
+                    if rejected_non_causal_out is not None:
+                        rejected_non_causal_out.append("future_valid_time_surface")
+                    continue
+                if k_limit_dt is not None and surf_t > k_limit_dt:
+                    if rejected_non_causal_out is not None:
+                        rejected_non_causal_out.append("post_cutoff_valid_time_surface")
+                    continue
             if raw_surf_k:
                 try:
-                    if _parse_dt(raw_surf_k) > reading_ts:
-                        if rejected_non_causal_out is not None:
-                            rejected_non_causal_out.append("future_knowledge_cutoff_surface")
-                        continue
+                    surf_k = _parse_dt(raw_surf_k)
                 except Exception:
-                    pass
+                    if rejected_non_causal_out is not None:
+                        rejected_non_causal_out.append("unparseable_surface_knowledge_cutoff")
+                    continue
+                if reading_ts is not None and surf_k > reading_ts:
+                    if rejected_non_causal_out is not None:
+                        rejected_non_causal_out.append("future_knowledge_cutoff_surface")
+                    continue
+                if k_limit_dt is not None and surf_k > k_limit_dt:
+                    if rejected_non_causal_out is not None:
+                        rejected_non_causal_out.append("post_cutoff_knowledge_cutoff_surface")
+                    continue
         bounds = surf.get("bounds")
         vals = surf.get("values")
         if not (isinstance(bounds, (list, tuple)) and len(bounds) == 4 and isinstance(vals, list) and vals):
@@ -409,8 +428,13 @@ def evaluate_independent_field_evidence(
     for st in trajectory:
         if st.get("acquisition_time") and isinstance(st.get("posterior_state_means"), dict):
             acq_d = _parse_dt(st["acquisition_time"])
-            comm_d = _parse_dt(st["committed_at"]) if st.get("committed_at") else None
-            if k_limit_dt is not None and comm_d is not None and comm_d > k_limit_dt:
+            try:
+                comm_d = _parse_dt(st["committed_at"]) if st.get("committed_at") else None
+            except Exception:
+                comm_d = None
+                if k_limit_dt is not None:
+                    continue
+            if k_limit_dt is not None and (comm_d is None or comm_d > k_limit_dt):
                 continue
             parsed_steps.append((acq_d, comm_d, st))
     parsed_steps.sort(key=lambda item: item[0])
@@ -531,6 +555,7 @@ def evaluate_independent_field_evidence(
                 candidate_surfaces,
                 "ASMAE_ROOT_ZONE_WATER",
                 reading_ts=ts_dt,
+                k_limit_dt=k_limit_dt,
                 rejected_non_causal_out=rejected_non_causal,
             )
             excluded_future_surface_non_causal += len(rejected_non_causal)

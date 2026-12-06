@@ -138,6 +138,12 @@ function getFarmCenter(farm: any) {
 
 interface RunRequest {
   plotId: string;
+  tenantId?: string;
+  farmId?: string;
+  geometryHash?: string;
+  cropCycleId?: string | null;
+  validTime?: string;
+  knowledgeCutoffTime?: string;
   query?: string;
   mode?: "chat" | "full" | "surfaces";
   history?: Array<{ role: string; content: string }>;
@@ -198,7 +204,14 @@ function publicRunResponse(outcome: RunOutcome, mode: RunRequest["mode"]) {
 function buildCanonicalExecutionKey(
   plotId: string,
   farmId: string,
-  body: RunRequest
+  body: RunRequest,
+  scope?: {
+    tenantId?: string;
+    geometryHash?: string;
+    cropCycleId?: string | null;
+    validTime?: string | null;
+    knowledgeCutoffTime?: string | null;
+  }
 ): string {
   const reqVisualIntensity = body.visualIntensity ?? 0.40;
   const modeKey = body.mode || "surfaces";
@@ -207,8 +220,13 @@ function buildCanonicalExecutionKey(
     : "empty_query";
 
   const canonicalObj = {
+    tenantId: scope?.tenantId || body.tenantId || "",
     plotId,
     farmId,
+    geometryHash: scope?.geometryHash || body.geometryHash || "",
+    cropCycleId: scope?.cropCycleId ?? body.cropCycleId ?? null,
+    validTime: scope?.validTime ?? body.validTime ?? null,
+    knowledgeCutoffTime: scope?.knowledgeCutoffTime ?? body.knowledgeCutoffTime ?? null,
     mode: modeKey,
     // Source policy selects a display view over one canonical inventory.  It
     // must not create a different scientific execution identity.
@@ -327,6 +345,9 @@ async function executeRun(
       polygon: plot?.geoJson || null,
       field_geometry: plot?.geoJson || null,
       irrigation_type: irrigationType,
+      ...(body.cropCycleId !== undefined ? { crop_cycle_id: body.cropCycleId } : {}),
+      ...(body.validTime ? { valid_time: body.validTime } : {}),
+      ...(body.knowledgeCutoffTime ? { knowledge_cutoff_time: body.knowledgeCutoffTime } : {}),
     };
 
     if (plot?.cropCycles?.length) {
@@ -486,15 +507,16 @@ async function executeRun(
       context.sensor_summary = sensorSummary;
     }
 
+    const rawSourcePolicy = typeof body.sourcePolicy === "string" ? body.sourcePolicy.trim() : "";
+    const requestedSourcePolicy = rawSourcePolicy === "asmae"
+      ? "asmae_diagnostic"
+      : (rawSourcePolicy || "satellite");
+    context.requested_source_policy = requestedSourcePolicy;
+
     const contextB64 = Buffer.from(JSON.stringify(context)).toString("base64");
     const historyB64 = history && history.length > 0
       ? Buffer.from(JSON.stringify(history)).toString("base64")
       : "";
-
-    let requestedSourcePolicy = body.sourcePolicy || "satellite";
-    if (requestedSourcePolicy === "asmae") {
-      requestedSourcePolicy = "asmae_diagnostic";
-    }
 
     const payload = {
       context: contextB64,
@@ -506,7 +528,8 @@ async function executeRun(
       force_refresh: body.forceRefresh || false,
       experimental_1m: body.experimental1m || false,
       visual_intensity: body.visualIntensity ?? 0.40,
-      source_policy: "canonical",
+      source_policy: requestedSourcePolicy,
+      requested_source_policy: requestedSourcePolicy,
       run_id: runId,
     };
 
@@ -617,8 +640,22 @@ async function executeRun(
         const surfaceStats = extractSurfaceStats(l10Data);
         const surfaceDigest = await computeSurfaceContractDigest(l10Data);
 
+        const snapshotScopeContext = {
+          tenantId: requestUserId,
+          farmId: authorizedPlot.farmId,
+          plotId: authorizedPlot.id,
+          geometryHash: l10Data.geometry_hash || geometryVersion,
+          cropCycleId: (context.crop_cycle_id as string | undefined) ?? body.cropCycleId ?? null,
+          validTime: body.validTime ?? null,
+          knowledgeCutoffTime: body.knowledgeCutoffTime ?? null,
+        };
+
         let latestSnap = await prisma.intelligenceSnapshot.findFirst({
-          where: { plotId, farmId: authorizedPlot.farmId },
+          where: {
+            plotId: authorizedPlot.id,
+            farmId: authorizedPlot.farmId,
+            userInputs: { equals: snapshotScopeContext },
+          },
           orderBy: { capturedAt: "desc" },
           select: { id: true, surfaceDigest: true, surfaceGridsByPolicy: true, surfaceDigestByPolicy: true },
         });
@@ -633,8 +670,10 @@ async function executeRun(
         if (!latestSnap) {
           const newSnap = await prisma.intelligenceSnapshot.create({
             data: {
-              plotId,
+              plotId: authorizedPlot.id,
               farmId: authorizedPlot.farmId,
+              cropCode: (context.crop as string) || null,
+              userInputs: snapshotScopeContext,
               lat: center.lat,
               lng: center.lng,
               engines: [],
@@ -658,6 +697,11 @@ async function executeRun(
           const policyEntryInvalid =
             !existingEntry ||
             existingEntry.schemaVersion !== SURFACES_SCHEMA_VERSION ||
+            existingEntry.tenantId !== snapshotScopeContext.tenantId ||
+            existingEntry.geometryHash !== snapshotScopeContext.geometryHash ||
+            (existingEntry.cropCycleId ?? null) !== snapshotScopeContext.cropCycleId ||
+            (existingEntry.validTime ?? null) !== snapshotScopeContext.validTime ||
+            (existingEntry.knowledgeCutoffTime ?? null) !== snapshotScopeContext.knowledgeCutoffTime ||
             existingEntry.experimentalVisualLadder === undefined ||
             !existingEntry.asmaeEvidenceState ||
             !existingEntry.sourcePolicyDisplayState ||
@@ -701,7 +745,13 @@ async function executeRun(
             const gridData = {
               version: SURFACES_SCHEMA_VERSION,
               schema_version: SURFACES_SCHEMA_VERSION,
+              tenant_id: snapshotScopeContext.tenantId,
+              farm_id: snapshotScopeContext.farmId,
               plot_id: plotId,
+              geometry_hash: snapshotScopeContext.geometryHash,
+              crop_cycle_id: snapshotScopeContext.cropCycleId,
+              valid_time: snapshotScopeContext.validTime,
+              knowledge_cutoff_time: snapshotScopeContext.knowledgeCutoffTime,
               run_id: l10Data.run_id,
               publication_run_id: l10Data.publication_run_id,
               request_run_id: l10Data.request_run_id || runId,
@@ -786,6 +836,13 @@ async function executeRun(
             
             existingGridsUpdated[canonicalInventoryKey] = {
               gz: compressed.toString("base64"),
+              tenantId: snapshotScopeContext.tenantId,
+              farmId: snapshotScopeContext.farmId,
+              plotId: snapshotScopeContext.plotId,
+              geometryHash: snapshotScopeContext.geometryHash,
+              cropCycleId: snapshotScopeContext.cropCycleId,
+              validTime: snapshotScopeContext.validTime,
+              knowledgeCutoffTime: snapshotScopeContext.knowledgeCutoffTime,
               inventoryPolicy: canonicalInventoryKey,
               resolvedPolicy,
               surfaceDigest,
@@ -817,9 +874,15 @@ async function executeRun(
             existingDigestsUpdated[canonicalInventoryKey] = surfaceDigest;
 
             await prisma.intelligenceSnapshot.update({
-              where: { id: snapId },
+              where: {
+                id: snapId,
+                plotId: authorizedPlot.id,
+                farmId: authorizedPlot.farmId,
+                userInputs: { equals: snapshotScopeContext },
+              },
               data: {
                 capturedAt: new Date(),
+                userInputs: snapshotScopeContext,
                 surfaceStats: surfaceStats as any,
                 surfaceDigest,
                 surfaceGridsByPolicy: existingGridsUpdated,
@@ -880,7 +943,40 @@ export async function POST(request: NextRequest) {
     const authorizedPlot = access.plot;
     const requestUserId = authorizedPlot.farm?.userId || access.userId!;
 
-    const lockKey = buildCanonicalExecutionKey(plotId, authorizedPlot.farmId, body);
+    if (body.tenantId && body.tenantId !== requestUserId) {
+      return NextResponse.json(
+        { success: false, error: "Tenant scope mismatch" },
+        { status: 403 }
+      );
+    }
+    if (body.farmId && body.farmId !== authorizedPlot.farmId) {
+      return NextResponse.json(
+        { success: false, error: "Farm scope mismatch" },
+        { status: 403 }
+      );
+    }
+
+    const plotGeometryHash = authorizedPlot.geoJson
+      ? `sha256:${canonicalScientificHash(authorizedPlot.geoJson)}`
+      : (body.geometryHash || "unavailable");
+    if (body.geometryHash && authorizedPlot.geoJson) {
+      const normReq = String(body.geometryHash).trim().toLowerCase().replace(/^sha256:/, "");
+      const normPlot = plotGeometryHash.trim().toLowerCase().replace(/^sha256:/, "");
+      if (normReq && normPlot && normReq !== normPlot && normReq !== "empty_geometry") {
+        return NextResponse.json(
+          { success: false, error: "Requested geometryHash does not match plot geometry" },
+          { status: 409 }
+        );
+      }
+    }
+
+    const lockKey = buildCanonicalExecutionKey(plotId, authorizedPlot.farmId, body, {
+      tenantId: requestUserId,
+      geometryHash: plotGeometryHash,
+      cropCycleId: body.cropCycleId ?? null,
+      validTime: body.validTime ?? null,
+      knowledgeCutoffTime: body.knowledgeCutoffTime ?? null,
+    });
 
     const existingPromise = runInflight.get(lockKey);
     if (existingPromise) {

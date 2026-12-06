@@ -74,6 +74,8 @@ def enforce_radiometric_consistency(
         result["has_shape_fallback"] = False
         result["has_scalar_observation_fallback"] = False
         result["has_resampled_observation"] = False
+        result["proxy_fallback_used"] = True
+        result["spatial_operator_degraded"] = True
         result["full_radiometric_credit_allowed"] = False
         result["observation_mode_counts"] = {"proxy_average": result["n_checked"]}
         return result
@@ -136,6 +138,14 @@ def enforce_radiometric_consistency(
     result["has_missing_snapshot"] = has_missing_snapshot
     result["has_alignment_rejection"] = any(
         method != "ht_per_pixel" for method in mode_counts
+    )
+    result["proxy_fallback_used"] = (top_mode == "proxy_average")
+    result["spatial_operator_degraded"] = (
+        top_mode != "ht_per_pixel"
+        or has_shape_fallback
+        or has_scalar_fallback
+        or has_resampled
+        or has_missing_snapshot
     )
     result["full_radiometric_credit_allowed"] = full_credit
     result["observation_mode_counts"] = mode_counts

@@ -53,8 +53,30 @@ def generate_historical_surfaces(
     confidence_val = 1.0
     uncertainty_val = 0.0
 
+    hist_geom_hash = (
+        getattr(inp, "canonical_geometry_hash", None)
+        or getattr(inp, "source_geometry_hash", None)
+        or (
+            getattr(inp.field_tensor, "geometry_hash", None)
+            if getattr(inp, "field_tensor", None) is not None
+            else None
+        )
+        or (
+            getattr(inp.field_tensor._context_package, "geometry_hash", None)
+            if getattr(inp, "field_tensor", None) is not None
+            and getattr(inp.field_tensor, "_context_package", None) is not None
+            else None
+        )
+        or None
+    )
+
     try:
-        metrics_info = store.get_latest_metrics_info(inp.plot_id)
+        metrics_info = store.get_latest_metrics_info(
+            inp.plot_id,
+            geometry_hash=hist_geom_hash,
+            tenant_id=getattr(inp, "tenant_id", None) or None,
+            farm_id=getattr(inp, "farm_id", None) or None,
+        )
         if not metrics_info:
             status = "missing"
             warning_code = "historical_metrics_missing"

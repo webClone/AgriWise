@@ -1233,9 +1233,31 @@ def generate_asmae_surfaces(
         target_grid_spec = getattr(inp.field_tensor, "grid_spec", None)
 
     # Construct authoritative WGS84 geographic display grid from metric ASMAE grid spec
-    # to avoid downsampling or clipping high-resolution (e.g. 2m) full-extent ASMAE surfaces.
+    # to avoid downsampling or clipping high-resolution ASMAE surfaces.
+    # Never fabricate a default 2.0m resolution when explicit resolution metadata is missing.
     asmae_display_grid_spec = None
     if source_asmae_grid_spec and isinstance(source_asmae_grid_spec, dict):
+        raw_res = source_asmae_grid_spec.get("native_resolution_m")
+        if raw_res is None:
+            raw_res = source_asmae_grid_spec.get("resolution_m")
+        if raw_res is None:
+            raw_res = source_asmae_grid_spec.get("resolution")
+        s_res: Optional[float] = None
+        if raw_res is not None and not isinstance(raw_res, bool):
+            try:
+                parsed_res = float(raw_res)
+                if math.isfinite(parsed_res) and parsed_res > 0.0:
+                    s_res = parsed_res
+            except (TypeError, ValueError, OverflowError):
+                s_res = None
+        if s_res is None:
+            _record_alignment_failure(
+                l1_data,
+                surface_type=SurfaceType.ASMAE_VIGOR,
+                variable="asmae_grid_spec",
+                reason="ASMAE_GRID_ALIGNMENT_UNPROVEN:source_resolution_missing",
+            )
+            return []
         try:
             from rasterio.crs import CRS
             from rasterio.warp import transform_bounds
@@ -1243,7 +1265,6 @@ def generate_asmae_surfaces(
             s_bounds = source_asmae_grid_spec.get("bounds")
             s_w = int(source_asmae_grid_spec.get("width", 0) or 0)
             s_h = int(source_asmae_grid_spec.get("height", 0) or 0)
-            s_res = float(source_asmae_grid_spec.get("native_resolution_m", source_asmae_grid_spec.get("resolution_m", 2.0)) or 2.0)
             if s_crs_raw and s_bounds and s_w > 0 and s_h > 0:
                 s_crs = CRS.from_user_input(s_crs_raw)
                 if not s_crs.is_geographic:
@@ -1929,6 +1950,7 @@ def generate_asmae_surfaces(
                 )
                 continue
             provenance.update(alignment_proof)
+            aux_alignment_failed = False
             for aux_key, aux_grid in (
                 ("uncertainty_grid", own_unc_grid),
                 ("confidence_grid", own_conf_grid),
@@ -1946,8 +1968,17 @@ def generate_asmae_surfaces(
                         provenance[aux_key] = aligned_aux
                         if aux_key == "uncertainty_grid":
                             provenance["uncertainty"] = aligned_aux
-                    except ValueError:
-                        pass
+                    except ValueError as exc:
+                        _record_alignment_failure(
+                            l1_data,
+                            surface_type=stype,
+                            variable=f"{var_name}:{aux_key}",
+                            reason=f"{aux_key}_alignment_failed:{exc}",
+                        )
+                        aux_alignment_failed = True
+                        break
+            if aux_alignment_failed:
+                continue
 
         # The advisory mask is an inter-stage control artifact, not just a
         # renderable raster.  Bind it to the exact ASMAE snapshot, authority

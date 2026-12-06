@@ -28,6 +28,7 @@ import contextlib
 import copy
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import math
@@ -45,6 +46,21 @@ from services.agribrain.world_model.canonical_worldline import (
     CanonicalWorldlineService,
     _parse_utc_iso,
 )
+
+try:
+    from services.agribrain.common.plot_namespace import (
+        LeaseLostError as SharedLeaseLostError,
+        compute_domain_scope_hash,
+        is_placeholder_identifier,
+        resolve_and_validate_fencing_generation,
+    )
+except ImportError:  # pragma: no cover
+    from common.plot_namespace import (  # type: ignore[no-redef]
+        LeaseLostError as SharedLeaseLostError,
+        compute_domain_scope_hash,
+        is_placeholder_identifier,
+        resolve_and_validate_fencing_generation,
+    )
 
 from .world_model_contracts import (
     build_geographical_grid_identity,
@@ -121,6 +137,14 @@ _PRODUCTION_ANCHOR_TIERS: frozenset[str] = frozenset({
 
 class ProspectiveLedgerError(ValueError):
     """Base error for causal, scope, or authority violations in the prospective ledger."""
+
+
+class LedgerFencingError(SharedLeaseLostError, ProspectiveLedgerError):
+    """Raised when a stale or regressive fencing generation hits the prospective ledger boundary."""
+
+
+LeaseLostError = LedgerFencingError
+StaleFencingGenerationError = LedgerFencingError
 
 
 class ImmutableIssuanceError(ProspectiveLedgerError):
@@ -342,6 +366,140 @@ def _is_production_env() -> bool:
     return env in {"production", "prod", "staging"}
 
 
+def _normalize_ledger_namespace(namespace: Optional[str]) -> str:
+    if namespace is None:
+        return "default"
+    ns = str(namespace).strip()
+    if not ns or ns.lower() == "default":
+        return "default"
+    return ns
+
+
+def _is_same_or_subpath(child: Path, parent: Path) -> bool:
+    try:
+        c_res = child.resolve()
+        p_res = parent.resolve()
+        return c_res == p_res or p_res in c_res.parents
+    except Exception:
+        return False
+
+
+def _coerce_ed25519_public_key(raw_key: Any, *, key_id: str = "") -> Any:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    if isinstance(raw_key, ed25519.Ed25519PublicKey):
+        return raw_key
+    if isinstance(raw_key, ed25519.Ed25519PrivateKey):
+        return raw_key.public_key()
+    if isinstance(raw_key, Mapping):
+        for fk in (
+            "public_key_pem",
+            "ed25519_public_key_pem",
+            "pem",
+            "public_key_hex",
+            "ed25519_public_key_hex",
+            "public_key_b64",
+            "public_key",
+        ):
+            if raw_key.get(fk):
+                return _coerce_ed25519_public_key(raw_key[fk], key_id=key_id)
+        raise IntegrityTamperError(f"invalid_verification_public_key_mapping:{key_id}")
+    if isinstance(raw_key, (bytes, bytearray)):
+        raw_b = bytes(raw_key)
+        if len(raw_b) == 32:
+            return ed25519.Ed25519PublicKey.from_public_bytes(raw_b)
+        if raw_b.lstrip().startswith(b"-----BEGIN"):
+            raw_key = raw_b.decode("utf-8", errors="replace")
+        else:
+            raw_key = raw_b.decode("utf-8", errors="replace")
+    val = str(raw_key or "").strip()
+    if not val:
+        raise IntegrityTamperError(f"empty_verification_public_key:{key_id}")
+    if val.startswith("-----BEGIN"):
+        try:
+            loaded_pub = serialization.load_pem_public_key(val.encode("utf-8"))
+            if isinstance(loaded_pub, ed25519.Ed25519PublicKey):
+                return loaded_pub
+        except Exception:
+            pass
+        try:
+            loaded_priv = serialization.load_pem_private_key(val.encode("utf-8"), password=None)
+            if isinstance(loaded_priv, ed25519.Ed25519PrivateKey):
+                return loaded_priv.public_key()
+        except Exception:
+            pass
+        raise IntegrityTamperError(f"invalid_ed25519_pem_verification_key:{key_id}")
+    clean_hex = val[len("ed25519:"):] if val.lower().startswith("ed25519:") else val
+    try:
+        raw_h = bytes.fromhex(clean_hex)
+        if len(raw_h) == 32:
+            return ed25519.Ed25519PublicKey.from_public_bytes(raw_h)
+    except ValueError:
+        pass
+    try:
+        raw_b64 = base64.b64decode(val, validate=True)
+        if len(raw_b64) == 32:
+            return ed25519.Ed25519PublicKey.from_public_bytes(raw_b64)
+    except Exception:
+        pass
+    raise IntegrityTamperError(f"invalid_verification_public_key:{key_id}")
+
+
+def _coerce_hmac_key_bytes(raw_key: Any, *, key_id: str = "") -> bytes:
+    if isinstance(raw_key, Mapping):
+        if raw_key.get("secret_hex"):
+            try:
+                sec = bytes.fromhex(str(raw_key["secret_hex"]).strip())
+                if sec:
+                    return sec
+            except ValueError as exc:
+                raise IntegrityTamperError(f"invalid_verification_hmac_hex:{key_id}:{exc}") from exc
+        if raw_key.get("secret_b64"):
+            try:
+                sec = base64.b64decode(str(raw_key["secret_b64"]).strip(), validate=True)
+                if sec:
+                    return sec
+            except Exception as exc:
+                raise IntegrityTamperError(f"invalid_verification_hmac_b64:{key_id}:{exc}") from exc
+        for fk in ("secret", "hmac_secret", "anchor_secret", "key"):
+            if raw_key.get(fk) is not None and str(raw_key[fk]).strip():
+                return str(raw_key[fk]).strip().encode("utf-8")
+        raise IntegrityTamperError(f"empty_verification_hmac_key:{key_id}")
+    if isinstance(raw_key, (bytes, bytearray)):
+        sec = bytes(raw_key)
+        if not sec:
+            raise IntegrityTamperError(f"empty_verification_hmac_key:{key_id}")
+        return sec
+    if isinstance(raw_key, str):
+        sec_str = raw_key.strip()
+        if not sec_str:
+            raise IntegrityTamperError(f"empty_verification_hmac_key:{key_id}")
+        return sec_str.encode("utf-8")
+    raise IntegrityTamperError(f"invalid_verification_hmac_key:{key_id}")
+
+
+def _build_verification_keyrings(
+    verification_public_keys: Optional[Mapping[str, Any]] = None,
+    verification_hmac_keys: Optional[Mapping[str, Any]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, bytes]]:
+    pub_ring: Dict[str, Any] = {}
+    hmac_ring: Dict[str, bytes] = {}
+    if verification_public_keys:
+        for raw_kid, raw_val in verification_public_keys.items():
+            kid = str(raw_kid or "").strip()
+            if not kid:
+                raise IntegrityTamperError("empty_key_id_in_verification_public_keys")
+            pub_ring[kid] = _coerce_ed25519_public_key(raw_val, key_id=kid)
+    if verification_hmac_keys:
+        for raw_kid, raw_val in verification_hmac_keys.items():
+            kid = str(raw_kid or "").strip()
+            if not kid:
+                raise IntegrityTamperError("empty_key_id_in_verification_hmac_keys")
+            hmac_ring[kid] = _coerce_hmac_key_bytes(raw_val, key_id=kid)
+    return pub_ring, hmac_ring
+
+
 def _load_anchor_key_file(key_file: Path) -> Dict[str, Any]:
     """Load an external production anchor authority from JSON, PEM, or raw secret bytes."""
     if not key_file.is_file():
@@ -355,6 +513,10 @@ def _load_anchor_key_file(key_file: Path) -> Dict[str, Any]:
         priv_key: Any,
         pub_key: Any,
         explicit_key_id: Optional[str] = None,
+        previous_key_id: Optional[str] = None,
+        key_rotated_at: Optional[str] = None,
+        verification_public_keys: Optional[Mapping[str, Any]] = None,
+        verification_hmac_keys: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         from cryptography.hazmat.primitives import serialization
 
@@ -369,6 +531,11 @@ def _load_anchor_key_file(key_file: Path) -> Dict[str, Any]:
             "signing_key": priv_key,
             "verify_key": pub_key,
             "anchor_key_id": key_id,
+            "key_id": key_id,
+            "previous_key_id": previous_key_id,
+            "key_rotated_at": key_rotated_at,
+            "verification_public_keys": verification_public_keys,
+            "verification_hmac_keys": verification_hmac_keys,
         }
 
     def _decode_ed25519_priv(raw_val: str) -> Any:
@@ -454,6 +621,18 @@ def _load_anchor_key_file(key_file: Path) -> Dict[str, Any]:
             raise IntegrityTamperError(f"anchor_key_file_invalid_json:{key_file}:not_an_object")
 
         anchor_key_id = str(obj.get("anchor_key_id") or obj.get("key_id") or "").strip() or None
+        previous_key_id = str(obj.get("previous_key_id") or "").strip() or None
+        key_rotated_at = str(obj.get("key_rotated_at") or "").strip() or None
+        file_pub_keys = (
+            obj.get("verification_public_keys")
+            if isinstance(obj.get("verification_public_keys"), Mapping)
+            else None
+        )
+        file_hmac_keys = (
+            obj.get("verification_hmac_keys")
+            if isinstance(obj.get("verification_hmac_keys"), Mapping)
+            else None
+        )
         alg_hint = str(obj.get("algorithm") or obj.get("key_type") or obj.get("type") or "").strip().lower()
 
         priv_field = None
@@ -476,10 +655,26 @@ def _load_anchor_key_file(key_file: Path) -> Dict[str, Any]:
         if priv_field is not None:
             priv_k = _decode_ed25519_priv(priv_field)
             pub_k = _decode_ed25519_pub(pub_field) if pub_field is not None else priv_k.public_key()
-            return _ed25519_result(priv_k, pub_k, explicit_key_id=anchor_key_id)
+            return _ed25519_result(
+                priv_k,
+                pub_k,
+                explicit_key_id=anchor_key_id,
+                previous_key_id=previous_key_id,
+                key_rotated_at=key_rotated_at,
+                verification_public_keys=file_pub_keys,
+                verification_hmac_keys=file_hmac_keys,
+            )
         if pub_field is not None and ("ed25519" in alg_hint or "ed25519" in str(anchor_key_id or "").lower() or any(k.startswith("ed25519_") for k in obj)):
             pub_k = _decode_ed25519_pub(pub_field)
-            return _ed25519_result(None, pub_k, explicit_key_id=anchor_key_id)
+            return _ed25519_result(
+                None,
+                pub_k,
+                explicit_key_id=anchor_key_id,
+                previous_key_id=previous_key_id,
+                key_rotated_at=key_rotated_at,
+                verification_public_keys=file_pub_keys,
+                verification_hmac_keys=file_hmac_keys,
+            )
 
         secret_bytes: Optional[bytes] = None
         if obj.get("secret_hex"):
@@ -504,6 +699,11 @@ def _load_anchor_key_file(key_file: Path) -> Dict[str, Any]:
                 "signing_key": secret_bytes,
                 "verify_key": secret_bytes,
                 "anchor_key_id": anchor_key_id,
+                "key_id": anchor_key_id,
+                "previous_key_id": previous_key_id,
+                "key_rotated_at": key_rotated_at,
+                "verification_public_keys": file_pub_keys,
+                "verification_hmac_keys": file_hmac_keys,
             }
         raise IntegrityTamperError(f"anchor_key_file_unrecognized_json_key_format:{key_file}")
 
@@ -514,13 +714,32 @@ def _load_anchor_key_file(key_file: Path) -> Dict[str, Any]:
         "signing_key": secret_bytes,
         "verify_key": secret_bytes,
         "anchor_key_id": None,
+        "key_id": None,
+        "previous_key_id": None,
+        "key_rotated_at": None,
+        "verification_public_keys": None,
+        "verification_hmac_keys": None,
     }
 
 
 def _resolve_anchor_authority(*, require_production_anchor: bool) -> Dict[str, Any]:
+    env_key_id = (os.getenv("AGRIBRAIN_LEDGER_ANCHOR_KEY_ID") or "").strip() or None
+    env_prev_key_id = (os.getenv("AGRIBRAIN_LEDGER_ANCHOR_PREVIOUS_KEY_ID") or "").strip() or None
+    env_rotated_at = (os.getenv("AGRIBRAIN_LEDGER_ANCHOR_KEY_ROTATED_AT") or "").strip() or None
+
     key_file_raw = (os.getenv("AGRIBRAIN_LEDGER_ANCHOR_KEY_FILE") or "").strip()
     if key_file_raw:
-        return _load_anchor_key_file(Path(key_file_raw))
+        loaded = _load_anchor_key_file(Path(key_file_raw))
+        if not loaded.get("anchor_key_id") and env_key_id:
+            loaded["anchor_key_id"] = env_key_id
+            loaded["key_id"] = env_key_id
+        if not loaded.get("key_id"):
+            loaded["key_id"] = loaded.get("anchor_key_id")
+        if not loaded.get("previous_key_id") and env_prev_key_id:
+            loaded["previous_key_id"] = env_prev_key_id
+        if not loaded.get("key_rotated_at") and env_rotated_at:
+            loaded["key_rotated_at"] = env_rotated_at
+        return loaded
     provisioned = (
         os.getenv("AGRIBRAIN_LEDGER_ANCHOR_SECRET")
         or os.getenv("AGRIBRAIN_CALIBRATION_TRUST_SECRET")
@@ -533,7 +752,10 @@ def _resolve_anchor_authority(*, require_production_anchor: bool) -> Dict[str, A
             "algorithm": "HMAC-SHA256",
             "signing_key": sec_bytes,
             "verify_key": sec_bytes,
-            "anchor_key_id": None,
+            "anchor_key_id": env_key_id,
+            "key_id": env_key_id,
+            "previous_key_id": env_prev_key_id,
+            "key_rotated_at": env_rotated_at,
         }
     if require_production_anchor or _is_production_env():
         return {
@@ -542,6 +764,9 @@ def _resolve_anchor_authority(*, require_production_anchor: bool) -> Dict[str, A
             "signing_key": None,
             "verify_key": None,
             "anchor_key_id": None,
+            "key_id": None,
+            "previous_key_id": None,
+            "key_rotated_at": None,
         }
     dev_bytes = _DEV_ANCHOR_SECRET.encode("utf-8")
     return {
@@ -549,7 +774,10 @@ def _resolve_anchor_authority(*, require_production_anchor: bool) -> Dict[str, A
         "algorithm": "HMAC-SHA256",
         "signing_key": dev_bytes,
         "verify_key": dev_bytes,
-        "anchor_key_id": None,
+        "anchor_key_id": env_key_id,
+        "key_id": env_key_id,
+        "previous_key_id": env_prev_key_id,
+        "key_rotated_at": env_rotated_at,
     }
 
 
@@ -668,25 +896,41 @@ def _ensure_sqlite_schema(conn: sqlite3.Connection) -> None:
     )
 
 
-def _resolve_fencing_generation(
-    fencing_generation: Optional[int],
-    fencing_guard: Optional[Callable[[], Any]],
-    guard_ret: Any = None,
-) -> Optional[int]:
-    if fencing_generation is not None:
-        return int(fencing_generation)
-    if isinstance(guard_ret, int) and not isinstance(guard_ret, bool):
-        return int(guard_ret)
-    if fencing_guard is not None:
-        attr_gen = getattr(fencing_guard, "fencing_generation", None)
-        if isinstance(attr_gen, int) and not isinstance(attr_gen, bool):
-            return int(attr_gen)
-        bound_self = getattr(fencing_guard, "__self__", None)
-        if bound_self is not None:
-            self_gen = getattr(bound_self, "fencing_generation", None)
-            if isinstance(self_gen, int) and not isinstance(self_gen, bool):
-                return int(self_gen)
+def _expected_ledger_scope_hash(scope: "_ResolvedScope") -> Optional[str]:
+    t_id = str(scope.tenant_id or "").strip()
+    f_id = str(scope.farm_id or "").strip()
+    p_id = str(scope.plot_id or "").strip()
+    g_hash = str(scope.geometry_hash or "").strip()
+    ns = str(scope.namespace or "default").strip() or "default"
+    if (
+        not is_placeholder_identifier(t_id)
+        and not is_placeholder_identifier(f_id)
+        and not is_placeholder_identifier(p_id)
+        and not is_placeholder_identifier(g_hash)
+    ):
+        try:
+            return compute_domain_scope_hash(t_id, f_id, p_id, g_hash, ns)
+        except ValueError:
+            return None
     return None
+
+
+def _validate_ledger_fencing(
+    scope: "_ResolvedScope",
+    fencing_guard: Optional[Any],
+    fencing_generation: Optional[int],
+) -> Optional[int]:
+    try:
+        return resolve_and_validate_fencing_generation(
+            fencing_guard=fencing_guard,
+            fencing_generation=fencing_generation,
+            require_generation=False,
+            expected_scope_hash=_expected_ledger_scope_hash(scope),
+        )
+    except SharedLeaseLostError as exc:
+        if type(exc) is SharedLeaseLostError:
+            raise LedgerFencingError(str(exc)) from exc
+        raise
 
 
 class _LedgerProcessLock:
@@ -782,6 +1026,7 @@ class _ResolvedScope:
     farm_id: Optional[str]
     plot_id: str
     geometry_hash: Optional[str]
+    namespace: str = "default"
 
 
 @dataclass(frozen=True)
@@ -901,17 +1146,42 @@ class ProspectiveForecastLedger:
         root_dir: Path,
         *,
         anchor_root: Optional[Path] = None,
+        external_anchor_mirror_root: Optional[Path] = None,
         require_worldline_proof: bool = False,
         require_production_anchor: Optional[bool] = None,
         enforce_server_issuance_clock: bool = False,
+        verification_public_keys: Optional[Mapping[str, Any]] = None,
+        verification_hmac_keys: Optional[Mapping[str, Any]] = None,
+        key_id: Optional[str] = None,
+        previous_key_id: Optional[str] = None,
+        key_rotated_at: Optional[str] = None,
     ) -> None:
         self.root_dir = Path(root_dir)
         self.anchor_root = Path(anchor_root) if anchor_root is not None else (self.root_dir.parent / "prospective_ledger_anchors")
+        raw_mirror = (
+            external_anchor_mirror_root
+            if external_anchor_mirror_root is not None
+            else ((os.getenv("ASMAE_EXTERNAL_ANCHOR_MIRROR_DIR") or "").strip() or None)
+        )
+        self.external_anchor_mirror_root: Optional[Path] = Path(raw_mirror) if raw_mirror is not None else None
+        if self.external_anchor_mirror_root is not None and (
+            _is_same_or_subpath(self.external_anchor_mirror_root, self.root_dir)
+            or _is_same_or_subpath(self.external_anchor_mirror_root, self.anchor_root)
+        ):
+            raise ProspectiveLedgerError(
+                f"external_anchor_mirror_root_must_be_outside_ledger_and_anchor_roots:{self.external_anchor_mirror_root}"
+            )
         self.require_worldline_proof = bool(require_worldline_proof)
         self.require_production_anchor = (
             _is_production_env() if require_production_anchor is None else bool(require_production_anchor)
         )
         self.enforce_server_issuance_clock = bool(enforce_server_issuance_clock)
+        self.verification_public_keys, self.verification_hmac_keys = _build_verification_keyrings(
+            verification_public_keys, verification_hmac_keys,
+        )
+        self._key_id_override: Optional[str] = str(key_id or "").strip() or None
+        self._previous_key_id_override: Optional[str] = str(previous_key_id or "").strip() or None
+        self._key_rotated_at_override: Optional[str] = str(key_rotated_at or "").strip() or None
         self._last_recovery_events: List[Dict[str, Any]] = []
 
     def _canonical_rel_scope(
@@ -921,13 +1191,18 @@ class ProspectiveForecastLedger:
         farm_id: str,
         plot_id: str,
         geometry_hash: str,
+        namespace: str = "default",
     ) -> Path:
-        return (
+        base = (
             Path(collision_safe_scope_token("t", tenant_id))
             / collision_safe_scope_token("f", farm_id)
             / collision_safe_scope_token("p", plot_id)
             / collision_safe_scope_token("g", geometry_hash)
         )
+        ns_norm = _normalize_ledger_namespace(namespace)
+        if ns_norm != "default":
+            return base / collision_safe_scope_token("ns", ns_norm)
+        return base
 
     def _watermark_scope_key(self, scope: _ResolvedScope) -> str:
         try:
@@ -951,10 +1226,14 @@ class ProspectiveForecastLedger:
         ).fetchone()
         min_gen = int(row["min_generation"]) if row is not None else 0
         if fencing_generation is None:
-            return min_gen if row is not None else None
+            if row is not None and min_gen > 0:
+                raise LedgerFencingError(
+                    f"unfenced_write_blocked_at_write_boundary:min_generation={min_gen}"
+                )
+            return None
         gen_int = int(fencing_generation)
         if row is not None and gen_int < min_gen:
-            raise ProspectiveLedgerError(
+            raise LedgerFencingError(
                 f"stale_fencing_generation_blocked_at_write_boundary:{gen_int}<{min_gen}"
             )
         if row is None or gen_int > min_gen:
@@ -979,9 +1258,13 @@ class ProspectiveForecastLedger:
         tenant_id: str,
         farm_id: Optional[str] = None,
         geometry_hash: Optional[str] = None,
+        namespace: str = "default",
         fencing_generation: int,
+        require_complete_scope: bool = False,
     ) -> int:
         """Atomically and monotonically advance the durable SQLite WAL fencing generation watermark."""
+        if isinstance(fencing_generation, bool):
+            raise ProspectiveLedgerError(f"invalid_fencing_generation_type:{fencing_generation!r}")
         gen_int = int(fencing_generation)
         if gen_int < 0:
             raise ProspectiveLedgerError(f"invalid_negative_fencing_generation:{gen_int}")
@@ -990,7 +1273,8 @@ class ProspectiveForecastLedger:
             tenant_id=tenant_id,
             farm_id=farm_id,
             geometry_hash=geometry_hash,
-            require_complete_scope=False,
+            namespace=namespace,
+            require_complete_scope=bool(require_complete_scope),
             allow_legacy_readonly=False,
         )
         scope_key = self._watermark_scope_key(scope)
@@ -1004,8 +1288,13 @@ class ProspectiveForecastLedger:
                         "SELECT min_generation FROM scope_fencing_watermarks WHERE scope_key = ? LIMIT 1",
                         (scope_key,),
                     ).fetchone()
-                    cur_min = int(row["min_generation"]) if row is not None else 0
-                    eff_min = max(cur_min, gen_int)
+                    if row is not None:
+                        cur_min = int(row["min_generation"])
+                        if gen_int < cur_min:
+                            raise LedgerFencingError(
+                                f"stale_fencing_generation_blocked_at_write_boundary:{gen_int}<{cur_min}"
+                            )
+                    eff_min = gen_int
                     conn.execute(
                         """
                         INSERT INTO scope_fencing_watermarks (scope_key, min_generation, updated_at)
@@ -1058,6 +1347,7 @@ class ProspectiveForecastLedger:
         tenant_id: str,
         farm_id: Optional[str] = None,
         geometry_hash: Optional[str] = None,
+        namespace: str = "default",
         require_complete_scope: bool = False,
         allow_legacy_readonly: bool = True,
     ) -> _ResolvedScope:
@@ -1068,12 +1358,22 @@ class ProspectiveForecastLedger:
 
         f_str = str(farm_id).strip() if farm_id is not None and str(farm_id).strip() else None
         g_str = str(geometry_hash).strip() if geometry_hash is not None and str(geometry_hash).strip() else None
+        ns_norm = _normalize_ledger_namespace(namespace)
+
+        if require_complete_scope and (
+            not f_str or not g_str or f_str == "__unscoped__" or g_str == "__unscoped__"
+        ):
+            raise ProspectiveLedgerError(
+                f"complete_4part_scope_required:tenant_id={t_str},farm_id={f_str},plot_id={p_str},geometry_hash={g_str},namespace={ns_norm}"
+            )
 
         leg_dir = self.root_dir / _legacy_safe_part(t_str, "default") / _legacy_safe_part(p_str, "plot")
         leg_anchor = self.anchor_root / _legacy_safe_part(t_str, "default") / _legacy_safe_part(p_str, "plot") / "ledger_head_anchor.json"
 
         if f_str and g_str:
-            rel = self._canonical_rel_scope(tenant_id=t_str, farm_id=f_str, plot_id=p_str, geometry_hash=g_str)
+            rel = self._canonical_rel_scope(
+                tenant_id=t_str, farm_id=f_str, plot_id=p_str, geometry_hash=g_str, namespace=ns_norm,
+            )
             v3_dir = self.root_dir / rel
             if (
                 (v3_dir / "ledger.sqlite3").is_file()
@@ -1088,8 +1388,13 @@ class ProspectiveForecastLedger:
                     farm_id=f_str,
                     plot_id=p_str,
                     geometry_hash=g_str,
+                    namespace=ns_norm,
                 )
-            if allow_legacy_readonly and self._legacy_matches_scope(leg_dir, farm_id=f_str, geometry_hash=g_str):
+            if (
+                allow_legacy_readonly
+                and ns_norm == "default"
+                and self._legacy_matches_scope(leg_dir, farm_id=f_str, geometry_hash=g_str)
+            ):
                 return _ResolvedScope(
                     scope_dir=leg_dir,
                     anchor_path=leg_anchor,
@@ -1098,6 +1403,7 @@ class ProspectiveForecastLedger:
                     farm_id=f_str,
                     plot_id=p_str,
                     geometry_hash=g_str,
+                    namespace="default",
                 )
             return _ResolvedScope(
                 scope_dir=v3_dir,
@@ -1107,17 +1413,14 @@ class ProspectiveForecastLedger:
                 farm_id=f_str,
                 plot_id=p_str,
                 geometry_hash=g_str,
-            )
-
-        if require_complete_scope:
-            raise ProspectiveLedgerError(
-                f"complete_4part_scope_required:tenant_id={t_str},farm_id={f_str},plot_id={p_str},geometry_hash={g_str}"
+                namespace=ns_norm,
             )
 
         t_dir = self.root_dir / collision_safe_scope_token("t", t_str)
         p_tok = collision_safe_scope_token("p", p_str)
         f_tok = collision_safe_scope_token("f", f_str) if f_str else None
         g_tok = collision_safe_scope_token("g", g_str) if g_str else None
+        ns_tok = collision_safe_scope_token("ns", ns_norm) if ns_norm != "default" else None
 
         matches: List[Path] = []
         if t_dir.is_dir():
@@ -1134,8 +1437,12 @@ class ProspectiveForecastLedger:
                         continue
                     if g_tok is not None and g_dir.name != g_tok:
                         continue
-                    if (g_dir / "ledger.sqlite3").is_file() or (g_dir / "issuances.jsonl").is_file():
-                        matches.append(g_dir)
+                    target_dir = (g_dir / ns_tok) if ns_tok is not None else g_dir
+                    if target_dir.is_dir() and (
+                        (target_dir / "ledger.sqlite3").is_file()
+                        or (target_dir / "issuances.jsonl").is_file()
+                    ):
+                        matches.append(target_dir)
 
         if len(matches) == 1:
             m = matches[0]
@@ -1148,13 +1455,18 @@ class ProspectiveForecastLedger:
                 farm_id=f_str,
                 plot_id=p_str,
                 geometry_hash=g_str,
+                namespace=ns_norm,
             )
         if len(matches) > 1:
             raise ProspectiveLedgerError(
-                f"ambiguous_ledger_scope_multiple_partitions:tenant_id={t_str},plot_id={p_str},partitions={len(matches)}"
+                f"ambiguous_ledger_scope_multiple_partitions:tenant_id={t_str},plot_id={p_str},namespace={ns_norm},partitions={len(matches)}"
             )
 
-        if allow_legacy_readonly and self._legacy_matches_scope(leg_dir, farm_id=f_str, geometry_hash=g_str):
+        if (
+            allow_legacy_readonly
+            and ns_norm == "default"
+            and self._legacy_matches_scope(leg_dir, farm_id=f_str, geometry_hash=g_str)
+        ):
             return _ResolvedScope(
                 scope_dir=leg_dir,
                 anchor_path=leg_anchor,
@@ -1163,6 +1475,7 @@ class ProspectiveForecastLedger:
                 farm_id=f_str,
                 plot_id=p_str,
                 geometry_hash=g_str,
+                namespace="default",
             )
 
         empty_rel = self._canonical_rel_scope(
@@ -1170,6 +1483,7 @@ class ProspectiveForecastLedger:
             farm_id=f_str or "__unscoped__",
             plot_id=p_str,
             geometry_hash=g_str or "__unscoped__",
+            namespace=ns_norm,
         )
         return _ResolvedScope(
             scope_dir=self.root_dir / empty_rel,
@@ -1179,6 +1493,7 @@ class ProspectiveForecastLedger:
             farm_id=f_str,
             plot_id=p_str,
             geometry_hash=g_str,
+            namespace=ns_norm,
         )
 
     def _scope_dir(
@@ -1188,9 +1503,10 @@ class ProspectiveForecastLedger:
         tenant_id: str,
         farm_id: Optional[str] = None,
         geometry_hash: Optional[str] = None,
+        namespace: str = "default",
     ) -> Path:
         return self._resolve_scope(
-            plot_id=plot_id, tenant_id=tenant_id, farm_id=farm_id, geometry_hash=geometry_hash,
+            plot_id=plot_id, tenant_id=tenant_id, farm_id=farm_id, geometry_hash=geometry_hash, namespace=namespace,
         ).scope_dir
 
     def _anchor_path(
@@ -1200,13 +1516,31 @@ class ProspectiveForecastLedger:
         tenant_id: str,
         farm_id: Optional[str] = None,
         geometry_hash: Optional[str] = None,
+        namespace: str = "default",
     ) -> Path:
         return self._resolve_scope(
-            plot_id=plot_id, tenant_id=tenant_id, farm_id=farm_id, geometry_hash=geometry_hash,
+            plot_id=plot_id, tenant_id=tenant_id, farm_id=farm_id, geometry_hash=geometry_hash, namespace=namespace,
         ).anchor_path
 
     def _anchor_receipts_path(self, scope: _ResolvedScope) -> Path:
         return scope.anchor_path.parent / "anchor_receipts.jsonl"
+
+    def _mirror_scope_dir(self, scope: _ResolvedScope) -> Optional[Path]:
+        if self.external_anchor_mirror_root is None:
+            return None
+        try:
+            rel = scope.scope_dir.relative_to(self.root_dir)
+        except ValueError:
+            return None
+        return self.external_anchor_mirror_root / rel
+
+    def _mirror_anchor_path(self, scope: _ResolvedScope) -> Optional[Path]:
+        base = self._mirror_scope_dir(scope)
+        return (base / "ledger_head_anchor.json") if base is not None else None
+
+    def _mirror_receipts_path(self, scope: _ResolvedScope) -> Optional[Path]:
+        base = self._mirror_scope_dir(scope)
+        return (base / "anchor_receipts.jsonl") if base is not None else None
 
     def _lock_path(self, scope: _ResolvedScope) -> Path:
         return scope.scope_dir / ".prospective_ledger.lock"
@@ -1222,12 +1556,14 @@ class ProspectiveForecastLedger:
         tenant_id: Optional[str] = None,
         farm_id: Optional[str] = None,
         geometry_hash: Optional[str] = None,
+        namespace: str = "default",
     ) -> Path:
         sc = scope or self._resolve_scope(
             plot_id=str(plot_id or ""),
             tenant_id=str(tenant_id or ""),
             farm_id=farm_id,
             geometry_hash=geometry_hash,
+            namespace=namespace,
         )
         return sc.scope_dir / ".pending_append.json"
 
@@ -1242,12 +1578,14 @@ class ProspectiveForecastLedger:
         tenant_id: Optional[str] = None,
         farm_id: Optional[str] = None,
         geometry_hash: Optional[str] = None,
+        namespace: str = "default",
     ) -> Path:
         sc = scope or self._resolve_scope(
             plot_id=str(plot_id or ""),
             tenant_id=str(tenant_id or ""),
             farm_id=farm_id,
             geometry_hash=geometry_hash,
+            namespace=namespace,
         )
         return sc.scope_dir / "issuances.jsonl"
 
@@ -1259,12 +1597,14 @@ class ProspectiveForecastLedger:
         tenant_id: Optional[str] = None,
         farm_id: Optional[str] = None,
         geometry_hash: Optional[str] = None,
+        namespace: str = "default",
     ) -> Path:
         sc = scope or self._resolve_scope(
             plot_id=str(plot_id or ""),
             tenant_id=str(tenant_id or ""),
             farm_id=farm_id,
             geometry_hash=geometry_hash,
+            namespace=namespace,
         )
         return sc.scope_dir / "scores.jsonl"
 
@@ -1356,19 +1696,78 @@ class ProspectiveForecastLedger:
                     return str(tier)
         return None
 
+    def _effective_verification_keyrings(
+        self,
+        *,
+        auth: Mapping[str, Any],
+        verification_public_keys: Optional[Mapping[str, Any]] = None,
+        verification_hmac_keys: Optional[Mapping[str, Any]] = None,
+    ) -> Tuple[Dict[str, Any], Dict[str, bytes]]:
+        pub_ring: Dict[str, Any] = dict(self.verification_public_keys)
+        hmac_ring: Dict[str, bytes] = dict(self.verification_hmac_keys)
+
+        file_pubs, file_hmacs = _build_verification_keyrings(
+            auth.get("verification_public_keys"),
+            auth.get("verification_hmac_keys"),
+        )
+        pub_ring.update(file_pubs)
+        hmac_ring.update(file_hmacs)
+
+        active_key_id = self._key_id_override or auth.get("key_id") or auth.get("anchor_key_id")
+        active_tier = str(auth.get("tier") or "")
+        active_verify_key = auth.get("verify_key")
+        if active_key_id:
+            kid_clean = str(active_key_id).strip()
+            if active_tier == "PROVISIONED_ED25519_ANCHOR" and active_verify_key is not None:
+                pub_ring.setdefault(kid_clean, active_verify_key)
+            elif active_tier in {"PROVISIONED_HMAC_ANCHOR_SECRET", "DEV_EPHEMERAL_ANCHOR_NONPROD"} and isinstance(
+                active_verify_key, (bytes, bytearray)
+            ):
+                hmac_ring.setdefault(kid_clean, bytes(active_verify_key))
+
+        call_pubs, call_hmacs = _build_verification_keyrings(
+            verification_public_keys,
+            verification_hmac_keys,
+        )
+        pub_ring.update(call_pubs)
+        hmac_ring.update(call_hmacs)
+        return pub_ring, hmac_ring
+
     def _verify_anchor_payload_signature(
         self,
         anchor: Mapping[str, Any],
         *,
         signing_tier: str,
         signing_body: Mapping[str, Any],
+        verification_public_keys: Optional[Mapping[str, Any]] = None,
+        verification_hmac_keys: Optional[Mapping[str, Any]] = None,
     ) -> None:
         canon_bytes = _canonical_json(signing_body).encode("utf-8")
+        auth = _resolve_anchor_authority(require_production_anchor=False)
+        pub_ring, hmac_ring = self._effective_verification_keyrings(
+            auth=auth,
+            verification_public_keys=verification_public_keys,
+            verification_hmac_keys=verification_hmac_keys,
+        )
+        claimed_key_id = str(anchor.get("key_id") or anchor.get("anchor_key_id") or "").strip() or None
+
         if signing_tier == "DEV_EPHEMERAL_ANCHOR_NONPROD":
             stored_hmac = anchor.get("hmac_sha256")
             if not stored_hmac:
                 raise IntegrityTamperError("External ledger anchor missing dev HMAC signature")
-            expected = hmac.new(_DEV_ANCHOR_SECRET.encode("utf-8"), canon_bytes, hashlib.sha256).hexdigest()
+            if claimed_key_id is not None:
+                if claimed_key_id in hmac_ring:
+                    verify_key = hmac_ring[claimed_key_id]
+                elif (
+                    auth.get("tier") == "DEV_EPHEMERAL_ANCHOR_NONPROD"
+                    and (self._key_id_override or auth.get("key_id") or auth.get("anchor_key_id")) == claimed_key_id
+                ):
+                    verify_key = _DEV_ANCHOR_SECRET.encode("utf-8")
+                else:
+                    raise IntegrityTamperError(f"External ledger anchor unknown key_id: {claimed_key_id}")
+            else:
+                verify_key = _DEV_ANCHOR_SECRET.encode("utf-8")
+            expected = hmac.new(verify_key, canon_bytes, hashlib.sha256).hexdigest()
             if not hmac.compare_digest(str(stored_hmac), expected):
                 raise IntegrityTamperError("External ledger anchor HMAC verification failed")
             return
@@ -1377,11 +1776,18 @@ class ProspectiveForecastLedger:
             stored_hmac = anchor.get("hmac_sha256")
             if not stored_hmac:
                 raise IntegrityTamperError("External ledger anchor missing provisioned HMAC signature")
-            auth = _resolve_anchor_authority(require_production_anchor=False)
-            verify_key = auth.get("verify_key")
-            if auth.get("tier") != "PROVISIONED_HMAC_ANCHOR_SECRET" or not isinstance(verify_key, (bytes, bytearray)):
-                raise IntegrityTamperError("External ledger anchor HMAC verification key missing or mismatched")
-            expected = hmac.new(bytes(verify_key), canon_bytes, hashlib.sha256).hexdigest()
+            verify_key_bytes: Optional[bytes] = None
+            if claimed_key_id is not None:
+                verify_key_bytes = hmac_ring.get(claimed_key_id)
+                if verify_key_bytes is None:
+                    raise IntegrityTamperError(f"External ledger anchor unknown HMAC key_id: {claimed_key_id}")
+            else:
+                raw_vk = auth.get("verify_key")
+                if auth.get("tier") == "PROVISIONED_HMAC_ANCHOR_SECRET" and isinstance(raw_vk, (bytes, bytearray)):
+                    verify_key_bytes = bytes(raw_vk)
+                else:
+                    raise IntegrityTamperError("External ledger anchor HMAC verification key missing or mismatched")
+            expected = hmac.new(verify_key_bytes, canon_bytes, hashlib.sha256).hexdigest()
             if not hmac.compare_digest(str(stored_hmac), expected):
                 raise IntegrityTamperError("External ledger anchor HMAC verification failed")
             return
@@ -1399,11 +1805,18 @@ class ProspectiveForecastLedger:
             except ValueError as exc:
                 raise IntegrityTamperError(f"External ledger anchor malformed Ed25519 signature: {exc}") from exc
 
-            auth = _resolve_anchor_authority(require_production_anchor=False)
-            verify_key = auth.get("verify_key")
-            if auth.get("tier") != "PROVISIONED_ED25519_ANCHOR" or verify_key is None:
-                raise IntegrityTamperError("External ledger anchor Ed25519 verification key missing or mismatched")
-            expected_pub_hex = verify_key.public_bytes(
+            verify_key_ed: Any = None
+            if claimed_key_id is not None:
+                verify_key_ed = pub_ring.get(claimed_key_id)
+                if verify_key_ed is None:
+                    raise IntegrityTamperError(f"External ledger anchor unknown Ed25519 key_id: {claimed_key_id}")
+            else:
+                if auth.get("tier") == "PROVISIONED_ED25519_ANCHOR" and auth.get("verify_key") is not None:
+                    verify_key_ed = auth.get("verify_key")
+                else:
+                    raise IntegrityTamperError("External ledger anchor Ed25519 verification key missing or mismatched")
+
+            expected_pub_hex = verify_key_ed.public_bytes(
                 encoding=serialization.Encoding.Raw,
                 format=serialization.PublicFormat.Raw,
             ).hex()
@@ -1411,7 +1824,7 @@ class ProspectiveForecastLedger:
             if stored_pub_hex and stored_pub_hex != expected_pub_hex:
                 raise IntegrityTamperError("External ledger anchor Ed25519 public key mismatch")
             try:
-                verify_key.verify(sig_bytes, canon_bytes)
+                verify_key_ed.verify(sig_bytes, canon_bytes)
             except InvalidSignature as exc:
                 raise IntegrityTamperError("External ledger anchor Ed25519 signature verification failed") from exc
             return
@@ -1443,12 +1856,53 @@ class ProspectiveForecastLedger:
             else current_tier
         )
 
+        receipts_path = self._anchor_receipts_path(scope)
+        receipts_path.parent.mkdir(parents=True, exist_ok=True)
+        existing_receipts = self._read_jsonl(receipts_path)
+        prev_receipt_sha = (
+            str(existing_receipts[-1].get("receipt_sha256") or self.GENESIS_HASH)
+            if existing_receipts
+            else self.GENESIS_HASH
+        )
+        if existing_receipts:
+            last_r = existing_receipts[-1]
+            prev_anchor_hash = str(last_r.get("anchor_hash") or "").strip()
+            if not prev_anchor_hash:
+                prev_anchor_doc = {
+                    k: v
+                    for k, v in last_r.items()
+                    if k not in ("receipt_seq", "prev_receipt_sha256", "receipt_sha256")
+                }
+                prev_anchor_hash = _sha256_payload(prev_anchor_doc)
+        else:
+            prev_anchor_hash = self.GENESIS_HASH
+        anchor_seq = len(existing_receipts) + 1
+
+        mirror_anchor_path = self._mirror_anchor_path(scope)
+        mirror_receipts_path = self._mirror_receipts_path(scope)
+        if mirror_receipts_path is not None and mirror_receipts_path.is_file():
+            mirror_existing = self._read_jsonl(mirror_receipts_path)
+            if len(mirror_existing) != len(existing_receipts) or (
+                existing_receipts
+                and str(mirror_existing[-1].get("receipt_sha256") or "") != prev_receipt_sha
+            ):
+                raise IntegrityTamperError(
+                    "External anchor mirror chain divergence detected prior to anchor write"
+                )
+
+        eff_key_id = self._key_id_override or auth.get("key_id") or auth.get("anchor_key_id")
+        eff_prev_key_id = self._previous_key_id_override or auth.get("previous_key_id")
+        eff_key_rotated_at = self._key_rotated_at_override or auth.get("key_rotated_at")
+
         body: Dict[str, Any] = {
             "anchor_schema_version": "asmae_prospective_anchor_v3",
             "plot_id": scope.plot_id,
             "tenant_id": scope.tenant_id,
             "farm_id": scope.farm_id,
             "geometry_hash": scope.geometry_hash,
+            "namespace": scope.namespace,
+            "anchor_seq": anchor_seq,
+            "prev_anchor_hash": prev_anchor_hash,
             "issuance_count": int(issuance_count),
             "issuance_head_sha256": issuance_head_sha256,
             "score_count": int(score_count),
@@ -1457,7 +1911,10 @@ class ProspectiveForecastLedger:
             "anchored_at_issuance_tier": anchored_at_issuance_tier,
             "anchor_authority_tier": effective_authority_tier,
             "anchor_signing_tier": current_tier,
-            "anchor_key_id": auth.get("anchor_key_id"),
+            "anchor_key_id": eff_key_id,
+            "key_id": eff_key_id,
+            "previous_key_id": eff_prev_key_id,
+            "key_rotated_at": eff_key_rotated_at,
             "signature_algorithm": auth.get("algorithm"),
         }
 
@@ -1470,7 +1927,7 @@ class ProspectiveForecastLedger:
             )
             body["ed25519_public_key_hex"] = pub_raw.hex()
             sig_bytes = signing_key.sign(_canonical_json(body).encode("utf-8"))
-            payload = {
+            signed_payload = {
                 **body,
                 "ed25519_signature": "ed25519:" + sig_bytes.hex(),
                 "hmac_sha256": None,
@@ -1481,59 +1938,58 @@ class ProspectiveForecastLedger:
                 _canonical_json(body).encode("utf-8"),
                 hashlib.sha256,
             ).hexdigest()
-            payload = {
+            signed_payload = {
                 **body,
                 "hmac_sha256": digest,
                 "ed25519_signature": None,
             }
 
-        _atomic_write_text(scope.anchor_path, json.dumps(payload, sort_keys=True, indent=2))
+        anchor_hash = _sha256_payload(signed_payload)
+        payload = {**signed_payload, "anchor_hash": anchor_hash}
 
-        receipts_path = self._anchor_receipts_path(scope)
-        receipts_path.parent.mkdir(parents=True, exist_ok=True)
-        existing_receipts = self._read_jsonl(receipts_path)
-        prev_receipt_sha = (
-            str(existing_receipts[-1].get("receipt_sha256") or self.GENESIS_HASH)
-            if existing_receipts
-            else self.GENESIS_HASH
-        )
+        anchor_json_text = json.dumps(payload, sort_keys=True, indent=2)
+        _atomic_write_text(scope.anchor_path, anchor_json_text)
+
         receipt_body = {
             **payload,
-            "receipt_seq": len(existing_receipts) + 1,
+            "receipt_seq": anchor_seq,
             "prev_receipt_sha256": prev_receipt_sha,
         }
         receipt_sha = _sha256_payload(receipt_body)
         receipt_row = {**receipt_body, "receipt_sha256": receipt_sha}
+        canon_receipt_line = _canonical_json(receipt_row) + "\n"
         with receipts_path.open("a", encoding="utf-8") as fh:
-            fh.write(_canonical_json(receipt_row) + "\n")
+            fh.write(canon_receipt_line)
             fh.flush()
             os.fsync(fh.fileno())
 
-    def _verify_external_anchor(
+        if mirror_anchor_path is not None and mirror_receipts_path is not None:
+            _atomic_write_text(mirror_anchor_path, anchor_json_text)
+            mirror_receipts_path.parent.mkdir(parents=True, exist_ok=True)
+            with mirror_receipts_path.open("a", encoding="utf-8") as mfh:
+                mfh.write(canon_receipt_line)
+                mfh.flush()
+                os.fsync(mfh.fileno())
+
+    def _verify_single_anchor_and_receipts(
         self,
         *,
-        scope: _ResolvedScope,
+        anchor_path: Path,
+        receipts_path: Path,
         issuance_count: int,
         issuance_head_sha256: Optional[str],
         score_count: int,
         score_head_sha256: Optional[str],
+        verification_public_keys: Optional[Mapping[str, Any]] = None,
+        verification_hmac_keys: Optional[Mapping[str, Any]] = None,
+        label: str = "primary",
     ) -> Dict[str, Any]:
-        if not scope.anchor_path.is_file():
-            return {
-                "external_anchor_present": False,
-                "anchor_verified": False,
-                "anchor_authority_tier": "UNANCHORED_LEGACY_OR_EMPTY",
-                "anchored_at_issuance_tier": "UNANCHORED_LEGACY_OR_EMPTY",
-                "anchor_signing_tier": None,
-                "anchor_key_id": None,
-                "anchor_receipt_count": 0,
-            }
         try:
-            anchor = json.loads(scope.anchor_path.read_text(encoding="utf-8"))
+            anchor = json.loads(anchor_path.read_text(encoding="utf-8"))
         except Exception as exc:
-            raise IntegrityTamperError(f"Corrupt external ledger anchor: {exc}") from exc
+            raise IntegrityTamperError(f"Corrupt {label} external ledger anchor: {exc}") from exc
         if not isinstance(anchor, dict):
-            raise IntegrityTamperError("External ledger anchor is not a JSON object")
+            raise IntegrityTamperError(f"{label.capitalize()} external ledger anchor is not a JSON object")
 
         is_v3_anchor = "anchor_signing_tier" in anchor
         if is_v3_anchor:
@@ -1547,8 +2003,13 @@ class ProspectiveForecastLedger:
                 raise IntegrityTamperError(
                     "External ledger anchor issuance tier tampered: DEV_EPHEMERAL_ANCHOR_NONPROD cannot be elevated"
                 )
+            if "anchor_hash" in anchor:
+                signed_payload = {k: v for k, v in anchor.items() if k != "anchor_hash"}
+                expected_anchor_hash = _sha256_payload(signed_payload)
+                if str(anchor.get("anchor_hash") or "") != expected_anchor_hash:
+                    raise IntegrityTamperError(f"{label.capitalize()} external ledger anchor anchor_hash tampered")
             signing_body = {
-                k: v for k, v in anchor.items() if k not in ("hmac_sha256", "ed25519_signature")
+                k: v for k, v in anchor.items() if k not in ("hmac_sha256", "ed25519_signature", "anchor_hash")
             }
         else:
             effective_authority_tier = str(anchor.get("anchor_authority_tier") or "DEV_EPHEMERAL_ANCHOR_NONPROD")
@@ -1564,6 +2025,8 @@ class ProspectiveForecastLedger:
             anchor,
             signing_tier=signing_tier,
             signing_body=signing_body,
+            verification_public_keys=verification_public_keys,
+            verification_hmac_keys=verification_hmac_keys,
         )
 
         if self.require_production_anchor and (
@@ -1580,46 +2043,111 @@ class ProspectiveForecastLedger:
             or anchor.get("score_head_sha256") != score_head_sha256
         ):
             raise IntegrityTamperError(
-                f"External ledger anchor mismatch: anchor=({anchor.get('issuance_count')}, {anchor.get('score_count')}) "
+                f"External ledger anchor mismatch ({label}): anchor=({anchor.get('issuance_count')}, {anchor.get('score_count')}) "
                 f"vs files=({issuance_count}, {score_count})"
             )
 
-        receipts_path = self._anchor_receipts_path(scope)
         receipt_count = 0
+        tail_receipt_sha: Optional[str] = None
+        verified_key_ids: List[str] = []
+        head_key_id = str(anchor.get("key_id") or anchor.get("anchor_key_id") or "").strip()
+        if head_key_id:
+            verified_key_ids.append(head_key_id)
+
+        requires_receipts_file = any(k in anchor for k in ("anchor_seq", "prev_anchor_hash", "anchor_hash"))
+        if requires_receipts_file and not receipts_path.is_file():
+            raise IntegrityTamperError(
+                f"External {label} anchor_receipts.jsonl missing while chained anchor exists"
+            )
+
         if receipts_path.is_file():
             receipt_rows = self._read_jsonl(receipts_path)
             receipt_count = len(receipt_rows)
             if not receipt_rows:
-                raise IntegrityTamperError("External anchor_receipts.jsonl is empty while anchor exists")
+                raise IntegrityTamperError(f"External {label} anchor_receipts.jsonl is empty while anchor exists")
             prev_r_sha = self.GENESIS_HASH
+            prev_a_hash = self.GENESIS_HASH
+            saw_anchor_chain = False
             first_iss_tier: Optional[str] = None
             for idx, r_row in enumerate(receipt_rows):
                 if int(r_row.get("receipt_seq", -1)) != idx + 1:
-                    raise IntegrityTamperError(f"Anchor receipt sequence mismatch at index {idx}")
+                    raise IntegrityTamperError(f"Anchor receipt sequence mismatch ({label}) at index {idx}")
                 if str(r_row.get("prev_receipt_sha256") or "") != prev_r_sha:
-                    raise IntegrityTamperError(f"Anchor receipt chain link mismatch at index {idx}")
+                    raise IntegrityTamperError(f"Anchor receipt chain link mismatch ({label}) at index {idx}")
                 r_body = {k: v for k, v in r_row.items() if k != "receipt_sha256"}
                 expected_r_sha = _sha256_payload(r_body)
                 if str(r_row.get("receipt_sha256") or "") != expected_r_sha:
-                    raise IntegrityTamperError(f"Anchor receipt hash tampered at index {idx}")
+                    raise IntegrityTamperError(f"Anchor receipt hash tampered ({label}) at index {idx}")
                 r_iss_tier = str(r_row.get("anchored_at_issuance_tier") or "")
                 if first_iss_tier is None:
                     first_iss_tier = r_iss_tier
                 elif r_iss_tier != first_iss_tier:
                     raise IntegrityTamperError(
-                        f"Anchor receipt issuance tier mutated at index {idx}: {first_iss_tier} -> {r_iss_tier}"
+                        f"Anchor receipt issuance tier mutated ({label}) at index {idx}: {first_iss_tier} -> {r_iss_tier}"
                     )
                 if first_iss_tier == "DEV_EPHEMERAL_ANCHOR_NONPROD" and (
                     str(r_row.get("anchor_authority_tier") or "") != "DEV_EPHEMERAL_ANCHOR_NONPROD"
                 ):
                     raise IntegrityTamperError(
-                        f"Anchor receipt authority tier elevated from DEV_EPHEMERAL_ANCHOR_NONPROD at index {idx}"
+                        f"Anchor receipt authority tier elevated from DEV_EPHEMERAL_ANCHOR_NONPROD ({label}) at index {idx}"
                     )
+
+                r_anchor_doc = {
+                    k: v
+                    for k, v in r_row.items()
+                    if k not in ("receipt_seq", "prev_receipt_sha256", "receipt_sha256")
+                }
+                if "prev_anchor_hash" in r_anchor_doc or "anchor_hash" in r_anchor_doc or saw_anchor_chain:
+                    saw_anchor_chain = True
+                    if "prev_anchor_hash" not in r_anchor_doc or "anchor_hash" not in r_anchor_doc:
+                        raise IntegrityTamperError(
+                            f"Anchor receipt missing prev_anchor_hash/anchor_hash chain fields ({label}) at index {idx}"
+                        )
+                    if str(r_anchor_doc.get("prev_anchor_hash") or "") != prev_a_hash:
+                        raise IntegrityTamperError(
+                            f"Anchor receipt prev_anchor_hash chain broken ({label}) at index {idx}"
+                        )
+                    r_signed = {k: v for k, v in r_anchor_doc.items() if k != "anchor_hash"}
+                    expected_a_hash = _sha256_payload(r_signed)
+                    if str(r_anchor_doc.get("anchor_hash") or "") != expected_a_hash:
+                        raise IntegrityTamperError(
+                            f"Anchor receipt anchor_hash tampered ({label}) at index {idx}"
+                        )
+                    cur_a_hash = expected_a_hash
+                else:
+                    cur_a_hash = _sha256_payload(r_anchor_doc)
+
+                r_signing_tier = str(
+                    r_anchor_doc.get("anchor_signing_tier")
+                    or r_anchor_doc.get("anchor_authority_tier")
+                    or "DEV_EPHEMERAL_ANCHOR_NONPROD"
+                ).strip()
+                r_signing_body = {
+                    k: v
+                    for k, v in r_anchor_doc.items()
+                    if k not in ("hmac_sha256", "ed25519_signature", "anchor_hash")
+                }
+                self._verify_anchor_payload_signature(
+                    r_anchor_doc,
+                    signing_tier=r_signing_tier,
+                    signing_body=r_signing_body,
+                    verification_public_keys=verification_public_keys,
+                    verification_hmac_keys=verification_hmac_keys,
+                )
+                r_kid = str(r_anchor_doc.get("key_id") or r_anchor_doc.get("anchor_key_id") or "").strip()
+                if r_kid and r_kid not in verified_key_ids:
+                    verified_key_ids.append(r_kid)
+
                 prev_r_sha = expected_r_sha
+                prev_a_hash = cur_a_hash
 
             if first_iss_tier and first_iss_tier != anchored_at_issuance_tier:
                 raise IntegrityTamperError(
-                    f"Anchor issuance tier mismatch vs anchor_receipts.jsonl: {anchored_at_issuance_tier} != {first_iss_tier}"
+                    f"Anchor issuance tier mismatch vs anchor_receipts.jsonl ({label}): {anchored_at_issuance_tier} != {first_iss_tier}"
+                )
+            if "anchor_seq" in anchor and int(anchor.get("anchor_seq") or 0) != receipt_count:
+                raise IntegrityTamperError(
+                    f"External anchor anchor_seq mismatch ({label}): {anchor.get('anchor_seq')} != {receipt_count}"
                 )
             head_r = receipt_rows[-1]
             if (
@@ -1629,18 +2157,220 @@ class ProspectiveForecastLedger:
                 or head_r.get("score_head_sha256") != score_head_sha256
                 or str(head_r.get("hmac_sha256") or "") != str(anchor.get("hmac_sha256") or "")
                 or str(head_r.get("ed25519_signature") or "") != str(anchor.get("ed25519_signature") or "")
+                or str(head_r.get("anchor_hash") or "") != str(anchor.get("anchor_hash") or "")
+                or str(head_r.get("prev_anchor_hash") or "") != str(anchor.get("prev_anchor_hash") or "")
+                or str(head_r.get("key_id") or head_r.get("anchor_key_id") or "")
+                != str(anchor.get("key_id") or anchor.get("anchor_key_id") or "")
             ):
-                raise IntegrityTamperError("External anchor head mismatch against anchor_receipts.jsonl tail")
+                raise IntegrityTamperError(f"External anchor head mismatch against anchor_receipts.jsonl tail ({label})")
+            tail_receipt_sha = prev_r_sha
+
+        anchor_hash_val = str(anchor.get("anchor_hash") or "").strip() or _sha256_payload(anchor)
+        return {
+            "anchor": anchor,
+            "anchor_authority_tier": effective_authority_tier,
+            "anchored_at_issuance_tier": anchored_at_issuance_tier,
+            "anchor_signing_tier": signing_tier,
+            "anchor_key_id": anchor.get("anchor_key_id") or anchor.get("key_id"),
+            "key_id": anchor.get("key_id") or anchor.get("anchor_key_id"),
+            "previous_key_id": anchor.get("previous_key_id"),
+            "key_rotated_at": anchor.get("key_rotated_at"),
+            "anchor_hash": anchor_hash_val,
+            "prev_anchor_hash": anchor.get("prev_anchor_hash"),
+            "anchor_receipt_count": receipt_count,
+            "tail_receipt_sha256": tail_receipt_sha,
+            "verified_key_ids": verified_key_ids,
+        }
+
+    def _verify_external_anchor(
+        self,
+        *,
+        scope: _ResolvedScope,
+        issuance_count: int,
+        issuance_head_sha256: Optional[str],
+        score_count: int,
+        score_head_sha256: Optional[str],
+        verification_public_keys: Optional[Mapping[str, Any]] = None,
+        verification_hmac_keys: Optional[Mapping[str, Any]] = None,
+        require_mirror: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        primary_receipts_path = self._anchor_receipts_path(scope)
+        mirror_anchor_path = self._mirror_anchor_path(scope)
+        mirror_receipts_path = self._mirror_receipts_path(scope)
+        eff_require_mirror = (
+            (self.external_anchor_mirror_root is not None)
+            if require_mirror is None
+            else bool(require_mirror)
+        )
+        if eff_require_mirror and mirror_anchor_path is None:
+            raise IntegrityTamperError("External anchor mirror root is not configured")
+
+        primary_exists = scope.anchor_path.is_file()
+        mirror_exists = bool(mirror_anchor_path is not None and mirror_anchor_path.is_file())
+        mirror_receipts_exists = bool(mirror_receipts_path is not None and mirror_receipts_path.is_file())
+
+        if not primary_exists:
+            if mirror_exists or mirror_receipts_exists:
+                raise IntegrityTamperError(
+                    "Primary external ledger anchor missing while external mirror exists"
+                )
+            if primary_receipts_path.is_file():
+                raise IntegrityTamperError(
+                    "Primary ledger_head_anchor.json missing while anchor_receipts.jsonl exists"
+                )
+            return {
+                "external_anchor_present": False,
+                "anchor_verified": False,
+                "external_mirror_configured": self.external_anchor_mirror_root is not None,
+                "external_mirror_verified": False,
+                "anchor_authority_tier": "UNANCHORED_LEGACY_OR_EMPTY",
+                "anchored_at_issuance_tier": "UNANCHORED_LEGACY_OR_EMPTY",
+                "anchor_signing_tier": None,
+                "anchor_key_id": None,
+                "key_id": None,
+                "previous_key_id": None,
+                "key_rotated_at": None,
+                "anchor_hash": None,
+                "prev_anchor_hash": None,
+                "anchor_receipt_count": 0,
+                "mirror_receipt_count": 0,
+                "verified_key_ids": [],
+            }
+
+        primary_res = self._verify_single_anchor_and_receipts(
+            anchor_path=scope.anchor_path,
+            receipts_path=primary_receipts_path,
+            issuance_count=issuance_count,
+            issuance_head_sha256=issuance_head_sha256,
+            score_count=score_count,
+            score_head_sha256=score_head_sha256,
+            verification_public_keys=verification_public_keys,
+            verification_hmac_keys=verification_hmac_keys,
+            label="primary",
+        )
+
+        mirror_verified = False
+        mirror_receipt_count = 0
+        check_mirror = mirror_exists or mirror_receipts_exists or (
+            eff_require_mirror and (not scope.is_legacy or bool(require_mirror))
+        )
+        if check_mirror:
+            assert mirror_anchor_path is not None and mirror_receipts_path is not None
+            if not mirror_anchor_path.is_file() or not mirror_receipts_path.is_file():
+                raise IntegrityTamperError(
+                    f"External anchor mirror missing anchor or receipts for scope: {mirror_anchor_path}"
+                )
+            mirror_res = self._verify_single_anchor_and_receipts(
+                anchor_path=mirror_anchor_path,
+                receipts_path=mirror_receipts_path,
+                issuance_count=issuance_count,
+                issuance_head_sha256=issuance_head_sha256,
+                score_count=score_count,
+                score_head_sha256=score_head_sha256,
+                verification_public_keys=verification_public_keys,
+                verification_hmac_keys=verification_hmac_keys,
+                label="mirror",
+            )
+            if int(primary_res["anchor_receipt_count"]) != int(mirror_res["anchor_receipt_count"]):
+                raise IntegrityTamperError(
+                    f"External anchor mirror receipt count mismatch (truncation/rollback): "
+                    f"primary={primary_res['anchor_receipt_count']} vs mirror={mirror_res['anchor_receipt_count']}"
+                )
+            if primary_res["anchor_hash"] != mirror_res["anchor_hash"]:
+                raise IntegrityTamperError("External anchor mirror head anchor_hash mismatch")
+            if primary_res["tail_receipt_sha256"] != mirror_res["tail_receipt_sha256"]:
+                raise IntegrityTamperError("External anchor mirror receipt chain tail mismatch")
+            mirror_verified = True
+            mirror_receipt_count = int(mirror_res["anchor_receipt_count"])
 
         return {
             "external_anchor_present": True,
             "anchor_verified": True,
-            "anchor_authority_tier": effective_authority_tier,
-            "anchored_at_issuance_tier": anchored_at_issuance_tier,
-            "anchor_signing_tier": signing_tier,
-            "anchor_key_id": anchor.get("anchor_key_id"),
-            "anchor_receipt_count": receipt_count,
+            "external_mirror_configured": self.external_anchor_mirror_root is not None,
+            "external_mirror_verified": mirror_verified,
+            "anchor_authority_tier": primary_res["anchor_authority_tier"],
+            "anchored_at_issuance_tier": primary_res["anchored_at_issuance_tier"],
+            "anchor_signing_tier": primary_res["anchor_signing_tier"],
+            "anchor_key_id": primary_res["anchor_key_id"],
+            "key_id": primary_res["key_id"],
+            "previous_key_id": primary_res["previous_key_id"],
+            "key_rotated_at": primary_res["key_rotated_at"],
+            "anchor_hash": primary_res["anchor_hash"],
+            "prev_anchor_hash": primary_res["prev_anchor_hash"],
+            "anchor_receipt_count": primary_res["anchor_receipt_count"],
+            "mirror_receipt_count": mirror_receipt_count,
+            "verified_key_ids": primary_res["verified_key_ids"],
         }
+
+    def verify_external_anchor_chain(
+        self,
+        *,
+        plot_id: str,
+        tenant_id: str,
+        farm_id: Optional[str] = None,
+        geometry_hash: Optional[str] = None,
+        namespace: str = "default",
+        verification_public_keys: Optional[Mapping[str, Any]] = None,
+        verification_hmac_keys: Optional[Mapping[str, Any]] = None,
+        require_mirror: Optional[bool] = None,
+        require_complete_scope: bool = False,
+        issuance_count: Optional[int] = None,
+        issuance_head_sha256: Optional[str] = None,
+        score_count: Optional[int] = None,
+        score_head_sha256: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Independently verify anchor signature, keyring, prev_anchor_hash receipt chain, and external mirror parity."""
+        scope = self._resolve_scope(
+            plot_id=plot_id,
+            tenant_id=tenant_id,
+            farm_id=farm_id,
+            geometry_hash=geometry_hash,
+            namespace=namespace,
+            require_complete_scope=bool(require_complete_scope),
+            allow_legacy_readonly=True,
+        )
+
+        def _run_verify() -> Dict[str, Any]:
+            if issuance_count is not None or score_count is not None:
+                eff_iss_n = int(issuance_count or 0)
+                eff_iss_head = issuance_head_sha256
+                eff_scr_n = int(score_count or 0)
+                eff_scr_head = score_head_sha256
+            else:
+                iss_file = self._issuance_path(scope)
+                scr_file = self._scores_path(scope)
+                iss_rows = self._read_jsonl(iss_file, wal_path=None)
+                scr_rows = self._read_jsonl(scr_file, wal_path=None)
+                if not scope.is_legacy:
+                    self._verify_sqlite_parity(scope=scope, iss_rows=iss_rows, scr_rows=scr_rows)
+                eff_iss_n = len(iss_rows)
+                eff_iss_head = str(iss_rows[-1].get("record_sha256") or "") if iss_rows else None
+                eff_scr_n = len(scr_rows)
+                eff_scr_head = str(scr_rows[-1].get("score_sha256") or "") if scr_rows else None
+
+            anchor_info = self._verify_external_anchor(
+                scope=scope,
+                issuance_count=eff_iss_n,
+                issuance_head_sha256=eff_iss_head,
+                score_count=eff_scr_n,
+                score_head_sha256=eff_scr_head,
+                verification_public_keys=verification_public_keys,
+                verification_hmac_keys=verification_hmac_keys,
+                require_mirror=require_mirror,
+            )
+            return {
+                "chain_valid": True,
+                "issuance_count": eff_iss_n,
+                "score_count": eff_scr_n,
+                "issuance_head_sha256": eff_iss_head,
+                "score_head_sha256": eff_scr_head,
+                **anchor_info,
+            }
+
+        if scope.is_legacy or not scope.scope_dir.exists():
+            return _run_verify()
+        with _LedgerProcessLock(self._lock_path(scope)):
+            return _run_verify()
 
     def _verify_sqlite_parity(
         self,
@@ -1842,6 +2572,7 @@ class ProspectiveForecastLedger:
         target_rec_hash = str(wal_meta.get("record_hash") or "")
         if (db_iss or db_scr) and target_rec_hash and target_rec_hash in {cur_iss_head, cur_scr_head}:
             need_anchor_refresh = False
+            mirror_synced = False
             if not scope.anchor_path.is_file():
                 if len(db_iss) + len(db_scr) == 1:
                     need_anchor_refresh = True
@@ -1857,25 +2588,79 @@ class ProspectiveForecastLedger:
                 except IntegrityTamperError:
                     prev_iss_head = str(db_iss[-2]["record_sha256"]) if len(db_iss) >= 2 else None
                     prev_scr_head = str(db_scr[-2]["score_sha256"]) if len(db_scr) >= 2 else None
-                    if target_rec_hash == cur_iss_head:
-                        self._verify_external_anchor(
-                            scope=scope,
-                            issuance_count=len(iss_rows) - 1,
-                            issuance_head_sha256=prev_iss_head,
-                            score_count=len(scr_rows),
-                            score_head_sha256=cur_scr_head,
-                        )
-                        need_anchor_refresh = True
-                    elif target_rec_hash == cur_scr_head:
-                        self._verify_external_anchor(
-                            scope=scope,
-                            issuance_count=len(iss_rows),
-                            issuance_head_sha256=cur_iss_head,
-                            score_count=len(scr_rows) - 1,
-                            score_head_sha256=prev_scr_head,
-                        )
-                        need_anchor_refresh = True
-            if need_anchor_refresh:
+                    mirror_anchor_path = self._mirror_anchor_path(scope)
+                    mirror_receipts_path = self._mirror_receipts_path(scope)
+                    primary_receipts_path = self._anchor_receipts_path(scope)
+                    if mirror_anchor_path is not None and mirror_receipts_path is not None:
+                        with contextlib.suppress(IntegrityTamperError):
+                            self._verify_single_anchor_and_receipts(
+                                anchor_path=scope.anchor_path,
+                                receipts_path=primary_receipts_path,
+                                issuance_count=len(iss_rows),
+                                issuance_head_sha256=cur_iss_head,
+                                score_count=len(scr_rows),
+                                score_head_sha256=cur_scr_head,
+                                label="primary",
+                            )
+                            primary_rows = self._read_jsonl(primary_receipts_path)
+                            if len(db_iss) + len(db_scr) == 1 and not mirror_anchor_path.is_file():
+                                _atomic_write_text(mirror_anchor_path, scope.anchor_path.read_text(encoding="utf-8"))
+                                if primary_rows:
+                                    mirror_receipts_path.parent.mkdir(parents=True, exist_ok=True)
+                                    with mirror_receipts_path.open("a", encoding="utf-8") as mfh:
+                                        mfh.write(_canonical_json(primary_rows[-1]) + "\n")
+                                        mfh.flush()
+                                        os.fsync(mfh.fileno())
+                                mirror_synced = True
+                            elif mirror_anchor_path.is_file() and mirror_receipts_path.is_file():
+                                prev_iss_n = len(iss_rows) - 1 if target_rec_hash == cur_iss_head else len(iss_rows)
+                                prev_iss_h = prev_iss_head if target_rec_hash == cur_iss_head else cur_iss_head
+                                prev_scr_n = len(scr_rows) - 1 if target_rec_hash == cur_scr_head else len(scr_rows)
+                                prev_scr_h = prev_scr_head if target_rec_hash == cur_scr_head else cur_scr_head
+                                self._verify_single_anchor_and_receipts(
+                                    anchor_path=mirror_anchor_path,
+                                    receipts_path=mirror_receipts_path,
+                                    issuance_count=prev_iss_n,
+                                    issuance_head_sha256=prev_iss_h,
+                                    score_count=prev_scr_n,
+                                    score_head_sha256=prev_scr_h,
+                                    label="mirror",
+                                )
+                                mirror_rows = self._read_jsonl(mirror_receipts_path)
+                                if len(primary_rows) == len(mirror_rows) + 1 and primary_rows[:-1] == mirror_rows:
+                                    _atomic_write_text(mirror_anchor_path, scope.anchor_path.read_text(encoding="utf-8"))
+                                    with mirror_receipts_path.open("a", encoding="utf-8") as mfh:
+                                        mfh.write(_canonical_json(primary_rows[-1]) + "\n")
+                                        mfh.flush()
+                                        os.fsync(mfh.fileno())
+                                    mirror_synced = True
+                    if not mirror_synced:
+                        if target_rec_hash == cur_iss_head:
+                            self._verify_external_anchor(
+                                scope=scope,
+                                issuance_count=len(iss_rows) - 1,
+                                issuance_head_sha256=prev_iss_head,
+                                score_count=len(scr_rows),
+                                score_head_sha256=cur_scr_head,
+                            )
+                            need_anchor_refresh = True
+                        elif target_rec_hash == cur_scr_head:
+                            self._verify_external_anchor(
+                                scope=scope,
+                                issuance_count=len(iss_rows),
+                                issuance_head_sha256=cur_iss_head,
+                                score_count=len(scr_rows) - 1,
+                                score_head_sha256=prev_scr_head,
+                            )
+                            need_anchor_refresh = True
+            if mirror_synced:
+                self._last_recovery_events.append({
+                    "scope_dir": str(scope.scope_dir),
+                    "recovered_at": datetime.now(timezone.utc).isoformat(),
+                    "action": "synced_interrupted_external_anchor_mirror",
+                    "record_hash": target_rec_hash,
+                })
+            elif need_anchor_refresh:
                 self._write_external_anchor(
                     scope=scope,
                     issuance_count=len(iss_rows),
@@ -2032,6 +2817,7 @@ class ProspectiveForecastLedger:
         tenant_id: str,
         farm_id: Optional[str] = None,
         geometry_hash: Optional[str] = None,
+        namespace: str = "default",
     ) -> Dict[str, Any]:
         """Verify SQLite parity, hash chains, and external anchor over stored issuances and scores."""
         scope = self._resolve_scope(
@@ -2039,6 +2825,7 @@ class ProspectiveForecastLedger:
             tenant_id=tenant_id,
             farm_id=farm_id,
             geometry_hash=geometry_hash,
+            namespace=namespace,
             allow_legacy_readonly=True,
         )
         if scope.is_legacy or not scope.scope_dir.exists():
@@ -2113,8 +2900,7 @@ class ProspectiveForecastLedger:
                 if dup is not None:
                     raise ImmutableIssuanceError(f"duplicate_forecast_id_immutable:{issuance.forecast_id}")
 
-                guard_ret = fencing_guard() if fencing_guard is not None else None
-                eff_gen = _resolve_fencing_generation(fencing_generation, fencing_guard, guard_ret)
+                eff_gen = _validate_ledger_fencing(scope, fencing_guard, fencing_generation)
                 self._enforce_and_advance_fencing_watermark_unlocked(
                     conn, scope=scope, fencing_generation=eff_gen, now_iso=now_iso,
                 )
@@ -2174,8 +2960,7 @@ class ProspectiveForecastLedger:
                     raise ImmutableScoreError(
                         f"forecast_already_scored_immutable:{receipt.forecast_id}:{receipt.channel}"
                     )
-                guard_ret = fencing_guard() if fencing_guard is not None else None
-                eff_gen = _resolve_fencing_generation(fencing_generation, fencing_guard, guard_ret)
+                eff_gen = _validate_ledger_fencing(scope, fencing_guard, fencing_generation)
                 self._enforce_and_advance_fencing_watermark_unlocked(
                     conn, scope=scope, fencing_generation=eff_gen,
                 )
@@ -2275,6 +3060,7 @@ class ProspectiveForecastLedger:
         tenant_id: str,
         farm_id: Optional[str],
         geometry_hash: str,
+        namespace: str = "default",
         issued_at: str,
         knowledge_cutoff_time: str,
         target_valid_time: str,
@@ -2317,6 +3103,7 @@ class ProspectiveForecastLedger:
             tenant_id=tenant_id,
             farm_id=farm_id,
             geometry_hash=geometry_hash,
+            namespace=namespace,
             require_complete_scope=True,
             allow_legacy_readonly=False,
         )
@@ -2482,8 +3269,7 @@ class ProspectiveForecastLedger:
                     canon = _canonical_json(issuance.to_dict())
 
                     # V42-P1-03 / V44-D: Commit-boundary fencing guard & generation watermark inside BEGIN IMMEDIATE prior to INSERT
-                    guard_ret = fencing_guard() if fencing_guard is not None else None
-                    eff_iss_gen = _resolve_fencing_generation(fencing_generation, fencing_guard, guard_ret)
+                    eff_iss_gen = _validate_ledger_fencing(scope, fencing_guard, fencing_generation)
                     self._enforce_and_advance_fencing_watermark_unlocked(
                         conn, scope=scope, fencing_generation=eff_iss_gen, now_iso=now_iso,
                     )
@@ -2726,8 +3512,7 @@ class ProspectiveForecastLedger:
                 iss_head_sha = str(iss_head_row["record_sha256"]) if iss_head_row is not None else None
 
                 # V43-P1-02 / V44-D: Commit-boundary fencing guard & generation watermark inside BEGIN IMMEDIATE prior to INSERT INTO scores
-                guard_ret = fencing_guard() if fencing_guard is not None else None
-                eff_fencing_gen = _resolve_fencing_generation(fencing_generation, fencing_guard, guard_ret)
+                eff_fencing_gen = _validate_ledger_fencing(scope, fencing_guard, fencing_generation)
 
                 scored_iso = (
                     _norm_utc_iso(scored_at, field_name="scored_at") if scored_at else datetime.now(timezone.utc)
@@ -2854,6 +3639,7 @@ class ProspectiveForecastLedger:
         scored_at: Optional[str] = None,
         farm_id: Optional[str] = None,
         geometry_hash: Optional[str] = None,
+        namespace: str = "default",
         fencing_guard: Optional[Callable[[], Any]] = None,
         fencing_generation: Optional[int] = None,
     ) -> ProspectiveScoreReceipt:
@@ -2867,6 +3653,7 @@ class ProspectiveForecastLedger:
             tenant_id=tenant_id,
             farm_id=farm_id,
             geometry_hash=geometry_hash,
+            namespace=namespace,
             allow_legacy_readonly=False,
         )
         with _LedgerProcessLock(self._lock_path(scope)):
@@ -3170,6 +3957,54 @@ class ProspectiveForecastLedger:
             "spatial_pearson_r": pearson_r,
         }
 
+    @staticmethod
+    def _select_scoped_worldline_observations(
+        worldline: CanonicalWorldlineService,
+        *,
+        plot_id: str,
+        cutoff_iso: str,
+        tenant_id: str,
+        namespace: str,
+        farm_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        base_kwargs: Dict[str, Any] = {
+            "plot_id": plot_id,
+            "event_type": "OBSERVATION_QUALIFIED",
+            "valid_time_T": cutoff_iso,
+            "knowledge_cutoff_K": cutoff_iso,
+            "tenant_id": tenant_id,
+            "namespace": namespace,
+            "fail_on_corrupt": True,
+        }
+        clean_farm = str(farm_id or "").strip() or None
+        accepts_farm = False
+        try:
+            sig = inspect.signature(worldline.select_eligible_events)
+            params = sig.parameters
+            accepts_farm = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()) or ("farm_id" in params)
+        except (TypeError, ValueError):
+            accepts_farm = False
+
+        if not accepts_farm or clean_farm is None:
+            return list(worldline.select_eligible_events(**base_kwargs))
+
+        scoped_events = list(worldline.select_eligible_events(**base_kwargs, farm_id=clean_farm))
+        if _normalize_ledger_namespace(namespace) != "default":
+            return scoped_events
+
+        unscoped_events = list(worldline.select_eligible_events(**base_kwargs, farm_id=None))
+        if not unscoped_events:
+            return scoped_events
+        seen_ids = {str(ev.get("event_id") or "") for ev in scoped_events if ev.get("event_id")}
+        merged = list(scoped_events)
+        for ev in unscoped_events:
+            eid = str(ev.get("event_id") or "")
+            if not eid or eid not in seen_ids:
+                merged.append(ev)
+                if eid:
+                    seen_ids.add(eid)
+        return merged
+
     def score_against_worldline(
         self,
         *,
@@ -3193,14 +4028,13 @@ class ProspectiveForecastLedger:
         """Score a pending prospective forecast strictly from a verified canonical worldline observation."""
         ch_key = str(channel or "").strip()
         cutoff_iso = str(as_of_time or datetime.now(timezone.utc).isoformat())
-        events = worldline.select_eligible_events(
+        events = self._select_scoped_worldline_observations(
+            worldline,
             plot_id=plot_id,
-            event_type="OBSERVATION_QUALIFIED",
-            valid_time_T=cutoff_iso,
-            knowledge_cutoff_K=cutoff_iso,
+            cutoff_iso=cutoff_iso,
             tenant_id=tenant_id,
             namespace=namespace,
-            fail_on_corrupt=True,
+            farm_id=farm_id,
         )
 
         scope = self._resolve_scope(
@@ -3208,6 +4042,7 @@ class ProspectiveForecastLedger:
             tenant_id=tenant_id,
             farm_id=farm_id,
             geometry_hash=geometry_hash,
+            namespace=namespace,
             allow_legacy_readonly=False,
         )
         with _LedgerProcessLock(self._lock_path(scope)):
@@ -3358,14 +4193,13 @@ class ProspectiveForecastLedger:
         """Idempotently match and score all eligible pending forecasts against verified worldline observations."""
         as_of_dt = _norm_utc_iso(as_of_time, field_name="as_of_time") if as_of_time else datetime.now(timezone.utc)
         cutoff_iso = as_of_dt.isoformat()
-        events = worldline.select_eligible_events(
+        events = self._select_scoped_worldline_observations(
+            worldline,
             plot_id=plot_id,
-            event_type="OBSERVATION_QUALIFIED",
-            valid_time_T=cutoff_iso,
-            knowledge_cutoff_K=cutoff_iso,
+            cutoff_iso=cutoff_iso,
             tenant_id=tenant_id,
             namespace=namespace,
-            fail_on_corrupt=True,
+            farm_id=farm_id,
         )
 
         scored_now: List[Dict[str, Any]] = []
@@ -3378,8 +4212,11 @@ class ProspectiveForecastLedger:
             tenant_id=tenant_id,
             farm_id=farm_id,
             geometry_hash=geometry_hash,
+            namespace=namespace,
             allow_legacy_readonly=True,
         )
+        if fencing_guard is not None or fencing_generation is not None:
+            _validate_ledger_fencing(scope, fencing_guard, fencing_generation)
 
         if scope.is_legacy:
             # Read-only legacy inspection: never rewrite or backfill pre-V3 issuances.
@@ -3404,6 +4241,7 @@ class ProspectiveForecastLedger:
                 tenant_id=tenant_id,
                 farm_id=farm_id,
                 geometry_hash=geometry_hash,
+                namespace=namespace,
                 as_of_time=cutoff_iso,
             )
             return {
@@ -3549,36 +4387,44 @@ class ProspectiveForecastLedger:
                 }
                 db_path = self._sqlite_path(scope)
                 if db_path.is_file():
+                    should_write_state = True
                     with contextlib.closing(_open_sqlite(db_path)) as conn:
                         _ensure_sqlite_schema(conn)
                         conn.execute("BEGIN IMMEDIATE;")
                         try:
-                            guard_ret = fencing_guard() if fencing_guard is not None else None
-                            eff_rec_gen = _resolve_fencing_generation(
-                                fencing_generation, fencing_guard, guard_ret
-                            )
-                            self._enforce_and_advance_fencing_watermark_unlocked(
-                                conn, scope=scope, fencing_generation=eff_rec_gen, now_iso=cutoff_iso,
-                            )
-                            if eff_rec_gen is not None:
-                                state_obj["fencing_generation"] = eff_rec_gen
-                            conn.execute(
-                                "INSERT OR REPLACE INTO reconciliation_state (id, reconciled_at, state_json) VALUES (1, ?, ?)",
-                                (cutoff_iso, _canonical_json(state_obj)),
-                            )
-                            conn.commit()
+                            eff_rec_gen = _validate_ledger_fencing(scope, fencing_guard, fencing_generation)
+                            if eff_rec_gen is None and not scored_now:
+                                scope_key = self._watermark_scope_key(scope)
+                                wm_row = conn.execute(
+                                    "SELECT min_generation FROM scope_fencing_watermarks WHERE scope_key = ? LIMIT 1",
+                                    (scope_key,),
+                                ).fetchone()
+                                if wm_row is not None and int(wm_row["min_generation"] or 0) > 0:
+                                    # Unfenced 0-score reconcile must not overwrite a fenced scope's state.
+                                    should_write_state = False
+                            if should_write_state:
+                                self._enforce_and_advance_fencing_watermark_unlocked(
+                                    conn, scope=scope, fencing_generation=eff_rec_gen, now_iso=cutoff_iso,
+                                )
+                                if eff_rec_gen is not None:
+                                    state_obj["fencing_generation"] = eff_rec_gen
+                                conn.execute(
+                                    "INSERT OR REPLACE INTO reconciliation_state (id, reconciled_at, state_json) VALUES (1, ?, ?)",
+                                    (cutoff_iso, _canonical_json(state_obj)),
+                                )
+                                conn.commit()
+                            else:
+                                conn.rollback()
                         except BaseException:
                             conn.rollback()
                             raise
-                    _atomic_write_text(
-                        self._reconciliation_state_path(scope),
-                        json.dumps(state_obj, sort_keys=True, indent=2),
-                    )
+                    if should_write_state:
+                        _atomic_write_text(
+                            self._reconciliation_state_path(scope),
+                            json.dumps(state_obj, sort_keys=True, indent=2),
+                        )
                 else:
-                    guard_ret = fencing_guard() if fencing_guard is not None else None
-                    eff_rec_gen = _resolve_fencing_generation(
-                        fencing_generation, fencing_guard, guard_ret
-                    )
+                    eff_rec_gen = _validate_ledger_fencing(scope, fencing_guard, fencing_generation)
                     if eff_rec_gen is not None:
                         state_obj["fencing_generation"] = eff_rec_gen
                     _atomic_write_text(
@@ -3590,10 +4436,7 @@ class ProspectiveForecastLedger:
                     _ensure_sqlite_schema(conn)
                     conn.execute("BEGIN IMMEDIATE;")
                     try:
-                        guard_ret = fencing_guard() if fencing_guard is not None else None
-                        eff_rec_gen = _resolve_fencing_generation(
-                            fencing_generation, fencing_guard, guard_ret
-                        )
+                        eff_rec_gen = _validate_ledger_fencing(scope, fencing_guard, fencing_generation)
                         self._enforce_and_advance_fencing_watermark_unlocked(
                             conn, scope=scope, fencing_generation=eff_rec_gen, now_iso=cutoff_iso,
                         )
@@ -3607,6 +4450,7 @@ class ProspectiveForecastLedger:
             tenant_id=tenant_id,
             farm_id=farm_id,
             geometry_hash=geometry_hash,
+            namespace=namespace,
             as_of_time=cutoff_iso,
         )
         return {
@@ -3626,6 +4470,7 @@ class ProspectiveForecastLedger:
         tenant_id: str,
         farm_id: Optional[str] = None,
         geometry_hash: Optional[str] = None,
+        namespace: str = "default",
         as_of_time: Optional[str] = None,
         valid_time_T: Optional[str] = None,
         knowledge_cutoff_K: Optional[str] = None,
@@ -3665,6 +4510,7 @@ class ProspectiveForecastLedger:
             tenant_id=tenant_id,
             farm_id=farm_id,
             geometry_hash=geometry_hash,
+            namespace=namespace,
             allow_legacy_readonly=True,
         )
         if scope.is_legacy or not scope.scope_dir.exists():
@@ -3864,10 +4710,17 @@ class ProspectiveForecastLedger:
             "sqlite_verified": bool(chain_info.get("sqlite_verified")),
             "external_anchor_present": bool(chain_info.get("external_anchor_present")),
             "anchor_verified": bool(chain_info.get("anchor_verified")),
+            "external_mirror_configured": bool(chain_info.get("external_mirror_configured")),
+            "external_mirror_verified": bool(chain_info.get("external_mirror_verified")),
             "anchor_authority_tier": chain_info.get("anchor_authority_tier"),
             "anchored_at_issuance_tier": chain_info.get("anchored_at_issuance_tier"),
             "anchor_signing_tier": chain_info.get("anchor_signing_tier"),
             "anchor_key_id": chain_info.get("anchor_key_id"),
+            "key_id": chain_info.get("key_id"),
+            "previous_key_id": chain_info.get("previous_key_id"),
+            "key_rotated_at": chain_info.get("key_rotated_at"),
+            "anchor_hash": chain_info.get("anchor_hash"),
+            "prev_anchor_hash": chain_info.get("prev_anchor_hash"),
             "anchor_receipt_count": int(chain_info.get("anchor_receipt_count") or 0),
             "issuance_count": len(issuances),
             "pending_issuance_count": len(pending),
@@ -3895,6 +4748,7 @@ class ProspectiveForecastLedger:
         tenant_id: str,
         farm_id: Optional[str] = None,
         geometry_hash: Optional[str] = None,
+        namespace: str = "default",
         as_of_time: Optional[str] = None,
         valid_time_T: Optional[str] = None,
         knowledge_cutoff_K: Optional[str] = None,
@@ -3933,6 +4787,7 @@ class ProspectiveForecastLedger:
             tenant_id=tenant_id,
             farm_id=farm_id,
             geometry_hash=geometry_hash,
+            namespace=namespace,
             allow_legacy_readonly=True,
         )
         if scope.is_legacy or not scope.scope_dir.exists():
@@ -4302,6 +5157,7 @@ def summarize_cohort_prospective_ledger(
         tid = str(sc.get("tenant_id") or "default_tenant")
         fid = sc.get("farm_id")
         ghash = sc.get("geometry_hash")
+        ns_val = str(sc.get("namespace") or "default")
         if not pid:
             continue
         s = ledger.summarize(
@@ -4309,6 +5165,7 @@ def summarize_cohort_prospective_ledger(
             tenant_id=tid,
             farm_id=str(fid) if fid else None,
             geometry_hash=str(ghash) if ghash else None,
+            namespace=ns_val,
             as_of_time=as_of_time,
             valid_time_T=valid_time_T,
             knowledge_cutoff_K=knowledge_cutoff_K,
@@ -4330,6 +5187,7 @@ def summarize_cohort_prospective_ledger(
             tenant_id=tid,
             farm_id=str(fid) if fid else None,
             geometry_hash=str(ghash) if ghash else None,
+            namespace=ns_val,
             allow_legacy_readonly=True,
         )
         if scope.is_legacy or not scope.scope_dir.exists():

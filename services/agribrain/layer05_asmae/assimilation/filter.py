@@ -375,6 +375,7 @@ def run_enkf(
                 ensemble, scene, op, rng, node_ids=node_ids,
             )
             update_mode = "proxy_mean_level"
+            has_enkf_proxy_fallback = True
 
         # Unsupported or failed *individual* features are fail-closed and
         # remain in the evidence ledger, but they are not a proxy fallback.
@@ -419,11 +420,14 @@ def run_enkf(
         update_counts[update_mode] += 1
 
         # Record timeline
+        step_proxy_fallback = (not has_real_ht) or (update_mode in ("proxy_mean_level", "ht_update_excluded"))
         snapshot = compute_ensemble_statistics(ensemble, node_ids)
         snapshot['elapsed_days_since_previous_scene'] = round(delta_days, 6)
         snapshot['forecast_segments'] = forecast_segments
         snapshot["scene_id"] = getattr(scene, "scene_id", f"scene_{t}")
         snapshot["update_mode"] = update_mode
+        snapshot["proxy_fallback_used"] = step_proxy_fallback
+        snapshot["spatial_operator_degraded"] = step_proxy_fallback
         state_timeline.append(snapshot)
 
         # Add to overall update reports
@@ -431,14 +435,18 @@ def run_enkf(
         source_reality = str(getattr(scene_runtime, "source_reality", "unknown") or "unknown")
         real_provider_product = bool(getattr(scene_runtime, "real_provider_product", False))
         for rep in scene_reports:
+            rep_proxy = step_proxy_fallback or ("proxy" in str(rep.get("mode", "")))
             rep["scene_id"] = snapshot["scene_id"]
             rep["timestamp"] = str(getattr(scene, "acquisition_time", None) or getattr(getattr(scene, "runtime", None), "acquisition_time", ""))
             rep["source_reality"] = source_reality
             rep["real_provider_product"] = real_provider_product
+            rep["proxy_fallback_used"] = rep_proxy
+            rep["spatial_operator_degraded"] = rep_proxy
             rep["production_observation"] = bool(
                 rep.get("update_applied") is True
                 and rep.get("evidence_kind") == "direct_observation"
                 and real_provider_product
+                and not rep_proxy
                 and source_reality in {"real_raster", "real_provider_raster", "provider_observation"}
             )
             update_reports.append(rep)
@@ -454,6 +462,8 @@ def run_enkf(
     else:
         enkf_mode = "proxy_mean_level"
 
+    proxy_fallback_used = has_enkf_proxy_fallback or (enkf_mode == "proxy_mean_level")
+    spatial_operator_degraded = proxy_fallback_used or (enkf_mode != "ht_per_pixel")
     full_enkf_credit_allowed = (enkf_mode == "ht_per_pixel") and not has_enkf_proxy_fallback
 
     result = {
@@ -468,6 +478,8 @@ def run_enkf(
         "memory_blend_weight": memory_blend_weight,
         "enkf_update_mode_counts": update_counts,
         "has_enkf_proxy_fallback": has_enkf_proxy_fallback,
+        "proxy_fallback_used": proxy_fallback_used,
+        "spatial_operator_degraded": spatial_operator_degraded,
         "full_enkf_credit_allowed": full_enkf_credit_allowed,
         "update_report": update_reports,
         "graph_regularization_report": graph_regularization_reports,
@@ -957,7 +969,7 @@ def _forecast_step_array(
     theta_fc_val = field_capacity or 0.35
     theta_wp_val = wilting_point or 0.12
     theta_sat_val = number(soil_context, ("saturation", "theta_sat")) or (theta_fc_val + 0.10)
-    theta_sat_val = min(1.0, max(theta_fc_val + 0.02, theta_sat_val))
+    theta_sat_val = min(0.65, max(theta_fc_val + 0.02, theta_sat_val))
 
     # Volumetric water content increments
     delta_theta_rain = (effective_rain * delta_days) / root_depth_mm
@@ -1037,8 +1049,8 @@ def _forecast_step_array(
                 + rzw_nudge
                 + _centered_normal(generator, 0.01 * missing_driver_scale * sqrt_delta_days, member_shape)
             )
-            # Clip to physical soil bounds [theta_wp * 0.5, theta_sat]
-            updated = np.clip(updated, max(0.01, theta_wp_val * 0.5), theta_sat_val)
+            # Clip to physical soil bounds [theta_wp * 0.5, min(theta_sat, STATE_BOUNDS[root_zone_water][1])]
+            updated = np.clip(updated, max(lo, max(0.01, theta_wp_val * 0.5)), min(hi, theta_sat_val))
         elif name == "canopy_water":
             rzw_cur = values[:, :, IDX_ROOT_ZONE_WATER]
             vigor_cur = values[:, :, IDX_VIGOR]
@@ -1248,246 +1260,6 @@ def _state_mean_summary(
         state_name = STATE_NAMES[state_index] if state_index < len(STATE_NAMES) else f"state_{state_index}"
         result[state_name] = float(np.mean(values[:, :, state_index]))
     return result
-
-
-def _legacy_order_dependent_update_step_ht(
-    ensemble: Dict[str, List[List[float]]],
-    scene: Any,
-    operator: Any,
-    rng: random.Random,
-) -> Tuple[Dict[str, List[List[float]]], List[Dict[str, Any]]]:
-    """V79B: Hₜ-aware EnKF update with real per-pixel observations.
-
-    Uses per-pixel observation vectors (not scalar means):
-      y_obs = real pixel observation vector from scene bands
-      y_pred = H_t @ h(X_f) (projected ensemble predictions)
-      Update via ensemble-space inversion (no dense NxN covariance)
-    """
-    from ..observation.s2_forward_model import predict_observation
-    from ..observation.s1_sar_model import predict_sar_observation
-    from ..observation.observation_noise import compute_observation_noise
-    from ..observation.index_state_mapping import (
-        INDEX_STATE_REGISTRY, validate_forbidden_state_update,
-    )
-    from ..observation.pixel_extraction import extract_pixel_observations
-
-    # V79B: Extract per-pixel observations
-    pixel_obs = extract_pixel_observations(scene)
-    if not pixel_obs:
-        return ensemble, []
-
-    h_matrix = operator.H_matrix
-    node_ids = list(ensemble.keys())
-    n_nodes = len(node_ids)
-    reports = []
-
-    for obs_name, pix_obs in pixel_obs.items():
-        mapping = INDEX_STATE_REGISTRY.get(obs_name)
-        if mapping is None:
-            continue
-        target_indices = [
-            state_index for state_index in mapping.target_state_indices
-            if 0 <= state_index < len(STATE_NAMES)
-            and not validate_forbidden_state_update(obs_name, state_index)
-        ]
-        target_states = [STATE_NAMES[state_index] for state_index in target_indices]
-
-        sigma_obs = compute_observation_noise(
-            obs_name,
-            crop_stage=str(getattr(scene, "crop_stage", "") or ""),
-            cloud_fraction=float(getattr(scene, "cloud_fraction", 0.0) or 0.0),
-            valid_support_fraction=float(getattr(scene, "valid_fraction", 1.0) or 0.0),
-            registration_uncertainty_m=float(getattr(scene, "registration_uncertainty_m", 0.0) or 0.0),
-            temporal_aggregation_days=float(getattr(scene, "temporal_aggregation_days", 1.0) or 1.0),
-        )
-        r_var = sigma_obs * sigma_obs
-
-        n_ens = len(next(iter(ensemble.values()), []))
-        if n_ens == 0:
-            continue
-
-        # Compute predicted obs per member per microzone
-        h_pred = []
-        for nid in node_ids:
-            members = ensemble[nid]
-            preds = []
-            for member in members:
-                if mapping.sensor == "S1":
-                    pred = predict_sar_observation(obs_name, member)
-                else:
-                    pred = predict_observation(obs_name, member)
-                if pred is None:
-                    preds = []
-                    break
-                preds.append(pred)
-            if not preds:
-                break
-            h_pred.append(preds)
-
-        if len(h_pred) != len(node_ids):
-            reports.append({
-                "obs_name": obs_name,
-                "sensor": mapping.sensor,
-                "mode": "excluded_missing_forward_model",
-                "update_applied": False,
-                "target_states": target_states,
-                "failure_reason": "missing_forward_model",
-            })
-            continue
-
-        try:
-            import numpy as np
-            h_pred_array = np.array(h_pred)  # (n_nodes, n_ens)
-
-            if hasattr(h_matrix, 'shape') and h_matrix.shape[1] == n_nodes:
-                # Project: (n_pixels, n_nodes) @ (n_nodes, n_ens) = (n_pixels, n_ens)
-                y_pred_pixel = h_matrix @ h_pred_array  # (n_pixels, n_ens)
-
-                n_pixels_ht = y_pred_pixel.shape[0]
-
-                # V79B: Use real per-pixel observation vector
-                if pix_obs.is_per_pixel and pix_obs.n_pixels == n_pixels_ht:
-                    y_obs_pixel = np.array(pix_obs.values[:n_pixels_ht])
-                    valid_mask = np.array(pix_obs.valid_mask[:n_pixels_ht])
-                elif pix_obs.is_per_pixel and pix_obs.n_pixels > 1:
-                    # Resample pixel obs to match Hₜ pixel count
-                    import math
-                    stride = max(1, pix_obs.n_pixels // n_pixels_ht)
-                    y_obs_pixel = np.array(pix_obs.values[::stride][:n_pixels_ht])
-                    valid_mask = np.array(pix_obs.valid_mask[::stride][:n_pixels_ht])
-                    # Pad if short
-                    if len(y_obs_pixel) < n_pixels_ht:
-                        pad = n_pixels_ht - len(y_obs_pixel)
-                        y_obs_pixel = np.concatenate([y_obs_pixel, np.full(pad, pix_obs.mean)])
-                        valid_mask = np.concatenate([valid_mask, np.zeros(pad, dtype=bool)])
-                else:
-                    # Scalar fallback — not true per-pixel
-                    y_obs_pixel = np.full(n_pixels_ht, pix_obs.mean)
-                    valid_mask = np.ones(n_pixels_ht, dtype=bool)
-
-                # Apply valid mask
-                valid_idx = np.where(valid_mask)[0]
-                if len(valid_idx) == 0:
-                    reports.append({
-                        "obs_name": obs_name,
-                        "sensor": mapping.sensor,
-                        "mode": "excluded_no_valid_pixels",
-                        "update_applied": False,
-                        "target_states": target_states,
-                        "failure_reason": "no_valid_pixels",
-                    })
-                    continue
-
-                y_obs_valid = y_obs_pixel[valid_idx]
-                y_pred_valid = y_pred_pixel[valid_idx]  # (n_valid, n_ens)
-
-                # Ensemble mean of predicted pixel obs
-                y_pred_mean = np.mean(y_pred_valid, axis=1)  # (n_valid,)
-
-                # Innovation in pixel space
-                innovation_pixel = y_obs_valid - y_pred_mean  # (n_valid,)
-
-                # Anomalies in observation space
-                Y_anomaly = y_pred_valid - y_pred_mean[:, None]  # (n_valid, n_ens)
-
-                # Ensemble-space covariance:
-                # C = Y^T Y / (N-1) + R*I  (n_ens x n_ens)
-                C = Y_anomaly.T @ Y_anomaly / max(n_ens - 1, 1)
-                C += r_var * np.eye(n_ens)
-
-                try:
-                    C_inv = np.linalg.inv(C)
-                except np.linalg.LinAlgError:
-                    reports.append({
-                        "obs_name": obs_name,
-                        "sensor": mapping.sensor,
-                        "mode": "excluded_singular_observation_covariance",
-                        "update_applied": False,
-                        "target_states": target_states,
-                        "failure_reason": "singular_observation_covariance",
-                    })
-                    continue
-
-                # Innovation projected into ensemble space
-                innov_ens = Y_anomaly.T @ innovation_pixel / max(n_ens - 1, 1)
-
-                # Update coefficients
-                alpha = C_inv @ innov_ens  # (n_ens,)
-                prior_variance = _state_variance_summary(ensemble, target_indices)
-
-                # Update each microzone's ensemble
-                for ni, nid in enumerate(node_ids):
-                    members = ensemble[nid]
-                    state_mean = [sum(m[s] for m in members) / n_ens for s in range(N_STATES)]
-
-                    for j, member in enumerate(members):
-                        for s_idx in range(N_STATES):
-                            if validate_forbidden_state_update(obs_name, s_idx):
-                                continue
-                            if s_idx not in mapping.target_state_indices:
-                                continue
-
-                            update = 0.0
-                            for k in range(n_ens):
-                                other_anomaly = members[k][s_idx] - state_mean[s_idx]
-                                update += alpha[k] * other_anomaly
-                            update /= max(n_ens - 1, 1)
-
-                            member[s_idx] += update + rng.gauss(0, sigma_obs * 0.1)
-
-                posterior_variance = _state_variance_summary(ensemble, target_indices)
-                information_gain = {
-                    state: max(0.0, prior - posterior_variance.get(state, prior))
-                    for state, prior in prior_variance.items()
-                }
-                information_gain_fraction = {
-                    state: (gain / prior if prior > 1e-12 else 0.0)
-                    for state, gain in information_gain.items()
-                    for prior in [prior_variance[state]]
-                }
-
-                reports.append({
-                    "obs_name": obs_name,
-                    "sensor": mapping.sensor,
-                    "obs_mean": float(pix_obs.mean),
-                    "pred_mean": float(np.mean(y_pred_valid)) if len(valid_idx) > 0 else float(pix_obs.mean),
-                    "innovation_mean": float(np.mean(innovation_pixel)) if len(valid_idx) > 0 else 0.0,
-                    "n_pixels": int(len(valid_idx)),
-                    "sigma_obs": float(sigma_obs),
-                    "mode": "ht_per_pixel" if pix_obs.is_per_pixel else "ht_geometry_with_mean_observation",
-                    "update_applied": True,
-                    "target_states": target_states,
-                    "evidence_kind": "direct_observation" if pix_obs.is_per_pixel else "indirect_observation",
-                    "prior_variance": prior_variance,
-                    "posterior_variance": posterior_variance,
-                    "information_gain": information_gain,
-                    "information_gain_fraction": information_gain_fraction,
-                    "kalman_gain_summary": {
-                        "kind": "ensemble_space_update_coefficient",
-                        "l2_norm": float(np.linalg.norm(alpha)),
-                    },
-                })
-                continue
-
-        except (ImportError, Exception) as e:
-            logger.debug("H_t projection failed for %s; observation excluded: %s", obs_name, e)
-
-        # Fallback: proxy mean-level update
-        reports.append({
-            "obs_name": obs_name,
-            "sensor": mapping.sensor,
-            "obs_mean": float(pix_obs.mean),
-            "pred_mean": None,
-            "innovation_mean": None,
-            "n_pixels": 0,
-            "sigma_obs": float(sigma_obs),
-            "mode": "excluded_ht_projection_failure",
-            "update_applied": False,
-            "target_states": target_states,
-            "failure_reason": "ht_projection_failure",
-        })
-
-    return ensemble, reports
 
 
 # ── Update Step: Proxy Mean-Level (Original V74) ─────────────────────────────
@@ -2331,6 +2103,8 @@ def update_step_proxy(
             "sigma_obs": float(sigma_obs),
             "mode": "proxy_mean_level",
             "update_applied": True,
+            "proxy_fallback_used": True,
+            "spatial_operator_degraded": True,
             "target_states": target_states,
             "accepted_target_states": [s for s in target_states if per_state_influence.get(s, {}).get('state_influenced', False)],
             "excluded_target_states": [s for s in target_states if not per_state_influence.get(s, {}).get('state_influenced', False)],

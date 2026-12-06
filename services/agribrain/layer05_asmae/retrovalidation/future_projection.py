@@ -38,6 +38,9 @@ def predict_held_out_scene(
             'errors': {},
             'mean_error': None,
             'prediction_mode': 'none',
+            'proxy_fallback_used': False,
+            'spatial_operator_degraded': True,
+            'degraded_reasons': ['operator_identity_unavailable'],
         }
     if str(getattr(operator, 'valid_support_hash', '') or '') != str(
         getattr(holdout_scene, 'valid_support_hash', '') or ''
@@ -47,6 +50,9 @@ def predict_held_out_scene(
             'errors': {},
             'mean_error': None,
             'prediction_mode': 'none',
+            'proxy_fallback_used': False,
+            'spatial_operator_degraded': True,
+            'degraded_reasons': ['support_contract_mismatch'],
         }
     h_matrix = getattr(operator, 'H_matrix', None)
     node_ids = sorted(training_state)
@@ -56,11 +62,17 @@ def predict_held_out_scene(
             'errors': {},
             'mean_error': None,
             'prediction_mode': 'none',
+            'proxy_fallback_used': False,
+            'spatial_operator_degraded': True,
+            'degraded_reasons': ['holdout_geometry_unavailable'],
         }
 
     observations = extract_pixel_observations(holdout_scene)
     errors: Dict[str, float] = {}
     node_errors_by_obs: Dict[str, np.ndarray] = {}
+    degraded_reasons: List[str] = []
+    proxy_fallback_used = False
+    spatial_operator_degraded = False
 
     has_built_state_matrix = False
     state_valid = True
@@ -192,10 +204,20 @@ def predict_held_out_scene(
             valid_float = valid.astype(float)
             node_weight = np.asarray(h_trans @ valid_float).reshape(-1)
             node_diff_sum = np.asarray(h_trans @ diff_sq).reshape(-1)
-            node_mse = np.where(node_weight > 1e-9, node_diff_sum / np.maximum(node_weight, 1e-9), errors[obs_name] ** 2)
+            has_node_support = node_weight > 1e-9
+            if not np.all(has_node_support):
+                spatial_operator_degraded = True
+                if 'partial_operator_node_support' not in degraded_reasons:
+                    degraded_reasons.append('partial_operator_node_support')
+            node_mse = np.full(node_weight.shape, np.nan, dtype=float)
+            np.divide(node_diff_sum, node_weight, out=node_mse, where=has_node_support)
             node_errors_by_obs[obs_name] = np.sqrt(np.maximum(0.0, node_mse))
         except Exception as exc:
             logger.debug("Node error back-projection failed for %s: %s", obs_name, exc)
+            spatial_operator_degraded = True
+            proxy_fallback_used = True
+            if 'node_error_backprojection_failed' not in degraded_reasons:
+                degraded_reasons.append('node_error_backprojection_failed')
 
     if not errors:
         return {
@@ -203,19 +225,30 @@ def predict_held_out_scene(
             'errors': {},
             'mean_error': None,
             'n_observations': len(observations),
+            'prediction_mode': 'none',
+            'proxy_fallback_used': proxy_fallback_used,
+            'spatial_operator_degraded': True,
+            'degraded_reasons': degraded_reasons or ['no_compatible_forward_prediction'],
         }
 
     per_microzone_error: Dict[str, float] = {}
     if node_errors_by_obs:
         try:
-            all_obs_node_err = np.mean(list(node_errors_by_obs.values()), axis=0)
-            per_microzone_error = {
-                node_id: round(float(err), 6)
-                for node_id, err in zip(node_ids, all_obs_node_err)
-            }
+            stacked_node_err = np.vstack(list(node_errors_by_obs.values()))
+            valid_counts = np.sum(np.isfinite(stacked_node_err), axis=0)
+            summed_node_err = np.nansum(stacked_node_err, axis=0)
+            for node_idx, node_id in enumerate(node_ids):
+                if valid_counts[node_idx] > 0:
+                    per_microzone_error[node_id] = round(
+                        float(summed_node_err[node_idx] / valid_counts[node_idx]), 6
+                    )
         except Exception as exc:
             logger.debug("Per-microzone error aggregation failed: %s", exc)
             per_microzone_error = {}
+            spatial_operator_degraded = True
+            proxy_fallback_used = True
+            if 'per_microzone_error_aggregation_failed' not in degraded_reasons:
+                degraded_reasons.append('per_microzone_error_aggregation_failed')
 
     return {
         'status': 'predicted',
@@ -224,6 +257,9 @@ def predict_held_out_scene(
         'per_microzone_error': per_microzone_error,
         'n_observations': len(errors),
         'prediction_mode': 'ht_per_pixel_exact_support',
+        'proxy_fallback_used': proxy_fallback_used,
+        'spatial_operator_degraded': spatial_operator_degraded,
+        'degraded_reasons': degraded_reasons,
     }
 
 
@@ -272,6 +308,8 @@ def forecast_held_out_scene(
         return persistence_result
 
     # 2. Dynamic Forward Propagation via ASMAE transition equations (shared daily temporal integration)
+    forecast_degraded_reasons: List[str] = []
+    forecast_proxy_fallback = False
     if delta_days > 0.0 and training_state:
         valid_nodes = [
             node for node, state in training_state.items()
@@ -361,6 +399,8 @@ def forecast_held_out_scene(
                 }
         else:
             propagated_state = training_state
+            forecast_proxy_fallback = True
+            forecast_degraded_reasons.append("forecast_ensemble_unavailable_persistence_fallback")
     else:
         propagated_state = training_state
 
@@ -374,6 +414,26 @@ def forecast_held_out_scene(
     )
     forecast_rmse = forecast_result.get("mean_error")
 
+    fc_pm_err = forecast_result.get("per_microzone_error") or {}
+    pers_pm_err = persistence_result.get("per_microzone_error") or {}
+    if not fc_pm_err and pers_pm_err:
+        per_mz_error = pers_pm_err
+        forecast_proxy_fallback = True
+        forecast_degraded_reasons.append("per_microzone_forecast_fallback_to_persistence")
+    else:
+        per_mz_error = fc_pm_err
+
+    combined_reasons = list(dict.fromkeys([
+        *list(forecast_result.get("degraded_reasons") or []),
+        *forecast_degraded_reasons,
+    ]))
+    proxy_fallback_used = bool(
+        forecast_result.get("proxy_fallback_used", False) or forecast_proxy_fallback
+    )
+    spatial_operator_degraded = bool(
+        forecast_result.get("spatial_operator_degraded", False) or forecast_proxy_fallback
+    )
+
     skill_score = None
     if (
         persistence_rmse is not None
@@ -386,7 +446,7 @@ def forecast_held_out_scene(
         "status": forecast_result.get("status", "predicted"),
         "errors": forecast_result.get("errors", {}),
         "mean_error": forecast_rmse,
-        "per_microzone_error": forecast_result.get("per_microzone_error") or persistence_result.get("per_microzone_error") or {},
+        "per_microzone_error": per_mz_error,
         "prospective_forecast_rmse": forecast_rmse,
         "persistence_rmse": persistence_rmse,
         "forecast_skill_score": skill_score,
@@ -394,5 +454,8 @@ def forecast_held_out_scene(
         "n_observations": forecast_result.get("n_observations", 0),
         "prediction_mode": "dynamic_forecast_propagation",
         "delta_days": delta_days,
+        "proxy_fallback_used": proxy_fallback_used,
+        "spatial_operator_degraded": spatial_operator_degraded,
+        "degraded_reasons": combined_reasons,
     }
 

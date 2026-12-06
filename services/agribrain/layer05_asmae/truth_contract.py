@@ -101,11 +101,12 @@ def classify_asmae_scene_reality(scene: Any) -> SceneTruth:
             current_1m_approval_allowed=False,
         )
 
+    downgraded = bool(diagnostic_only) or bool(test_override)
     return SceneTruth(
-        truth_class="diagnostic_only" if diagnostic_only else "unknown",
+        truth_class="diagnostic_only" if downgraded else "unknown",
         source_reality=source_reality,
-        real_provider_product=real_provider,
-        production_usable=production_usable,
+        real_provider_product=False if downgraded else bool(real_provider),
+        production_usable=False if downgraded else bool(production_usable),
         diagnostic_only=True,
         state_update_allowed=False,
         visualization_allowed=True,
@@ -121,6 +122,7 @@ def classify_raster_truth(raster_data: Any) -> SceneTruth:
     real_provider = False
     production_usable = False
     diagnostic_only = True
+    test_override = False
 
     if isinstance(raster_data, dict):
         provenance = raster_data.get("provenance", {}) or {}
@@ -136,6 +138,11 @@ def classify_raster_truth(raster_data: Any) -> SceneTruth:
             else provenance.get("production_usable", False)
         )
         diagnostic_only = raster_data.get("diagnostic_only", True)
+        test_override = (
+            raster_data["test_override"]
+            if "test_override" in raster_data
+            else provenance.get("test_override", False)
+        )
     elif raster_data is not None:
         prov = getattr(raster_data, "provenance", {}) or {}
         if isinstance(prov, dict):
@@ -151,16 +158,23 @@ def classify_raster_truth(raster_data: Any) -> SceneTruth:
                 else prov.get("production_usable", False)
             )
             diagnostic_only = prov.get("diagnostic_only", getattr(raster_data, "diagnostic_only", True))
+            test_override = (
+                getattr(raster_data, "test_override")
+                if hasattr(raster_data, "test_override")
+                else prov.get("test_override", False)
+            )
         else:
             source_reality = getattr(raster_data, "source_reality", "unknown")
             real_provider = getattr(raster_data, "real_provider_product", False)
             production_usable = getattr(raster_data, "production_usable", False)
             diagnostic_only = getattr(raster_data, "diagnostic_only", True)
+            test_override = getattr(raster_data, "test_override", False)
 
     is_real = (
         real_provider is True
         and production_usable is True
         and diagnostic_only is False
+        and test_override is False
         and source_reality in {"real_raster", "real_provider_raster", "provider_observation"}
     )
 
@@ -168,6 +182,7 @@ def classify_raster_truth(raster_data: Any) -> SceneTruth:
         real_provider is True
         and production_usable is True
         and diagnostic_only is False
+        and test_override is False
         and source_reality == "provider_temporal_composite_raster"
     )
 
@@ -219,11 +234,12 @@ def classify_raster_truth(raster_data: Any) -> SceneTruth:
             current_1m_approval_allowed=False,
         )
 
+    downgraded = bool(diagnostic_only) or bool(test_override)
     return SceneTruth(
         truth_class="fallback_default",
         source_reality=source_reality,
-        real_provider_product=real_provider,
-        production_usable=production_usable,
+        real_provider_product=False if downgraded else bool(real_provider),
+        production_usable=False if downgraded else bool(production_usable),
         diagnostic_only=True,
         state_update_allowed=False,
         visualization_allowed=True,
@@ -234,35 +250,37 @@ def classify_raster_truth(raster_data: Any) -> SceneTruth:
         current_1m_approval_allowed=False,
     )
 
+_DIAGNOSTIC_NORMALIZED_FIELDS: Dict[str, Any] = {
+    "real_provider_product": False,
+    "production_usable": False,
+    "diagnostic_only": True,
+    "state_update_allowed": False,
+    "scientific_surface_allowed": False,
+    "prescription_driver_allowed": False,
+    "current_1m_approval_allowed": False,
+    "visualization_allowed": True,
+    "experimental_visual_allowed": True,
+    "composite_advisory_allowed": True,
+}
+
+
 def normalize_asmae_runtime(runtime: Any) -> Any:
     if runtime is None:
         return runtime
 
-    source_reality = getattr(runtime, "source_reality", "unknown")
-    real_provider = getattr(runtime, "real_provider_product", False)
-    test_override = getattr(runtime, "test_override", False)
+    is_dict = isinstance(runtime, dict)
+    source_reality = runtime.get("source_reality", "unknown") if is_dict else getattr(runtime, "source_reality", "unknown")
+    real_provider = runtime.get("real_provider_product", False) if is_dict else getattr(runtime, "real_provider_product", False)
+    test_override = runtime.get("test_override", False) if is_dict else getattr(runtime, "test_override", False)
+    diagnostic_only = runtime.get("diagnostic_only", False) if is_dict else getattr(runtime, "diagnostic_only", False)
 
-    if source_reality == "raster_composite_proxy" or test_override or not real_provider:
-        if hasattr(runtime, "real_provider_product"):
-            runtime.real_provider_product = False
-        if hasattr(runtime, "production_usable"):
-            runtime.production_usable = False
-        if hasattr(runtime, "diagnostic_only"):
-            runtime.diagnostic_only = True
-        if hasattr(runtime, "state_update_allowed"):
-            runtime.state_update_allowed = False
-        if hasattr(runtime, "scientific_surface_allowed"):
-            runtime.scientific_surface_allowed = False
-        if hasattr(runtime, "prescription_driver_allowed"):
-            runtime.prescription_driver_allowed = False
-        if hasattr(runtime, "current_1m_approval_allowed"):
-            runtime.current_1m_approval_allowed = False
-        if hasattr(runtime, "visualization_allowed"):
-            runtime.visualization_allowed = True
-        if hasattr(runtime, "experimental_visual_allowed"):
-            runtime.experimental_visual_allowed = True
-        if hasattr(runtime, "composite_advisory_allowed"):
-            runtime.composite_advisory_allowed = True
+    if source_reality == "raster_composite_proxy" or test_override or not real_provider or diagnostic_only:
+        if is_dict:
+            runtime.update(_DIAGNOSTIC_NORMALIZED_FIELDS)
+        else:
+            for field_name, field_value in _DIAGNOSTIC_NORMALIZED_FIELDS.items():
+                if hasattr(runtime, field_name):
+                    setattr(runtime, field_name, field_value)
     return runtime
 
 def truth_to_evidence_fields(truth: SceneTruth) -> dict:

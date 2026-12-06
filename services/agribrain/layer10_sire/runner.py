@@ -284,6 +284,22 @@ def apply_composite_scouting_grounding(surface: Any, unique_count: int) -> bool:
     return True
 
 
+def affine_to_gdal(transform: Any) -> tuple[float, float, float, float, float, float]:
+    """Explicitly convert a Rasterio Affine or 6-tuple (a, b, c, d, e, f) to GDAL (c, a, b, f, d, e)."""
+    if hasattr(transform, "to_gdal"):
+        vals = tuple(float(v) for v in transform.to_gdal())
+        if len(vals) != 6 or not all(np.isfinite(v) for v in vals):
+            raise ValueError("affine_to_gdal requires 6 finite values")
+        return vals  # type: ignore[return-value]
+    if not isinstance(transform, (list, tuple)) or len(transform) != 6:
+        raise ValueError("affine_to_gdal requires a 6-element Affine or sequence")
+    a, b, c, d, e, f = (float(v) for v in transform)
+    vals = (c, a, b, f, d, e)
+    if not all(np.isfinite(v) for v in vals):
+        raise ValueError("affine_to_gdal requires 6 finite values")
+    return vals
+
+
 def validate_spatial_grid_spec(grid_spec: Any, width: int, height: int) -> tuple[bool, str]:
     """Fail-closed validation for a raster that may be rendered geographically."""
     if not grid_spec:
@@ -301,22 +317,20 @@ def validate_spatial_grid_spec(grid_spec: Any, width: int, height: int) -> tuple
         if not transform or len(transform) != 6 or not all(np.isfinite(float(v)) for v in transform):
             return False, "invalid_transform"
         a, b, c, d, e, f = map(float, transform)
-        # Accept either GDAL geotransform ordering or rasterio/Affine ordering.
-        # Both are used by upstream providers, but at least one interpretation
-        # must describe a non-degenerate grid consistent with its bounds.
+        # Canonical convention across layer05_asmae, layer10_sire, and frontend
+        # render-materialization.ts is GDAL 6-tuple (origin_x, dx, rot_x, origin_y, rot_y, dy).
+        # Never accept ambiguous Rasterio-ordered (dx, rx, x0, ry, dy, y0) tuples
+        # that would pass backend validation and fail later in the browser.
         gdal_determinant = b * f - c * e
-        affine_determinant = a * e - b * d
         gdal_span = (abs(b) * width + abs(c) * height, abs(e) * width + abs(f) * height)
-        affine_span = (abs(a) * width + abs(b) * height, abs(d) * width + abs(e) * height)
-        if max(abs(gdal_determinant), abs(affine_determinant)) <= 1e-15:
+        if abs(gdal_determinant) <= 1e-15:
             return False, "zero_affine_determinant"
 
         # Canonical display-grid orientation convention:
         # A geographic raster must describe a north-up (dy < 0), eastward (dx > 0) unrotated grid.
         # South-up (dy > 0) or westward (dx < 0) transforms are rejected as unsupported orientations.
         is_gdal_north_up = (b > 0 and f < 0 and abs(c) <= 1e-7 and abs(e) <= 1e-7)
-        is_affine_north_up = (a > 0 and e < 0 and abs(b) <= 1e-7 and abs(d) <= 1e-7)
-        if not is_gdal_north_up and not is_affine_north_up:
+        if not is_gdal_north_up:
             return False, "unsupported_grid_orientation_not_north_up"
         if int(get("width", width)) != int(width) or int(get("height", height)) != int(height):
             return False, "grid_dimension_mismatch"
@@ -328,7 +342,11 @@ def validate_spatial_grid_spec(grid_spec: Any, width: int, height: int) -> tuple
                 for actual, expected in zip(candidate, bounds_span)
             )
 
-        if not span_matches(gdal_span) and not span_matches(affine_span):
+        if not span_matches(gdal_span):
+            return False, "affine_bounds_dimension_mismatch"
+        origin_tol_x = max(abs(bounds_span[0]) * 1e-4, 1e-6)
+        origin_tol_y = max(abs(bounds_span[1]) * 1e-4, 1e-6)
+        if abs(a - min_x) > origin_tol_x or abs(d - max_y) > origin_tol_y:
             return False, "affine_bounds_dimension_mismatch"
         if not crs or not (crs.upper().startswith("EPSG:") or "OPENGIS.NET/DEF/CRS" in crs.upper()):
             return False, "unsupported_crs"
@@ -813,12 +831,11 @@ def stable_grid_hash(grid: Any) -> str:
 
 def align_surface_to_display_grid(surface: SurfaceArtifact, display_grid_spec: dict, method: str = "bilinear") -> SurfaceArtifact:
     """
-    Resample a surface to match a target display_grid_spec.
-    If the surface is already aligned (matching grid_hash), return it as is.
-    Otherwise, resample its values and confidence grids and mark display_resampled = true in provenance.
+    Resample or reproject a surface to match a target display_grid_spec.
+    Fails closed when source bounds or CRS cannot be verified against the display grid.
     """
     import numpy as np
-    
+
     src_spec = surface.grid_spec or {}
     # ``source_grid_spec`` records the native scientific grid and may already
     # differ from ``grid_spec`` because an upstream producer performed a
@@ -832,55 +849,164 @@ def align_surface_to_display_grid(surface: SurfaceArtifact, display_grid_spec: d
     )
     src_hash = src_spec.get("grid_hash")
     tgt_hash = display_grid_spec.get("grid_hash")
-    
-    if src_hash and tgt_hash and src_hash == tgt_hash:
-        return surface
-        
+
     src_h, src_w = len(surface.values), len(surface.values[0]) if len(surface.values) > 0 else 0
     tgt_h = int(display_grid_spec.get("height", 8))
     tgt_w = int(display_grid_spec.get("width", 8))
-    
-    # Grid spec fields compatibility: target dims already integer-cast above
-    
-    src_bounds = src_spec.get("bounds", [])
-    tgt_bounds = display_grid_spec.get("bounds", [])
-    
-    same_shape = src_h == tgt_h and src_w == tgt_w
-    same_bounds = False
-    if len(src_bounds) == 4 and len(tgt_bounds) == 4:
-        try:
-            same_bounds = bool(np.allclose(src_bounds, tgt_bounds, rtol=0.0, atol=1e-12))
-        except (TypeError, ValueError):
-            same_bounds = False
-    # Layer-10 generated base-grid surfaces frequently carry only dimensions
-    # in their provisional grid spec.  If their shape already matches the
-    # canonical display grid, resampling cannot add information and used to
-    # trigger tens of thousands of scalar np.clip calls.  Attach the proven
-    # display grid directly; retain the prior spec as source metadata.
-    if same_shape and (same_bounds or not src_bounds):
+
+    def _fail_closed_alignment(reason: str) -> SurfaceArtifact:
         if existing_source_grid_spec is None:
             surface.source_grid_spec = dict(src_spec) if src_spec else None
+        surface.display_grid_spec = None
+        if not isinstance(surface.provenance, dict):
+            surface.provenance = {}
+        surface.provenance.update({
+            "display_resampled": False,
+            "grid_alignment_failed": True,
+            "grid_alignment_failure_reason": reason,
+        })
+        block_tag = f"grid_alignment_rejected:{reason}"
+        existing_blocks = list(getattr(surface, "block_reasons", None) or [])
+        if block_tag not in existing_blocks:
+            existing_blocks.append(block_tag)
+        surface.block_reasons = existing_blocks
+        prov_blocks = list(surface.provenance.get("block_reasons") or [])
+        if block_tag not in prov_blocks:
+            prov_blocks.append(block_tag)
+        surface.provenance["block_reasons"] = prov_blocks
+        surface.state_update_allowed = False
+        surface.prescription_driver_allowed = False
+        return surface
+
+    def _valid_bounds(raw_bounds: Any) -> Optional[tuple[float, float, float, float]]:
+        if not isinstance(raw_bounds, (list, tuple)) or len(raw_bounds) != 4:
+            return None
+        try:
+            b0, b1, b2, b3 = (float(v) for v in raw_bounds)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not all(np.isfinite(v) for v in (b0, b1, b2, b3)):
+            return None
+        if b2 <= b0 or b3 <= b1:
+            return None
+        return (b0, b1, b2, b3)
+
+    src_crs = str(src_spec.get("crs") or "").strip()
+    tgt_crs = str(display_grid_spec.get("crs") or "").strip()
+    parsed_src_bounds = _valid_bounds(src_spec.get("bounds"))
+    parsed_tgt_bounds = _valid_bounds(display_grid_spec.get("bounds"))
+
+    if parsed_src_bounds is None:
+        return _fail_closed_alignment("missing_or_invalid_source_bounds")
+    if parsed_tgt_bounds is None:
+        return _fail_closed_alignment("missing_or_invalid_display_bounds")
+    if not src_crs or not tgt_crs:
+        return _fail_closed_alignment("missing_crs")
+
+    same_crs = src_crs.upper() == tgt_crs.upper()
+    if src_hash and tgt_hash and src_hash == tgt_hash and same_crs:
+        return surface
+
+    s_minx, s_miny, s_maxx, s_maxy = parsed_src_bounds
+    t_minx, t_miny, t_maxx, t_maxy = parsed_tgt_bounds
+
+    if not same_crs:
+        src_ok, src_status = validate_spatial_grid_spec(src_spec, src_w, src_h)
+        tgt_ok, tgt_status = validate_spatial_grid_spec(display_grid_spec, tgt_w, tgt_h)
+        if not src_ok:
+            return _fail_closed_alignment(f"crs_mismatch_invalid_source_grid:{src_status}")
+        if not tgt_ok:
+            return _fail_closed_alignment(f"crs_mismatch_invalid_display_grid:{tgt_status}")
+        try:
+            from rasterio.crs import CRS
+            from rasterio.enums import Resampling
+            from rasterio.transform import Affine
+            from rasterio.warp import reproject
+
+            src_arr = np.array(
+                [[np.nan if x is None else float(x) for x in row] for row in surface.values],
+                dtype=np.float64,
+            )
+            dst_arr = np.full((tgt_h, tgt_w), np.nan, dtype=np.float64)
+            reproject(
+                source=src_arr,
+                destination=dst_arr,
+                src_transform=Affine.from_gdal(*(float(v) for v in src_spec["transform"])),
+                src_crs=CRS.from_user_input(src_crs),
+                src_nodata=np.nan,
+                dst_transform=Affine.from_gdal(*(float(v) for v in display_grid_spec["transform"])),
+                dst_crs=CRS.from_user_input(tgt_crs),
+                dst_nodata=np.nan,
+                resampling=Resampling.nearest if method == "nearest" else Resampling.bilinear,
+                init_dest_nodata=True,
+            )
+            if not np.isfinite(dst_arr).any():
+                return _fail_closed_alignment(f"crs_reprojection_no_overlap:{src_crs}_to_{tgt_crs}")
+            resampled_conf = None
+            if surface.confidence is not None:
+                conf_arr = np.array(
+                    [[np.nan if x is None else float(x) for x in row] for row in surface.confidence],
+                    dtype=np.float64,
+                )
+                dst_conf = np.full((tgt_h, tgt_w), np.nan, dtype=np.float64)
+                reproject(
+                    source=conf_arr,
+                    destination=dst_conf,
+                    src_transform=Affine.from_gdal(*(float(v) for v in src_spec["transform"])),
+                    src_crs=CRS.from_user_input(src_crs),
+                    src_nodata=np.nan,
+                    dst_transform=Affine.from_gdal(*(float(v) for v in display_grid_spec["transform"])),
+                    dst_crs=CRS.from_user_input(tgt_crs),
+                    dst_nodata=np.nan,
+                    resampling=Resampling.nearest,
+                    init_dest_nodata=True,
+                )
+                resampled_conf = dst_conf
+        except Exception as exc:
+            return _fail_closed_alignment(f"crs_reprojection_failed:{src_crs}_to_{tgt_crs}:{type(exc).__name__}")
+
+        surface.values = [[None if not np.isfinite(v) else float(v) for v in row] for row in dst_arr.tolist()]
+        if resampled_conf is not None:
+            surface.confidence = [[None if not np.isfinite(v) else float(v) for v in row] for row in resampled_conf.tolist()]
+        else:
+            surface.confidence = None
+        if not surface.provenance:
+            surface.provenance = {}
+        surface.provenance.update({
+            "display_resampled": True,
+            "reprojection_applied": True,
+            "resampling_method": method,
+            "source_crs": src_crs,
+            "display_crs": tgt_crs,
+            "source_grid_hash": src_hash,
+            "display_grid_hash": tgt_hash,
+        })
+        if existing_source_grid_spec is None:
+            surface.source_grid_spec = dict(src_spec)
+        surface.grid_spec = dict(display_grid_spec)
+        surface.display_grid_spec = dict(display_grid_spec)
+        surface.grid_ref = f"{tgt_h}x{tgt_w}"
+        return surface
+
+    same_shape = src_h == tgt_h and src_w == tgt_w
+    same_bounds = bool(np.allclose(parsed_src_bounds, parsed_tgt_bounds, rtol=0.0, atol=1e-12))
+    if same_shape and same_bounds:
+        if existing_source_grid_spec is None:
+            surface.source_grid_spec = dict(src_spec)
         surface.display_grid_spec = dict(display_grid_spec)
         surface.grid_spec = dict(display_grid_spec)
         return surface
 
     src_arr = np.array([[np.nan if x is None else x for x in row] for row in surface.values], dtype=np.float32)
     resampled_vals = np.full((tgt_h, tgt_w), np.nan, dtype=np.float32)
-    
-    s_minx, s_miny, s_maxx, s_maxy = src_bounds if len(src_bounds) == 4 else (0.0, 0.0, 1.0, 1.0)
-    t_minx, t_miny, t_maxx, t_maxy = tgt_bounds if len(tgt_bounds) == 4 else (0.0, 0.0, 1.0, 1.0)
-    
+
     for tr in range(tgt_h):
         ty = t_maxy - (tr + 0.5) * (t_maxy - t_miny) / tgt_h
         for tc in range(tgt_w):
             tx = t_minx + (tc + 0.5) * (t_maxx - t_minx) / tgt_w
-            if s_maxx > s_minx and s_maxy > s_miny:
-                sc = (tx - s_minx) * src_w / (s_maxx - s_minx) - 0.5
-                sr = (s_maxy - ty) * src_h / (s_maxy - s_miny) - 0.5
-            else:
-                sc = tc * src_w / tgt_w - 0.5
-                sr = tr * src_h / tgt_h - 0.5
-                
+            sc = (tx - s_minx) * src_w / (s_maxx - s_minx) - 0.5
+            sr = (s_maxy - ty) * src_h / (s_maxy - s_miny) - 0.5
+
             if method == "nearest":
                 r_idx = int(np.clip(np.round(sr), 0, src_h - 1))
                 c_idx = int(np.clip(np.round(sc), 0, src_w - 1))
@@ -890,20 +1016,20 @@ def align_surface_to_display_grid(surface: SurfaceArtifact, display_grid_spec: d
                 r1 = r0 + 1
                 c0 = int(np.floor(sc))
                 c1 = c0 + 1
-                
+
                 r0_c = np.clip(r0, 0, src_h - 1)
                 r1_c = np.clip(r1, 0, src_h - 1)
                 c0_c = np.clip(c0, 0, src_w - 1)
                 c1_c = np.clip(c1, 0, src_w - 1)
-                
+
                 dr = sr - r0
                 dc = sc - c0
-                
+
                 v00 = src_arr[r0_c, c0_c]
                 v01 = src_arr[r0_c, c1_c]
                 v10 = src_arr[r1_c, c0_c]
                 v11 = src_arr[r1_c, c1_c]
-                
+
                 if np.isnan(v00) or np.isnan(v01) or np.isnan(v10) or np.isnan(v11):
                     r_idx = int(np.clip(np.round(sr), 0, src_h - 1))
                     c_idx = int(np.clip(np.round(sc), 0, src_w - 1))
@@ -914,7 +1040,7 @@ def align_surface_to_display_grid(surface: SurfaceArtifact, display_grid_spec: d
                            v10 * dr * (1 - dc) +
                            v11 * dr * dc)
                     resampled_vals[tr, tc] = val
-                    
+
     resampled_conf = None
     if surface.confidence is not None:
         conf_arr = np.array([[np.nan if x is None else x for x in row] for row in surface.confidence], dtype=np.float32)
@@ -923,13 +1049,9 @@ def align_surface_to_display_grid(surface: SurfaceArtifact, display_grid_spec: d
             ty = t_maxy - (tr + 0.5) * (t_maxy - t_miny) / tgt_h
             for tc in range(tgt_w):
                 tx = t_minx + (tc + 0.5) * (t_maxx - t_minx) / tgt_w
-                if s_maxx > s_minx and s_maxy > s_miny:
-                    sc = (tx - s_minx) * src_w / (s_maxx - s_minx) - 0.5
-                    sr = (s_maxy - ty) * src_h / (s_maxy - s_miny) - 0.5
-                else:
-                    sc = tc * src_w / tgt_w - 0.5
-                    sr = tr * src_h / tgt_h - 0.5
-                
+                sc = (tx - s_minx) * src_w / (s_maxx - s_minx) - 0.5
+                sr = (s_maxy - ty) * src_h / (s_maxy - s_miny) - 0.5
+
                 r_idx = int(np.clip(np.round(sr), 0, src_h - 1))
                 c_idx = int(np.clip(np.round(sc), 0, src_w - 1))
                 resampled_conf[tr, tc] = conf_arr[r_idx, c_idx]
@@ -1118,7 +1240,18 @@ def get_layer10_cache_key(inp: Layer10Input, input_run_ids: Dict[str, str], l1_d
     )
     try:
         metrics_store = ArchiveMetricsStore()
-        info = metrics_store.get_latest_metrics_info(inp.plot_id)
+        l10_geom_hash = (
+            geom_hash
+            or getattr(inp, "canonical_geometry_hash", None)
+            or getattr(inp, "source_geometry_hash", None)
+            or None
+        )
+        info = metrics_store.get_latest_metrics_info(
+            inp.plot_id,
+            geometry_hash=l10_geom_hash,
+            tenant_id=getattr(inp, "tenant_id", None) or None,
+            farm_id=getattr(inp, "farm_id", None) or None,
+        )
         if info:
             payload["archive_metrics_hash"] = info.get("archive_metrics_hash")
             payload["archive_run_id"] = info.get("archive_run_id")

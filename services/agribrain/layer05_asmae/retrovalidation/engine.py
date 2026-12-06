@@ -68,17 +68,17 @@ def _to_utc_datetime(val: Any) -> Optional[datetime]:
 
 
 def _ts_at_or_before(raw_ts: Any, cutoff: datetime) -> bool:
-    """Return True if *raw_ts* parses to a datetime at or before *cutoff*.
+    """Return True iff *raw_ts* parses to a datetime at or before *cutoff*.
 
-    If the value cannot be parsed at all it is treated as undated and
-    conservatively included (returns True).
+    Fails closed (returns False) when timestamp or cutoff is missing or unparseable.
     """
     if raw_ts is None:
-        return True
+        return False
+    cutoff_dt = _to_utc_datetime(cutoff)
     parsed = _to_utc_datetime(raw_ts)
-    if parsed is None:
-        return True
-    return parsed <= cutoff
+    if cutoff_dt is None or parsed is None:
+        return False
+    return parsed <= cutoff_dt
 
 
 def _rebuild_fold_geometry(
@@ -97,19 +97,46 @@ def _rebuild_fold_geometry(
         build_observation_operator, build_operators_for_stack,
     )
     from ..geometry.spatial_reference import (
-        pixel_size_m, target_grid_from_reference,
+        coerce_polygon_geojson, pixel_size_m, target_grid_from_reference,
     )
     from ..graph.microzone_graph import build_microzone_graph
 
     if not training_scenes:
         raise ValueError('empty_training_scene_set')
     reference = training_scenes[0]
-    target_grid = target_grid_from_reference(reference, resolution_m)
+    ref_crs = str(getattr(reference, 'crs', '') or '')
+
+    polygon_points = None
+    if isinstance(polygon_geojson, dict) and polygon_geojson:
+        geometry = coerce_polygon_geojson(polygon_geojson)
+        if geometry is not None:
+            try:
+                from rasterio.warp import transform_geom
+
+                projected = transform_geom(
+                    'EPSG:4326', ref_crs, geometry, precision=9,
+                )
+                coordinates = projected.get('coordinates', [])
+                if projected.get('type') == 'MultiPolygon':
+                    coordinates = coordinates[0] if coordinates else []
+                ring = coordinates[0] if coordinates else []
+                polygon_points = [
+                    (float(point[0]), float(point[1]))
+                    for point in ring if len(point) >= 2
+                ]
+            except Exception as exc:
+                raise ValueError(f'retro_polygon_projection_failed:{exc}') from exc
+
+    target_grid = target_grid_from_reference(
+        reference, resolution_m, polygon_points=polygon_points,
+    )
     training_coregistration = coregister_stack(training_scenes)
     training_operators = build_operators_for_stack(
         training_scenes,
         resolution_m,
         coreg_results=training_coregistration,
+        polygon_points=polygon_points,
+        target_grid=target_grid,
     )
     assert_scene_operator_binding(
         training_scenes, training_operators, stage_name='retro_refit',
@@ -123,26 +150,6 @@ def _rebuild_fold_geometry(
         coreg=holdout_coregistration,
         target_grid=target_grid,
     )
-    polygon_points = None
-    if isinstance(polygon_geojson, dict):
-        try:
-            from rasterio.warp import transform_geom
-            from ..geometry.spatial_reference import coerce_polygon_geojson
-
-            geometry = coerce_polygon_geojson(polygon_geojson)
-            projected = transform_geom(
-                'EPSG:4326', target_grid.crs, geometry, precision=9,
-            )
-            coordinates = projected.get('coordinates', [])
-            if projected.get('type') == 'MultiPolygon':
-                coordinates = coordinates[0] if coordinates else []
-            ring = coordinates[0] if coordinates else []
-            polygon_points = [
-                (float(point[0]), float(point[1]))
-                for point in ring if len(point) >= 2
-            ]
-        except Exception as exc:
-            raise ValueError(f'retro_polygon_projection_failed:{exc}') from exc
     graph = build_microzone_graph(
         resolution_m=resolution_m,
         n_pixel_rows=int(reference.height),
@@ -184,6 +191,7 @@ def run_retrovalidation(
     evidence_context: Optional[Dict[str, Any]] = None,
     refit_identity: Optional[Dict[str, str]] = None,
     deadline_check=None,
+    mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run retrovalidation with real holdout scoring.
 
@@ -271,8 +279,46 @@ def run_retrovalidation(
     fold_expert_errors: Dict[str, List[float]] = {}
 
     from ..assimilation.filter import run_enkf
-    from ..deterministic import make_rng
+    from ..deterministic import make_rng, stable_seed
+    import random as _random_mod
+
     identity = refit_identity or {}
+    ctx = evidence_context or {}
+    asmae_input = ctx.get('asmae_input')
+    raw_mode = (
+        mode
+        or ctx.get("mode")
+        or (getattr(asmae_input, "mode", None) if asmae_input is not None else None)
+        or state_result.get("mode")
+    )
+    if not isinstance(raw_mode, str) or not raw_mode.strip():
+        ens_sz = state_result.get("ensemble_size")
+        if ens_sz == 50:
+            raw_mode = "certification"
+        elif ens_sz == 80:
+            raw_mode = "training_export"
+        elif ens_sz == 20:
+            raw_mode = "shadow"
+        else:
+            raw_mode = "standard"
+    fold_mode = str(raw_mode).strip()
+
+    run_id_base = str(
+        identity.get("run_id")
+        or (getattr(asmae_input, "run_id", None) if asmae_input is not None else None)
+        or "retro"
+    )
+    plot_id_base = str(
+        identity.get("plot_id")
+        or (getattr(asmae_input, "plot_id", None) if asmae_input is not None else None)
+        or "retro"
+    )
+    geom_hash_base = str(
+        identity.get("geometry_hash")
+        or (getattr(asmae_input, "geometry_hash", None) if asmae_input is not None else None)
+        or "retro"
+    )
+    explicit_seed = identity.get("seed") if identity.get("seed") is not None else ctx.get("seed")
     resolution_m = int(expected_resolution_m or 10)
 
     for fold_index, (training_scenes, holdout_scene) in enumerate(folds):
@@ -314,6 +360,18 @@ def run_retrovalidation(
             continue
 
         initial_posterior = {}
+        training_times_utc = [
+            dt for dt in (
+                _to_utc_datetime(getattr(scene, "acquisition_time", None))
+                for scene in training_scenes
+            )
+            if dt is not None
+        ]
+        default_fold_cutoff = (
+            (min(training_times_utc) - timedelta(microseconds=1)).isoformat()
+            if training_times_utc
+            else None
+        )
         asmae_input = (evidence_context or {}).get('asmae_input')
         if asmae_input is not None:
             try:
@@ -334,6 +392,8 @@ def run_retrovalidation(
                 fold_proof['initialization_frozen'] = False
                 fold_proof['initialization_failure'] = str(exc)
 
+        priors_cutoff = fold_proof.get('initialization_as_of') or default_fold_cutoff
+
         condition_on_interventions = bool(
             (evidence_context or {}).get("condition_on_observed_interventions")
             or (evidence_context or {}).get("condition_on_interventions")
@@ -348,19 +408,25 @@ def run_retrovalidation(
             training_events, "consumed_post_issuance", False
         )
 
+        fold_rng = (
+            _random_mod.Random(stable_seed(str(explicit_seed), holdout_id))
+            if explicit_seed is not None
+            else make_rng(
+                run_id=f"{run_id_base}:{holdout_id}",
+                plot_id=plot_id_base,
+                geometry_hash=geom_hash_base,
+            )
+        )
+        fold_proof["mode"] = fold_mode
         fold_state = run_enkf(
             scenes=training_scenes,
             operators=training_operators,
             graph=fold_graph,
-            priors=_freeze_priors(priors, fold_proof.get('initialization_as_of')),
+            priors=_freeze_priors(priors, priors_cutoff),
             resolution_m=resolution_m,
-            mode="shadow",
+            mode=fold_mode,
             crop_context=(evidence_context or {}).get("crop_context", {}),
-            rng=make_rng(
-                run_id=f"{identity.get('run_id', 'retro')}:{holdout_id}",
-                plot_id=identity.get("plot_id", "retro"),
-                geometry_hash=identity.get("geometry_hash", "retro"),
-            ),
+            rng=fold_rng,
             expected_resolution_m=resolution_m,
             weather_daily_series=_training_weather(
                 (evidence_context or {}).get("weather_daily_series", {}),
@@ -372,6 +438,7 @@ def run_retrovalidation(
             initial_posterior=initial_posterior,
             deadline_check=deadline_check,
         )
+        fold_proof["ensemble_size"] = fold_state.get("ensemble_size")
         if deadline_check is not None:
             deadline_check()
         training_state = fold_state.get("raster_maps", {})
@@ -387,16 +454,13 @@ def run_retrovalidation(
         if training_scenes:
             t_train = getattr(training_scenes[-1], "acquisition_time", None)
             t_holdout = getattr(holdout_scene, "acquisition_time", None)
-            if hasattr(t_train, "timestamp") and hasattr(t_holdout, "timestamp"):
-                delta_days = max(0.0, (t_holdout.timestamp() - t_train.timestamp()) / 86400.0)
-            elif isinstance(t_train, str) and isinstance(t_holdout, str):
-                try:
-                    from datetime import datetime as dt_cls
-                    dt_train = dt_cls.fromisoformat(t_train.replace("Z", "+00:00"))
-                    dt_holdout = dt_cls.fromisoformat(t_holdout.replace("Z", "+00:00"))
-                    delta_days = max(0.0, (dt_holdout.timestamp() - dt_train.timestamp()) / 86400.0)
-                except Exception:
-                    pass
+            dt_train = _to_utc_datetime(t_train)
+            dt_holdout = _to_utc_datetime(t_holdout)
+            if dt_train is None or dt_holdout is None:
+                fold_proof["status"] = "unparseable_scene_timestamp"
+                refit_folds.append(fold_proof)
+                continue
+            delta_days = max(0.0, (dt_holdout.timestamp() - dt_train.timestamp()) / 86400.0)
 
         # Weather forcing available at forecast issuance
         holdout_time = getattr(holdout_scene, "acquisition_time", None)
@@ -1115,26 +1179,19 @@ def _public_refit_proof(fold: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _freeze_priors(priors: Dict[str, Any], cutoff: Any) -> Dict[str, Any]:
-    """Retain only priors demonstrably available before initialization."""
+    """Retain only priors demonstrably available at or before initialization cutoff."""
     import copy
-    from datetime import datetime
 
-    try:
-        cutoff_dt = datetime.fromisoformat(str(cutoff).replace('Z', '+00:00'))
-    except (TypeError, ValueError):
-        cutoff_dt = None
+    cutoff_dt = _to_utc_datetime(cutoff)
+    if cutoff_dt is None:
+        return {}
     frozen: Dict[str, Any] = {}
     for name, prior in dict(priors or {}).items():
         if not isinstance(prior, dict):
             continue
         raw_stamp = prior.get('source_timestamp') or prior.get('generated_at')
-        if cutoff_dt is not None and raw_stamp:
-            try:
-                stamp = datetime.fromisoformat(str(raw_stamp).replace('Z', '+00:00'))
-                if stamp > cutoff_dt:
-                    continue
-            except ValueError:
-                continue
+        if not _ts_at_or_before(raw_stamp, cutoff_dt):
+            continue
         frozen[name] = copy.deepcopy(prior)
     return frozen
 
@@ -1337,35 +1394,10 @@ def _compute_holdout_observation_targets(
     folds: list,
     operators: list,
 ) -> Dict[str, List[float]]:
-    """V79B: Extract holdout observation targets from held-out scenes.
+    """Fail-closed holdout target extractor without future/full-stack state leakage.
 
-    These are the real observation-based targets that BMA should weight
-    experts against — not the current ASMAE state.
-
-    Returns {microzone_id: [observation-derived target state]}.
+    Full-stack ``means`` and future holdout rasters must never leak into BMA
+    state-space targets; BMA consumes causal per-fold ``expert_holdout_errors``
+    or withholds production weights when absent.
     """
-    from ..observation.pixel_extraction import extract_pixel_observations
-
-    # Aggregate observations from all holdout scenes
-    targets: Dict[str, List[float]] = {}
-
-    for training_scenes, holdout_scene in folds:
-        pixel_obs = extract_pixel_observations(holdout_scene)
-        if not pixel_obs:
-            continue
-
-        # Use observation means as approximate targets per microzone
-        for nid in means:
-            if nid not in targets:
-                if not isinstance(means[nid], list):
-                    continue
-                base = list(means[nid])
-                targets[nid] = base
-
-            # Nudge target toward observed values
-            for obs_name, pix_obs in pixel_obs.items():
-                # Simple: shift vigor/LAI targets toward observation
-                if obs_name == "ndvi":
-                    targets[nid][0] = (targets[nid][0] + pix_obs.mean) / 2
-
-    return targets
+    return {}

@@ -30,6 +30,52 @@ AUTHORITY_LEVELS = {
     "CERTIFIED",
 }
 
+_LEGACY_AUTHORITY_LEVEL_MAP: Dict[str, str] = {
+    "DIAGNOSTIC_ONLY": "DIAGNOSTIC",
+    "DIAGNOSTIC_NO_STATE_UPDATE": "DIAGNOSTIC",
+    "DIAGNOSTIC_ADVISORY": "DIAGNOSTIC",
+    "CONTAINED_PROPOSAL": "DIAGNOSTIC",
+    "VISUAL_ONLY": "NONE",
+    "VISUAL_ONLY_NO_DIAGNOSIS": "NONE",
+    "VISUALIZATION_ONLY": "NONE",
+    "BLOCKED": "NONE",
+    "FAIL_CLOSED": "NONE",
+    "UNAVAILABLE": "NONE",
+    "UNKNOWN": "NONE",
+    "PRODUCTION_ASSIMILATED": "PRODUCTION",
+    "DECISION_SUPPORT": "PRODUCTION",
+    "ASSIMILATED": "PRODUCTION",
+    "OBSERVED": "PRODUCTION",
+    "REAL": "PRODUCTION",
+    "SCOUTING_ADVISORY": "SCOUTING",
+    "SCOUT": "SCOUTING",
+    "SCOUT_ONLY": "SCOUTING",
+    "CERTIFIED_NUMERICAL": "CERTIFIED",
+}
+
+
+def normalize_authority_level(
+    value: Any,
+    *,
+    default: str = "NONE",
+    strict: bool = False,
+) -> str:
+    """Normalize canonical and legacy authority strings to ``AUTHORITY_LEVELS``."""
+    raw_val = value.value if hasattr(value, "value") and not isinstance(value, str) else value
+    raw = str(raw_val or "").strip().upper()
+    if raw in AUTHORITY_LEVELS:
+        return raw
+    if raw in _LEGACY_AUTHORITY_LEVEL_MAP:
+        return _LEGACY_AUTHORITY_LEVEL_MAP[raw]
+    if strict:
+        raise ValueError(f"invalid authority level: {value!r}")
+    fallback = str(default or "NONE").strip().upper()
+    if fallback in AUTHORITY_LEVELS:
+        return fallback
+    if fallback in _LEGACY_AUTHORITY_LEVEL_MAP:
+        return _LEGACY_AUTHORITY_LEVEL_MAP[fallback]
+    return "NONE"
+
 
 def canonical_availability(value: Any, *, spatial: bool = False) -> str:
     if spatial:
@@ -143,9 +189,17 @@ def build_plot_state_artifact(
         if hasattr(spatial_evidence_cutoff, "isoformat")
         else str(spatial_evidence_cutoff or as_of_text)
     )
-    authority = str(authority or "").upper()
-    if authority not in AUTHORITY_LEVELS:
+    raw_auth = (
+        authority.value
+        if hasattr(authority, "value") and not isinstance(authority, str)
+        else authority
+    )
+    if not str(raw_auth or "").strip():
         raise ValueError("plot-state artifact requires explicit valid authority")
+    try:
+        authority = normalize_authority_level(raw_auth, strict=True)
+    except ValueError as exc:
+        raise ValueError("plot-state artifact requires explicit valid authority") from exc
     from services.agribrain.scientific_contracts.ledger_adapter import index_state_support_ledger
     from services.agribrain.scientific_contracts.state_schema_ref import STATE_SUPPORT_LEDGER_SCHEMA_VERSION
 
@@ -171,8 +225,30 @@ def build_plot_state_artifact(
         "reason": reason,
     }
     encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
-    payload["content_hash"] = hashlib.sha256(encoded).hexdigest()
+    sci_hash = hashlib.sha256(encoded).hexdigest()
+    payload["content_hash"] = sci_hash
+    payload["scientific_content_hash"] = sci_hash
     return payload
+
+
+def _compute_served_projection_hash(artifact: Mapping[str, Any]) -> str:
+    projection = {
+        "scientific_content_hash": (
+            artifact.get("scientific_content_hash")
+            or artifact.get("content_hash")
+            or ""
+        ),
+        "authority_level": artifact.get("authority_level"),
+        "production_usable": bool(artifact.get("production_usable", False)),
+        "state_availability": artifact.get("state_availability"),
+        "current_spatial_assimilation": bool(
+            artifact.get("current_spatial_assimilation", False)
+        ),
+        "stale_age_days": artifact.get("stale_age_days"),
+        "reason": artifact.get("reason", ""),
+    }
+    encoded = json.dumps(projection, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def intersect_artifact_authority(
@@ -183,23 +259,68 @@ def intersect_artifact_authority(
 ) -> Dict[str, Any]:
     """
     Intersect plot-state artifact authority level with runtime gates.
-    Demotes authority level if production is disallowed or unusable.
+    Preserves immutable scientific_content_hash separately while updating
+    served authority_level and production_usable cleanly.
     """
     res = dict(artifact or {})
-    current_auth = str(res.get("authority_level", "NONE")).upper()
+    sci_hash = str(
+        res.get("scientific_content_hash") or res.get("content_hash") or ""
+    ).strip()
+    if not sci_hash and res:
+        sci_hashable = {
+            key: value
+            for key, value in res.items()
+            if key not in {
+                "content_hash",
+                "scientific_content_hash",
+                "served_projection_hash",
+                "served_authority_level",
+                "served_production_usable",
+                "run_id",
+                "generated_at",
+            }
+        }
+        sci_hash = hashlib.sha256(
+            json.dumps(sci_hashable, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+    if sci_hash:
+        res["scientific_content_hash"] = sci_hash
+
+    current_auth = normalize_authority_level(res.get("authority_level"), default="NONE")
     has_posterior = bool(res.get("posterior"))
-    prod_usable = bool(res.get("production_usable", True)) and scientific_production_usable and production_allowed
+    auth_allows_prod = current_auth in (
+        "PRODUCTION",
+        "RETROVALIDATED",
+        "CERTIFIED",
+        "MODEL_ASSISTED",
+    )
+    prod_usable = (
+        bool(res.get("production_usable", True))
+        and bool(scientific_production_usable)
+        and bool(production_allowed)
+        and auth_allows_prod
+    )
 
     if not has_posterior:
         res["authority_level"] = "NONE"
         res["production_usable"] = False
-        return res
-
-    if not prod_usable:
+    elif not prod_usable:
         res["production_usable"] = False
-        if current_auth in ("PRODUCTION", "RETROVALIDATED", "CERTIFIED", "MODEL_ASSISTED", "SCOUTING"):
+        if current_auth in (
+            "PRODUCTION",
+            "RETROVALIDATED",
+            "CERTIFIED",
+            "MODEL_ASSISTED",
+            "SCOUTING",
+        ):
             res["authority_level"] = "DIAGNOSTIC"
-        return res
+        else:
+            res["authority_level"] = current_auth
+    else:
+        res["authority_level"] = current_auth
+        res["production_usable"] = True
 
-    res["production_usable"] = True
+    res["served_authority_level"] = res["authority_level"]
+    res["served_production_usable"] = res["production_usable"]
+    res["served_projection_hash"] = _compute_served_projection_hash(res)
     return res

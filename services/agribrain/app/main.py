@@ -236,7 +236,7 @@ async def lifespan(app: FastAPI):
                 scheduler=_worker_scheduler,
                 lifecycle_factory=_build_autonomous_lifecycle_for_registered_plot,
                 run_cycle_kwargs_factory=_build_autonomous_run_kwargs_for_registered_plot,
-                poll_interval_seconds=max(5.0, _poll_s),
+                poll_interval_seconds=max(0.05, _poll_s),
             )
             _asmae_autonomous_worker.start()
             app.state.asmae_autonomous_worker = _asmae_autonomous_worker
@@ -658,7 +658,11 @@ _SNAPSHOT_RESPONSE_CACHE_LOCK = _threading.Lock()
 @app.get("/v2/plots/{plot_id}/snapshot")
 def api_v2_canonical_plot_snapshot(
     plot_id: str,
-    namespace: PlotNamespace = Depends(require_internal_service_request)
+    geometry_hash: Optional[str] = None,
+    valid_time: Optional[str] = None,
+    knowledge_cutoff_time: Optional[str] = None,
+    request: Request = None,
+    namespace: PlotNamespace = Depends(require_internal_service_request),
 ):
     """Retrieve canonical plot snapshot head for the authenticated namespace."""
     if namespace.plot_id != plot_id:
@@ -670,7 +674,73 @@ def api_v2_canonical_plot_snapshot(
         load_latest_plot_snapshot,
         evaluate_snapshot_admission,
     )
-    snapshot = load_latest_plot_snapshot(namespace, force_verify=True)
+
+    def _ctx_value(explicit: Any, query_keys: Tuple[str, ...], header_keys: Tuple[str, ...], attr_name: str) -> Any:
+        if explicit is not None and (hasattr(explicit, "isoformat") or str(explicit).strip()):
+            return explicit
+        if request is not None:
+            qparams = getattr(request, "query_params", None)
+            if qparams is not None:
+                for qk in query_keys:
+                    val = qparams.get(qk)
+                    if val is not None and str(val).strip():
+                        return val
+            hdrs = getattr(request, "headers", None)
+            if hdrs is not None:
+                for hk in header_keys:
+                    val = hdrs.get(hk)
+                    if val is not None and str(val).strip():
+                        return val
+            req_state = getattr(request, "state", None)
+            if req_state is not None:
+                val = getattr(req_state, attr_name, None)
+                if val is not None and (hasattr(val, "isoformat") or str(val).strip()):
+                    return val
+        ns_val = getattr(namespace, attr_name, None)
+        if ns_val is not None and (hasattr(ns_val, "isoformat") or str(ns_val).strip()):
+            return ns_val
+        return None
+
+    def _clean_temporal_or_str(val: Any) -> Any:
+        if val is None:
+            return None
+        if hasattr(val, "isoformat") and not isinstance(val, str):
+            return val
+        clean = str(val).strip()
+        return clean or None
+
+    eff_geometry_hash = _clean_temporal_or_str(
+        _ctx_value(
+            geometry_hash,
+            ("geometry_hash",),
+            ("X-Geometry-Hash", "x-geometry-hash"),
+            "geometry_hash",
+        )
+    )
+    eff_valid_time = _clean_temporal_or_str(
+        _ctx_value(
+            valid_time,
+            ("valid_time", "valid_time_T", "as_of"),
+            ("X-Valid-Time", "x-valid-time"),
+            "valid_time",
+        )
+    )
+    eff_knowledge_cutoff_time = _clean_temporal_or_str(
+        _ctx_value(
+            knowledge_cutoff_time,
+            ("knowledge_cutoff_time", "knowledge_cutoff_K", "knowledge_cutoff"),
+            ("X-Knowledge-Cutoff-Time", "x-knowledge-cutoff-time"),
+            "knowledge_cutoff_time",
+        )
+    )
+
+    snapshot = load_latest_plot_snapshot(
+        namespace,
+        geometry_hash=eff_geometry_hash,
+        force_verify=True,
+        valid_time=eff_valid_time,
+        knowledge_cutoff_time=eff_knowledge_cutoff_time,
+    )
     if snapshot is None:
         return {
             "available": False,
@@ -1806,7 +1876,13 @@ def _invalidate_hist_intel_cache_for_plot(namespace_key: str, plot_id: str) -> N
             _HIST_INTEL_RESPONSE_CACHE.pop(k, None)
 
 
-def _resolve_plot_world_model_runtime(plot_id: str, namespace: PlotNamespace) -> Dict[str, Any]:
+def _resolve_plot_world_model_runtime(
+    plot_id: str,
+    namespace: PlotNamespace,
+    *,
+    geometry_hash_hint: Optional[str] = None,
+    worldline_namespace: str = "default",
+) -> Dict[str, Any]:
     """Resolve authenticated 4-part plot scope, worldline, scene store, reconstructor, and V3.1 scoring pipeline."""
     if namespace.plot_id != plot_id:
         raise HTTPException(
@@ -1837,7 +1913,7 @@ def _resolve_plot_world_model_runtime(plot_id: str, namespace: PlotNamespace) ->
     from services.agribrain.world_model.canonical_worldline import CanonicalWorldlineService
 
     artifacts_dir = Path(os.getenv("AGRIBRAIN_ARTIFACTS_DIR") or (Path(__file__).resolve().parents[1] / "artifacts"))
-    ns_name = "default"
+    ns_name = str(worldline_namespace or "default").strip() or "default"
     scoped_report_dir = artifacts_dir / "archive_pilot_reports" / namespace.tenant_id / namespace.farm_id / plot_id
     summary_path = scoped_report_dir / "historical_state_intelligence_summary.json"
     summary_data: Dict[str, Any] = {}
@@ -1882,6 +1958,8 @@ def _resolve_plot_world_model_runtime(plot_id: str, namespace: PlotNamespace) ->
             if oq.get("geometry_hash"):
                 geometry_hash = str(oq["geometry_hash"]).strip()
                 break
+    if not geometry_hash and geometry_hash_hint:
+        geometry_hash = str(geometry_hash_hint).strip()
     if not geometry_hash:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -2199,6 +2277,8 @@ def _build_external_acquisition_adapter(
     farm_id: str,
     query_external_catalog: bool,
     refresh_weather: bool,
+    geometry_hash: Optional[str] = None,
+    worldline_namespace: Optional[str] = None,
 ):
     """Build SatelliteCatalogueAcquisitionAdapter wired to real CDSE STAC, Process API downloader, queue & ERA5."""
     from services.agribrain.layer05_asmae.history.acquisition_queue import (
@@ -2212,21 +2292,33 @@ def _build_external_acquisition_adapter(
         ContentAddressedObservationStore,
     )
 
+    eff_tenant_id = str(tenant_id or "").strip()
+    eff_farm_id = str(farm_id or "").strip()
+    eff_plot_id = str(plot_id or "").strip()
+    eff_geometry_hash = str(geometry_hash or ctx.get("geometry_hash") or "").strip()
+    eff_namespace = str(worldline_namespace or ctx.get("ns_name") or "default").strip() or "default"
+
     artifacts_dir = Path(ctx["artifacts_dir"])
     weather_cache_path = (
         artifacts_dir
         / "archive_pilot_reports"
-        / tenant_id
-        / farm_id
-        / plot_id
+        / eff_tenant_id
+        / eff_farm_id
+        / eff_plot_id
         / "historical_weather_cache.json"
     )
     observation_store = ContentAddressedObservationStore(artifacts_dir / "observation_store")
-    acquisition_queue = PersistentAcquisitionQueue(artifacts_dir / "acquisition_queue.sqlite3")
+    acquisition_queue = PersistentAcquisitionQueue(
+        artifacts_dir / "acquisition_queue.sqlite3",
+        default_tenant_id=eff_tenant_id,
+        default_farm_id=eff_farm_id,
+        default_namespace=eff_namespace,
+        default_geometry_hash=eff_geometry_hash,
+    )
     manifest_path = (
         artifacts_dir
         / "archive_catalogue_manifests"
-        / f"{plot_id}_cdse_2015_manifest.json"
+        / f"{eff_plot_id}_cdse_2015_manifest.json"
     )
 
     offline_env = os.getenv("AGRIBRAIN_OFFLINE", "0").strip().lower() in {"1", "true", "yes"}
@@ -2237,7 +2329,26 @@ def _build_external_acquisition_adapter(
     download_fn = None
     if not offline_env and has_cdse_creds:
         downloader = CDSEProcessBandDownloader(observation_store)
-        download_fn = downloader.download_item
+
+        def _scoped_download(
+            item: Mapping[str, Any],
+            target_root: Path,
+            *,
+            polygon_geojson: Optional[Mapping[str, Any]] = None,
+            plot_id: str = eff_plot_id,
+            geometry_hash: str = eff_geometry_hash,
+        ) -> Dict[str, Any]:
+            return downloader.download_item(
+                item,
+                target_root,
+                polygon_geojson=polygon_geojson if polygon_geojson is not None else ctx.get("polygon_geojson"),
+                plot_id=str(plot_id or eff_plot_id),
+                geometry_hash=str(geometry_hash or eff_geometry_hash),
+                tenant_id=eff_tenant_id,
+                farm_id=eff_farm_id,
+            )
+
+        download_fn = _scoped_download
 
     return SatelliteCatalogueAcquisitionAdapter(
         default_polygon_geojson=ctx.get("polygon_geojson"),
@@ -2261,7 +2372,12 @@ def _build_autonomous_lifecycle_for_registered_plot(plot_rec: Mapping[str, Any])
     f_id = str(plot_rec.get("farm_id") or "").strip()
     p_id = str(plot_rec.get("plot_id") or "").strip()
     ns = PlotNamespace(tenant_id=t_id, farm_id=f_id, plot_id=p_id)
-    ctx = _resolve_plot_world_model_runtime(p_id, ns)
+    ctx = _resolve_plot_world_model_runtime(
+        p_id,
+        ns,
+        geometry_hash_hint=plot_rec.get("geometry_hash"),
+        worldline_namespace=str(plot_rec.get("namespace") or "default"),
+    )
     offline_env = os.getenv("AGRIBRAIN_OFFLINE", "0").strip().lower() in {"1", "true", "yes"}
     ext_enabled = (
         not offline_env
@@ -2274,6 +2390,8 @@ def _build_autonomous_lifecycle_for_registered_plot(plot_rec: Mapping[str, Any])
         farm_id=f_id,
         query_external_catalog=ext_enabled,
         refresh_weather=ext_enabled,
+        geometry_hash=ctx.get("geometry_hash"),
+        worldline_namespace=ctx.get("ns_name"),
     )
     return AutonomousWorldModelLifecycle(
         worldline=ctx["worldline"],
@@ -2291,7 +2409,12 @@ def _build_autonomous_run_kwargs_for_registered_plot(plot_rec: Mapping[str, Any]
     f_id = str(plot_rec.get("farm_id") or "").strip()
     p_id = str(plot_rec.get("plot_id") or "").strip()
     ns = PlotNamespace(tenant_id=t_id, farm_id=f_id, plot_id=p_id)
-    ctx = _resolve_plot_world_model_runtime(p_id, ns)
+    ctx = _resolve_plot_world_model_runtime(
+        p_id,
+        ns,
+        geometry_hash_hint=plot_rec.get("geometry_hash"),
+        worldline_namespace=str(plot_rec.get("namespace") or "default"),
+    )
     dom_ctx = ctx.get("canonical_domain_ctx") or {}
     return {
         "polygon_geojson": ctx["polygon_geojson"],
@@ -2373,6 +2496,8 @@ async def api_v2_run_autonomous_world_model_cycle(
         farm_id=namespace.farm_id,
         query_external_catalog=bool(body_dict.get("query_external_catalog", query_ext_default)),
         refresh_weather=bool(body_dict.get("refresh_weather", query_ext_default)),
+        geometry_hash=ctx.get("geometry_hash"),
+        worldline_namespace=ctx.get("ns_name"),
     )
     lifecycle = AutonomousWorldModelLifecycle(
         worldline=ctx["worldline"],
@@ -2461,6 +2586,8 @@ def api_v2_asmae_scheduler_status(
 @app.get("/v2/asmae/acquisition-queue/status")
 def api_v2_asmae_acquisition_queue_status(
     plot_id: Optional[str] = Query(default=None),
+    farm_id: Optional[str] = Query(default=None),
+    geometry_hash: Optional[str] = Query(default=None),
     namespace: PlotNamespace = Depends(require_internal_service_request),
 ):
     """Inspect durable SQLite WAL historical acquisition queue & content-addressed observation store status."""
@@ -2471,15 +2598,41 @@ def api_v2_asmae_acquisition_queue_status(
         ContentAddressedObservationStore,
     )
 
+    eff_tenant_id = str(namespace.tenant_id or "").strip()
+    auth_farm_id = str(namespace.farm_id or "").strip()
+    if farm_id is not None and auth_farm_id and str(farm_id).strip() != auth_farm_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Query farm_id does not match authenticated farm_id",
+        )
+    eff_farm_id = str(farm_id if farm_id is not None else auth_farm_id).strip()
+    eff_plot_id = str(plot_id).strip() if plot_id is not None and str(plot_id).strip() else None
+    eff_geometry_hash = (
+        str(geometry_hash).strip() if geometry_hash is not None and str(geometry_hash).strip() else None
+    )
+
     artifacts_dir = Path(
         os.environ.get("AGRIBRAIN_ARTIFACTS_DIR") or (Path(__file__).resolve().parents[1] / "artifacts")
     )
     queue = PersistentAcquisitionQueue(artifacts_dir / "acquisition_queue.sqlite3")
     store = ContentAddressedObservationStore(artifacts_dir / "observation_store")
     return {
-        "tenant_id": namespace.tenant_id,
-        "queue": queue.get_queue_summary(plot_id=plot_id),
-        "observation_store": store.summary(),
+        "tenant_id": eff_tenant_id,
+        "farm_id": eff_farm_id or None,
+        "plot_id": eff_plot_id,
+        "geometry_hash": eff_geometry_hash,
+        "queue": queue.get_queue_summary(
+            plot_id=eff_plot_id,
+            tenant_id=eff_tenant_id or None,
+            farm_id=eff_farm_id or None,
+            geometry_hash=eff_geometry_hash,
+        ),
+        "observation_store": store.summary(
+            tenant_id=eff_tenant_id or None,
+            farm_id=eff_farm_id or None,
+            plot_id=eff_plot_id,
+            geometry_hash=eff_geometry_hash,
+        ),
     }
 
 

@@ -36,6 +36,15 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
 
 from services.agribrain.world_model.canonical_worldline import _parse_utc_iso
 
+try:
+    from services.agribrain.common.plot_namespace import (
+        LeaseLostError as SharedLeaseLostError,
+    )
+except ImportError:  # pragma: no cover - short PYTHONPATH fallback
+    from common.plot_namespace import (  # type: ignore[no-redef]
+        LeaseLostError as SharedLeaseLostError,
+    )
+
 SCHEDULER_CONTRACT_VERSION = "asmae_autonomous_scheduler_v4_2"
 DEFAULT_DB_FILENAME = "autonomous_scheduler_state.sqlite3"
 CYCLE_STATUS_VALUES = ("RUNNING", "COMPLETED", "FAILED", "INTERRUPTED")
@@ -50,7 +59,7 @@ class PlotCycleLockedError(AutonomousSchedulerError):
     """Raised when a 4-part plot scope is already actively locked by another worker."""
 
 
-class LeaseLostError(AutonomousSchedulerError):
+class LeaseLostError(SharedLeaseLostError, AutonomousSchedulerError):
     """Raised when a worker's plot lease expired or was superseded by a newer fencing generation."""
 
 
@@ -150,7 +159,8 @@ def compute_plot_scope_hash(
     f_id = str(farm_id or "").strip()
     p_id = str(plot_id or "").strip()
     g_hash = str(geometry_hash or "").strip()
-    ns = str(namespace or "default").strip() or "default"
+    ns_raw = str(namespace or "default").strip() or "default"
+    ns = "default" if ns_raw.lower() == "default" else ns_raw
     if not t_id or not f_id or not p_id or not g_hash:
         raise ValueError(
             f"complete_4part_scope_required:tenant_id={t_id},farm_id={f_id},plot_id={p_id},geometry_hash={g_hash}"
@@ -330,6 +340,11 @@ class PlotLeaseHandle:
         self._payload["lock_path"] = str(lock_path)
         self.lock_path = Path(lock_path)
         self.scope_hash: str = str(payload["scope_hash"])
+        self.tenant_id: str = str(payload.get("tenant_id") or "")
+        self.farm_id: str = str(payload.get("farm_id") or "")
+        self.plot_id: str = str(payload.get("plot_id") or "")
+        self.geometry_hash: str = str(payload.get("geometry_hash") or "")
+        self.namespace: str = str(payload.get("namespace") or "default")
         self.owner_token: str = str(payload["owner_token"])
         self.fencing_generation: int = int(payload["fencing_generation"])
         self.ttl_seconds: float = float(payload["ttl_seconds"])
@@ -675,7 +690,12 @@ class AutonomousLifecycleScheduler:
                                 f"pid={file_meta.get('pid')}:acquired_at={file_meta.get('acquired_at')}"
                             )
 
-                    fencing_gen = prev_gen + 1
+                    max_cycle_row = conn.execute(
+                        "SELECT COALESCE(MAX(fencing_generation), 0) AS max_gen FROM cycle_runs WHERE scope_hash = ?",
+                        (scope_hash,),
+                    ).fetchone()
+                    prev_cycle_gen = int(max_cycle_row["max_gen"] or 0) if max_cycle_row is not None else 0
+                    fencing_gen = max(prev_gen, prev_cycle_gen) + 1
                     conn.execute(
                         """
                         INSERT INTO plot_leases (
@@ -734,13 +754,16 @@ class AutonomousLifecycleScheduler:
         )
         try:
             if ledger is not None and hasattr(ledger, "advance_fencing_watermark"):
-                ledger.advance_fencing_watermark(
-                    plot_id=str(plot_id).strip(),
-                    tenant_id=str(tenant_id).strip(),
-                    farm_id=str(farm_id).strip(),
-                    geometry_hash=str(geometry_hash).strip(),
-                    fencing_generation=fencing_gen,
-                )
+                wm_kwargs: Dict[str, Any] = {
+                    "plot_id": str(plot_id).strip(),
+                    "tenant_id": str(tenant_id).strip(),
+                    "farm_id": str(farm_id).strip(),
+                    "geometry_hash": str(geometry_hash).strip(),
+                    "fencing_generation": fencing_gen,
+                }
+                if self._callable_accepts_kwarg(ledger.advance_fencing_watermark, "namespace"):
+                    wm_kwargs["namespace"] = str(namespace or "default").strip() or "default"
+                ledger.advance_fencing_watermark(**wm_kwargs)
             yield handle
         finally:
             with contextlib.suppress(Exception):
@@ -790,7 +813,8 @@ class AutonomousLifecycleScheduler:
         f_id = str(farm_id or "").strip()
         p_id = str(plot_id or "").strip()
         g_hash = str(geometry_hash or "").strip()
-        ns = str(namespace or "default").strip() or "default"
+        ns_raw = str(namespace or "default").strip() or "default"
+        ns = "default" if ns_raw.lower() == "default" else ns_raw
         scope_hash = compute_plot_scope_hash(t_id, f_id, p_id, g_hash, ns)
         cadence_s = max(60, int(cadence_seconds))
         now_dt = _utc_now(now_utc)
@@ -1827,7 +1851,8 @@ class AutonomousLifecycleScheduler:
         f_id = str(farm_id or "").strip()
         p_id = str(plot_id or "").strip()
         g_hash = str(geometry_hash or "").strip()
-        ns = str(namespace or "default").strip() or "default"
+        ns_raw = str(namespace or "default").strip() or "default"
+        ns = "default" if ns_raw.lower() == "default" else ns_raw
         scope_hash = compute_plot_scope_hash(t_id, f_id, p_id, g_hash, ns)
         now_dt = _utc_now(now_utc)
         eff_ttl = max(0.0, float(lock_ttl_seconds)) if lock_ttl_seconds is not None else self.lock_ttl_seconds
@@ -2128,7 +2153,7 @@ class AutonomousLifecycleScheduler:
                     "event_hypothesis_persistence": event_persist_meta,
                     "receipt": receipt,
                 }
-            except LeaseLostError:
+            except (LeaseLostError, SharedLeaseLostError):
                 # Worker lost its lease — NEVER mutate cycle_runs or registered_plots!
                 raise
             except Exception as exc:
@@ -2305,7 +2330,7 @@ class AutonomousLifecycleScheduler:
                 elif res.get("status") == "FAILED":
                     failed_count += 1
                 results.append(res)
-            except (PlotCycleLockedError, LeaseLostError) as exc:
+            except (PlotCycleLockedError, LeaseLostError, SharedLeaseLostError) as exc:
                 locked_skipped_count += 1
                 results.append({
                     "status": "LOCKED_SKIPPED" if isinstance(exc, PlotCycleLockedError) else "LEASE_LOST",

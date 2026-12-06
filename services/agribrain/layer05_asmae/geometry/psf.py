@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
+from typing import Dict, Iterable, Optional, Tuple
 
 
 # ── Sensor PSF Parameters ───────────────────────────────────────────────────
@@ -31,6 +31,12 @@ S2_PSF_SIGMA_M = {
     "B05": 10.0, "B06": 10.0, "B07": 10.0, "B8A": 10.0,    # 20m bands
     "B11": 10.0, "B12": 10.0,                                # 20m SWIR
     "B01": 30.0, "B09": 30.0, "B10": 30.0,                  # 60m bands
+}
+
+S2_INDEX_PSF_SIGMA_M = {
+    "NDVI": 5.0, "EVI": 5.0, "NDWI": 5.0,
+    "NDRE": 10.0, "REIP": 10.0, "NDMI": 10.0,
+    "BSI": 10.0, "NBR": 10.0, "NDSI": 10.0,
 }
 
 S1_PSF_SIGMA_M = {
@@ -117,13 +123,16 @@ def get_psf_model(
     sensor: str,
     band: str = "",
     custom_sigma_m: Optional[float] = None,
+    native_resolution_m: Optional[float] = None,
 ) -> PSFModel:
-    """Get the appropriate PSF model for a sensor/band.
+    """Get the appropriate PSF model for a sensor/band or native resolution.
 
     Args:
         sensor: "S2", "S1", "S5P", or "EXTERNAL".
         band: Optional band name for band-specific PSF.
         custom_sigma_m: Override sigma if provided.
+        native_resolution_m: Optional native pixel size (m) used when ``band``
+            is omitted or unmapped (e.g., 10m -> 5.0m, 20m -> 10.0m, 60m -> 30.0m).
 
     Returns:
         PSFModel instance.
@@ -131,18 +140,59 @@ def get_psf_model(
     if custom_sigma_m is not None:
         return PSFModel(sensor=sensor, band=band, sigma_m=custom_sigma_m)
 
-    if sensor == "S2":
-        sigma = S2_PSF_SIGMA_M.get(band, 5.0)  # Default to 10m-band PSF
-    elif sensor == "S1":
-        sigma = S1_PSF_SIGMA_M.get(band, 7.5)
-    elif sensor == "S5P":
-        sigma = S5P_PSF_SIGMA_M.get(band, 1750.0)
-    elif sensor == "EXTERNAL":
-        sigma = 0.5  # External imagery assumed sharp
+    sensor_key = str(sensor or "").strip().upper()
+    band_key = str(band or "").strip().upper()
+    has_res = (
+        native_resolution_m is not None
+        and isinstance(native_resolution_m, (int, float))
+        and math.isfinite(float(native_resolution_m))
+        and float(native_resolution_m) > 0.0
+    )
+
+    if sensor_key == "S2":
+        if band_key in S2_PSF_SIGMA_M:
+            sigma = S2_PSF_SIGMA_M[band_key]
+        elif band_key in S2_INDEX_PSF_SIGMA_M:
+            sigma = S2_INDEX_PSF_SIGMA_M[band_key]
+        elif has_res:
+            sigma = 0.5 * float(native_resolution_m)
+        else:
+            sigma = 5.0  # Default to 10m-band PSF
+    elif sensor_key == "S1":
+        if band_key in S1_PSF_SIGMA_M:
+            sigma = S1_PSF_SIGMA_M[band_key]
+        elif has_res and float(native_resolution_m) != 10.0:
+            sigma = 0.75 * float(native_resolution_m)
+        else:
+            sigma = 7.5
+    elif sensor_key == "S5P":
+        band_lower = str(band or "").strip().lower()
+        if band_lower in S5P_PSF_SIGMA_M:
+            sigma = S5P_PSF_SIGMA_M[band_lower]
+        elif has_res:
+            sigma = 0.5 * float(native_resolution_m)
+        else:
+            sigma = 1750.0
+    elif sensor_key == "EXTERNAL":
+        sigma = 0.5 * float(native_resolution_m) if has_res else 0.5
     else:
-        sigma = 5.0  # Fallback
+        sigma = 0.5 * float(native_resolution_m) if has_res else 5.0
 
     return PSFModel(sensor=sensor, band=band, sigma_m=sigma)
+
+
+def get_psf_models_by_resolution_group(
+    sensor: str,
+    bands: Iterable[str],
+    native_resolution_m: Optional[float] = None,
+) -> Dict[float, PSFModel]:
+    """Return cached PSFModel instances keyed by sigma_m for a multi-band set."""
+    grouped: Dict[float, PSFModel] = {}
+    for band in bands:
+        model = get_psf_model(sensor, band=str(band), native_resolution_m=native_resolution_m)
+        if model.sigma_m not in grouped:
+            grouped[model.sigma_m] = model
+    return grouped
 
 
 def get_default_psf_sigma(sensor: str) -> float:

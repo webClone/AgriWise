@@ -1,0 +1,328 @@
+{
+  "level": "Q4",
+  "fingerprint": "671f690e5145702760fb8365eca1570e8665439135da0dc7030c03ce6a9ee705",
+  "cache_hit": false,
+  "status": "PASSED",
+  "exit_code": 0,
+  "duration_seconds": 1779.211,
+  "source_identity": {
+    "head_commit": "f5a69a418a536d199c0df649bfe7c5b29afef5c1",
+    "dirty_file_count": 89,
+    "dirty_tree_sha256": "6438cac0eff53a1fccb198e71a052494a123c1301082d14899545b455f17dbd6"
+  },
+  "changed_files": [
+    ".agents/",
+    ".vscode/",
+    "AgriWise_AgriBrain_Complete_Master_Monograph_FR_R2_MESIA_WorldModel.docx",
+    "asmae_world_model_v45_scientific_and_operational_convergence_receipt.md",
+    "docs/ASMAE_PR32_P1_AUTHORITY_HUD_REVIEW_2026-11-19.md",
+    "findings/",
+    "plan/0001-feat-asmae-ir04-add-defensive-per-state-cell-evidenc.patch",
+    "plan/0001-fix-asmae-resolve-IR04-5CC-P0-01-Ed25519-admission-k.patch",
+    "plan/0002-fix-asmae-resolve-IR04-X01-legacy-evidence-trust-roo.patch",
+    "plan/ASMAE_C75213E_INDEPENDENT_SOURCE_REVIEW.md",
+    "plan/ASMAE_H01_H12_B636801_INDEPENDENT_SOURCE_REVIEW.md",
+    "plan/ASMAE_IR04_BATCH_A_IMPLEMENTATION_RECEIPT_2026-11-19 (1).md",
+    "plan/ASMAE_IR04_BATCH_A_IMPLEMENTATION_RECEIPT_2026-11-19.md",
+    "plan/ASMAE_IR04_IR08_ENGINE_INTEGRATION_RECEIPT_2026-11-19.md",
+    "plan/ASMAE_IR04_IR08_ENGINE_INTEGRATION_TRACKER_2026-11-19.json",
+    "plan/ASMAE_IR04_IR08_NEXT_BATCH_SPEC_2026-11-19.md",
+    "plan/ASMAE_IR04_IR08_PR32_DEEP_CHECK_TRACKER_2026-11-19.json",
+    "plan/ASMAE_IR04_R03_R04_1D1112_INDEPENDENT_REVIEW_2026-11-19.md",
+    "plan/ASMAE_PR32_DEEP_CHECK_AND_NATIVE_GRID_REMEDIATION_2026-11-19.md",
+    "plan/ASMAE_PR32_P1_AUTHORITY_HUD_REVIEW_2026-11-19.md",
+    "plan/ASMAE_PR32_P1_AUTHORITY_HUD_TRACKER_2026-11-19.json",
+    "plan/ASMAE_REMEDIATION_PROGRESS_2026-11-18.md",
+    "plan/ASMAE_REMEDIATION_PROGRESS_2026-11-19.md",
+    "plan/ASMAE_REMEDIATION_PROGRESS_TRACKER_2026-11-19.json",
+    "plan/ASMAE_REMEDIATION_PROGRESS_TRACKER_BATCH_A_2026-11-19 (1).json",
+    "plan/ASMAE_REMEDIATION_PROGRESS_TRACKER_BATCH_A_2026-11-19.json",
+    "plan/AgriBrain_WIP_Package_Register_52_9419d54_2026-11-10.json",
+    "plan/Akaloris_AgriBrain_Layer1_Formal_Scientific_Contracts_R6_2026-11-09.md",
+    "plan/Akaloris_AgriBrain_Layer1_Scientific_Contracts_Deep_Audit_R5_2026-11-06.md",
+    "plan/P02_DESIGN_SYSTEM_AND_WORKSPACE_SHELL_SPECIFICATION.md",
+    "plan/PR28_1630199_Independent_Deepcheck_2026-11-09.md",
+    "plan/PR28_2590bf7_Independent_R11_Scientific_Audit.md",
+    "plan/PR28_5e8830c_Independent_R9_Deep_Review.md",
+    "plan/PR28_Independent_Scientific_Deep_Review_2026-11-09.md",
+    "plan/PR28_d7b098a_Independent_R10_Deepcheck.md",
+    "plan/R6_T01_T12_Execution_Report_2026-11-09.md",
+    "plan/R6_T07_Historical_Publication_Fixture_2026-11-09.md",
+    "plan/README_Akaloris_L1_R6_Harness.md",
+    "plan/akaloris_layer1_r5_falsification_manifest.json",
+    "plan/asmae_ir04_5ccca4a_to_bfe56c9_security_remediation.patch",
+    "plan/layer1_r5_harness_selfcheck.txt",
+    "plan/layer1_r5_harness_strict_gate_proof.txt",
+    "plan/r6_first12/",
+    "plan/r6_t07/",
+    "services/agribrain/app/main.py",
+    "services/agribrain/common/plot_namespace.py",
+    "services/agribrain/layer0/archive/scene_manifest.py",
+    "services/agribrain/layer0/data_gateway/refresh_worker.py",
+    "services/agribrain/layer05_asmae/CONTRACT.md",
+    "services/agribrain/layer05_asmae/assimilation/filter.py",
+    "services/agribrain/layer05_asmae/background_jobs.py",
+    "services/agribrain/layer05_asmae/bma/physics_experts.py",
+    "services/agribrain/layer05_asmae/bma/posterior.py",
+    "services/agribrain/layer05_asmae/cache.py",
+    "services/agribrain/layer05_asmae/config.py",
+    "services/agribrain/layer05_asmae/constraints/radiometric.py",
+    "services/agribrain/layer05_asmae/contracts.py",
+    "services/agribrain/layer05_asmae/cross_layer_intelligence.py",
+    "services/agribrain/layer05_asmae/deterministic.py",
+    "services/agribrain/layer05_asmae/engine.py",
+    "services/agribrain/layer05_asmae/evidence_classifier.py",
+    "services/agribrain/layer05_asmae/geometry/coregistration.py",
+    "services/agribrain/layer05_asmae/geometry/external_scene_loader.py",
+    "services/agribrain/layer05_asmae/geometry/operator_builder.py",
+    "services/agribrain/layer05_asmae/geometry/operator_diagnostics.py",
+    "services/agribrain/layer05_asmae/geometry/psf.py",
+    "services/agribrain/layer05_asmae/geometry/s1_scene_loader.py",
+    "services/agribrain/layer05_asmae/geometry/s2_scene_loader.py",
+    "services/agribrain/layer05_asmae/geometry/s5p_scene_loader.py",
+    "services/agribrain/layer05_asmae/geometry/scene_stack_builder.py",
+    "services/agribrain/layer05_asmae/geometry/spatial_reference.py",
+    "services/agribrain/layer05_asmae/history/acquisition_queue.py",
+    "services/agribrain/layer05_asmae/history/archive_bootstrap_service.py",
+    "services/agribrain/layer05_asmae/history/archive_completeness.py",
+    "services/agribrain/layer05_asmae/history/archive_metrics_store.py",
+    "services/agribrain/layer05_asmae/history/archive_operator_builder.py",
+    "services/agribrain/layer05_asmae/history/archive_scheduler_service.py",
+    "services/agribrain/layer05_asmae/history/autonomous_lifecycle.py",
+    "services/agribrain/layer05_asmae/history/autonomous_scheduler.py",
+    "services/agribrain/layer05_asmae/history/controlled_learning.py",
+    "services/agribrain/layer05_asmae/history/historical_event_memory.py",
+    "services/agribrain/layer05_asmae/history/historical_retrovalidation.py",
+    "services/agribrain/layer05_asmae/history/historical_state_reconstructor.py",
+    "services/agribrain/layer05_asmae/history/independent_field_validation.py",
+    "services/agribrain/layer05_asmae/history/physical_observation_store.py",
+    "services/agribrain/layer05_asmae/history/prospective_forecast_ledger.py",
+    "services/agribrain/layer05_asmae/history/prospective_scoring_pipeline.py",
+    "services/agribrain/layer05_asmae/history/world_model_contracts.py",
+    "services/agribrain/layer05_asmae/history/worldline_service.py",
+    "services/agribrain/layer05_asmae/invariants.py",
+    "services/agribrain/layer05_asmae/layer05_asmae.md",
+    "services/agribrain/layer05_asmae/observation/dispatcher.py",
+    "services/agribrain/layer05_asmae/observation/pixel_extraction.py",
+    "services/agribrain/layer05_asmae/plot_snapshot_store.py",
+    "services/agribrain/layer05_asmae/plot_state.py",
+    "services/agribrain/layer05_asmae/reintegration.py",
+    "services/agribrain/layer05_asmae/resilient_posterior.py",
+    "services/agribrain/layer05_asmae/retrovalidation/calibration_score.py",
+    "services/agribrain/layer05_asmae/retrovalidation/engine.py",
+    "services/agribrain/layer05_asmae/retrovalidation/event_retrovalidation.py",
+    "services/agribrain/layer05_asmae/retrovalidation/future_projection.py",
+    "services/agribrain/layer05_asmae/retrovalidation/yearly_backtest.py",
+    "services/agribrain/layer05_asmae/runner.py",
+    "services/agribrain/layer05_asmae/schema.py",
+    "services/agribrain/layer05_asmae/snapshot_store.py",
+    "services/agribrain/layer05_asmae/state/descriptors.py",
+    "services/agribrain/layer05_asmae/tests/test_asmae_v45_gate1_wave1a.py",
+    "services/agribrain/layer05_asmae/tests/test_asmae_v45_gate1_wave1b.py",
+    "services/agribrain/layer05_asmae/tests/test_asmae_v45_gate2_acq.py",
+    "services/agribrain/layer05_asmae/tests/test_asmae_v45_gate2_fencing_anchor.py",
+    "services/agribrain/layer05_asmae/tests/test_asmae_v45_gate3_convergence.py",
+    "services/agribrain/layer05_asmae/tests/test_scientific_publication_integrity_gates.py",
+    "services/agribrain/layer05_asmae/tests/test_v42_archive_and_events.py",
+    "services/agribrain/layer05_asmae/tests/test_v4_autonomous_intelligence.py",
+    "services/agribrain/layer05_asmae/truth_contract.py",
+    "services/agribrain/layer10_sire/runner.py",
+    "services/agribrain/layer10_sire/surfaces/asmae.py",
+    "services/agribrain/layer10_sire/surfaces/historical.py",
+    "services/agribrain/layer10_sire/surfaces/resolution.py",
+    "services/agribrain/mesia/data/celestrak_gnss_tles.txt",
+    "services/agribrain/orchestrator_v2/runner.py",
+    "services/agribrain/scientific_contracts/state_schema_ref.py",
+    "services/agribrain/tests/test_r5_0_revision3_identity_watchdog.py",
+    "services/agribrain/world_model/canonical_worldline.py",
+    "src/app/api/agribrain/run/route.ts",
+    "src/app/api/agribrain/surfaces/latest/route.ts",
+    "src/hooks/useLayer10.ts",
+    "src/hooks/useParcelAssessment.tsx",
+    "src/lib/agribrain/layer10-request-state.mjs",
+    "src/lib/agribrain/parcel-assessment-contract.mjs",
+    "src/lib/agribrain/parcel-assessment-contract.ts",
+    "src/lib/agribrain/source-policy-display-resolver.ts",
+    "tests/frontend/v45_gate1_authority_isolation.test.mjs"
+  ],
+  "escalation_reasons": [
+    "shared_authority_trigger:services/agribrain/common/plot_namespace.py",
+    "shared_authority_trigger:services/agribrain/layer05_asmae/contracts.py",
+    "shared_authority_trigger:services/agribrain/layer05_asmae/history/world_model_contracts.py",
+    "shared_authority_trigger:services/agribrain/layer05_asmae/plot_snapshot_store.py",
+    "shared_authority_trigger:services/agribrain/layer05_asmae/schema.py",
+    "shared_authority_trigger:services/agribrain/layer05_asmae/snapshot_store.py",
+    "shared_authority_trigger:services/agribrain/scientific_contracts/state_schema_ref.py",
+    "shared_authority_trigger:services/agribrain/world_model/canonical_worldline.py"
+  ],
+  "selected_test_count": 1,
+  "selected_tests": [
+    "services/agribrain"
+  ],
+  "run_full_frontend": true,
+  "run_tsc": true,
+  "collection_summary": {
+    "collected": 0,
+    "passed": 3009,
+    "failed": 0,
+    "errors": 0,
+    "skipped": 0,
+    "deselected": 3009,
+    "warnings": 17
+  },
+  "top_slowest": [
+    {
+      "seconds": 48.99,
+      "phase": "call",
+      "nodeid": "services/agribrain/tests/test_polygon_raster_coverage_and_job_latching.py::test_historical_asmae_raster_matches_ndvi_clean_coverage"
+    },
+    {
+      "seconds": 45.64,
+      "phase": "call",
+      "nodeid": "services/agribrain/layer05_asmae/tests/test_asmae_historical_state_intelligence.py::test_fastapi_historical_intelligence_endpoint_auth_and_tenant_isolation"
+    },
+    {
+      "seconds": 41.41,
+      "phase": "call",
+      "nodeid": "services/agribrain/layer05_asmae/tests/test_seasonal_event_retrovalidation.py::test_yearly_backtest_with_seasonal_matrix"
+    },
+    {
+      "seconds": 40.7,
+      "phase": "call",
+      "nodeid": "services/agribrain/layer05_asmae/tests/test_v3_enkf_vectorization.py::test_v41_spatial_tile_partition_invariance_and_benchmark_workload_labeling"
+    },
+    {
+      "seconds": 38.13,
+      "phase": "call",
+      "nodeid": "services/agribrain/mesia/tests/test_mesia_full_pipeline_verification.py::TestAgriBrain11LayerDiagnosticRouting::test_diagnostic_layers_all_present_and_properly_governed"
+    },
+    {
+      "seconds": 37.94,
+      "phase": "call",
+      "nodeid": "services/agribrain/mesia/tests/test_mesia_truth_and_security.py::test_asmae_proposals_advisory_only"
+    },
+    {
+      "seconds": 37.88,
+      "phase": "call",
+      "nodeid": "services/agribrain/mesia/tests/test_mesia_production_capture_pipeline.py::test_cross_tenant_isolation_in_pipeline"
+    },
+    {
+      "seconds": 37.59,
+      "phase": "call",
+      "nodeid": "services/agribrain/mesia/tests/test_mesia_pipeline_scenarios.py::TestScenarioHCoverageGraphAndReceiverManifest::test_coverage_graph_in_scan_plot_spectrum"
+    },
+    {
+      "seconds": 27.07,
+      "phase": "call",
+      "nodeid": "services/agribrain/mesia/tests/test_mesia_pipeline_scenarios.py::TestScenarioPTwoStateDecouplingAndNoiseSeparation::test_scan_plot_spectrum_returns_asmae_guidance_and_diagnostic_routing"
+    },
+    {
+      "seconds": 26.97,
+      "phase": "call",
+      "nodeid": "services/agribrain/layer05_asmae/tests/test_v3_prospective_scoring.py::test_v43_p1_05_bitemporal_per_issuance_crop_chronology_blocks_scoring_time_promotion"
+    },
+    {
+      "seconds": 26.81,
+      "phase": "call",
+      "nodeid": "services/agribrain/layer05_asmae/tests/test_v3_prospective_scoring.py::test_v43_p1_06_verified_crop_cycles_govern_qualification_not_calendar_quarters"
+    },
+    {
+      "seconds": 26.56,
+      "phase": "call",
+      "nodeid": "services/agribrain/mesia/tests/test_mesia_full_pipeline_verification.py::TestFullPipelineMultiRadioExecution::test_full_pipeline_end_to_end_with_physical_in_situ_feeds"
+    },
+    {
+      "seconds": 26.48,
+      "phase": "call",
+      "nodeid": "services/agribrain/mesia/tests/test_mesia_asmae_observation_boundary.py::TestEndToEndMesiaProposalReceipts::test_scan_plot_spectrum_embeds_dispatch_receipts"
+    },
+    {
+      "seconds": 26.01,
+      "phase": "call",
+      "nodeid": "services/agribrain/mesia/tests/test_mesia_truth_and_security.py::test_truth_envelopes_injected_in_observatory_scan"
+    },
+    {
+      "seconds": 24.64,
+      "phase": "call",
+      "nodeid": "services/agribrain/mesia/tests/test_mesia_full_pipeline_verification.py::TestTwoStateDecouplingAndMetrology::test_two_state_decoupling_matrix_zero_leakage"
+    },
+    {
+      "seconds": 24.32,
+      "phase": "call",
+      "nodeid": "services/agribrain/mesia/tests/test_mesia_production_capture_pipeline.py::test_authenticated_http_upload_to_storage_to_scan_pipeline"
+    },
+    {
+      "seconds": 23.79,
+      "phase": "call",
+      "nodeid": "services/agribrain/layer05_asmae/tests/test_v4_autonomous_intelligence.py::test_v42_p1_01_p1_02_e2e_real_ledger_scores_flow_to_13state_replay_and_persist_validation"
+    },
+    {
+      "seconds": 23.29,
+      "phase": "call",
+      "nodeid": "services/agribrain/mesia/tests/test_mesia_production_capture_pipeline.py::test_missing_companion_manifest_fails_closed"
+    },
+    {
+      "seconds": 21.79,
+      "phase": "call",
+      "nodeid": "services/agribrain/layer05_asmae/tests/test_v3_enkf_vectorization.py::test_benchmark_enkf_production_workloads_up_to_67k"
+    },
+    {
+      "seconds": 19.06,
+      "phase": "call",
+      "nodeid": "services/agribrain/layer05_asmae/tests/test_asmae_ir05_genuine_provider_qualification.py::ASMAEIR05GenuineProviderQualificationTests::test_gate_b_11_real_historical_benchmark_exact_api_qualification"
+    },
+    {
+      "seconds": 18.21,
+      "phase": "call",
+      "nodeid": "services/agribrain/layer05_asmae/tests/test_v3_prospective_scoring.py::test_v4_p1_06_independent_observations_unpooled_channels_and_multi_season_gate"
+    },
+    {
+      "seconds": 17.09,
+      "phase": "call",
+      "nodeid": "services/agribrain/layer05_asmae/tests/test_v3_prospective_scoring.py::test_v31_continuous_qualification_gates_progression"
+    },
+    {
+      "seconds": 17.04,
+      "phase": "call",
+      "nodeid": "services/agribrain/layer05_asmae/tests/test_asmae_v45_gate2_fencing_anchor.py::test_lifecycle_run_cycle_fencing_propagation_blocks_stale_at_every_write_boundary"
+    },
+    {
+      "seconds": 15.67,
+      "phase": "call",
+      "nodeid": "services/agribrain/mesia/tests/test_mesia_production_capture_pipeline.py::test_cross_farm_isolation_in_pipeline"
+    },
+    {
+      "seconds": 15.0,
+      "phase": "call",
+      "nodeid": "services/agribrain/layer05_asmae/tests/test_v3_prospective_scoring.py::test_v44b_canonical_crop_interval_record_id_flows_through_actual_issuance_writer_to_two_season_gate"
+    },
+    {
+      "seconds": 14.66,
+      "phase": "call",
+      "nodeid": "services/agribrain/mesia/tests/test_mesia_production_capture_pipeline.py::test_altered_metadata_fails_closed_in_scanner"
+    },
+    {
+      "seconds": 14.59,
+      "phase": "call",
+      "nodeid": "services/agribrain/layer05_asmae/tests/test_v3_enkf_vectorization.py::test_benchmark_enkf_scaling_multi_scale_matrix"
+    },
+    {
+      "seconds": 14.05,
+      "phase": "call",
+      "nodeid": "services/agribrain/mesia/tests/test_mesia_pipeline_scenarios.py::TestScenarioPTwoStateDecouplingAndNoiseSeparation::test_mesia_temporal_dynamics_and_agricultural_scheduler"
+    },
+    {
+      "seconds": 12.87,
+      "phase": "call",
+      "nodeid": "services/agribrain/layer05_asmae/tests/test_asmae_historical_state_intelligence.py::test_incremental_13_state_equivalence_vs_cold_full_history"
+    },
+    {
+      "seconds": 12.1,
+      "phase": "call",
+      "nodeid": "services/agribrain/layer05_asmae/tests/test_asmae_historical_state_intelligence.py::test_late_arrival_2020_after_2026_publication_non_destructive_replay"
+    }
+  ],
+  "failures": [],
+  "full_log_path": "C:\\Users\\E-C\\Desktop\\agriwise\\.pytest_cache\\aeif_qe\\logs\\671f690e5145702760fb8365eca1570e8665439135da0dc7030c03ce6a9ee705.log",
+  "receipt_path": "C:\\Users\\E-C\\Desktop\\agriwise\\.pytest_cache\\aeif_qe\\receipts\\671f690e5145702760fb8365eca1570e8665439135da0dc7030c03ce6a9ee705.json"
+}

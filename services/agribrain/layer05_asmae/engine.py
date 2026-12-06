@@ -80,6 +80,15 @@ def production_mode_allowed(mode: str, permissions: Dict[str, Any]) -> bool:
     )
 
 
+def _is_test_override_active(inp: Any) -> bool:
+    """Explicit test-override gate; never inferred from plot_id/run_id substrings."""
+    return bool(
+        getattr(inp, "is_test_override", False)
+        or os.environ.get("ASMAE_TEST_OVERRIDE", "").strip().lower() == "true"
+        or os.environ.get("AGRIBRAIN_ENV", "").strip().lower() == "test"
+    )
+
+
 class ASMAEEngine:
     """The central execution engine for the Adaptive Scientific MicroZone Assimilation Engine."""
 
@@ -105,6 +114,22 @@ class ASMAEEngine:
         """Execute the full ASMAE scientific pipeline."""
         self.plot_id = inp.plot_id
         self.is_pseudo = getattr(inp, "is_pseudo", False)
+        self._scene_stack = None
+        self._production_scenes = []
+        self._production_scene_records = []
+        self._operators = []
+        self._coreg_results = None
+        self._operator_diagnostics = None
+        self._operator_degraded = False
+        self._resolution_decision = None
+        self._graph = None
+        self._priors = {}
+        self._state_result = {}
+        self._consistency_result = {}
+        self._bma_result = {}
+        self._scene_stack_status = None
+        self._selected_bundle = None
+        self._spatial_block_reason = None
 
         provenance = ASMAEProvenance(
             run_id=inp.run_id,
@@ -117,14 +142,9 @@ class ASMAEEngine:
         self._audit("pipeline", "starting", run_id=inp.run_id, mode=inp.mode)
 
         import time
-        import os
         start_time = time.perf_counter()
         is_quick_visual = (inp.mode == "quick_visual")
-        is_test_override = (
-            bool(getattr(inp, "is_test_override", False)) or
-            os.environ.get("ASMAE_TEST_OVERRIDE") == "true" or
-            os.environ.get("AGRIBRAIN_ENV") == "test"
-        )
+        is_test_override = _is_test_override_active(inp)
 
         def check_timeout():
             if inp.geometry_hash == "geom_timeout":
@@ -185,6 +205,7 @@ class ASMAEEngine:
 
             # ── Step 3: Resolution selection ────────────────────────
             self._audit("resolution_ladder", "starting")
+            retro_scores = self._resolve_retro_scores(inp)
             if scene_stack_status.mode == "degraded_mean_only":
                 # V79A P0-2: Mean-only → degraded 10m lock
                 resolution_decision = ResolutionDecision(
@@ -343,6 +364,7 @@ class ASMAEEngine:
             production_usable, production_reason = self._compute_production_usable(
                 scene_stack_status, consistency_result, retro_result,
                 bma_result, state_result,
+                is_test_override=is_test_override,
             )
 
             # ── Step 11: Weak labels ─────────────────────────────────
@@ -365,6 +387,7 @@ class ASMAEEngine:
                 production_usable, production_reason,
                 mode=inp.mode,
                 bundle=bundle,
+                is_test_override=is_test_override,
             )
 
             # ── Step 12: Assemble output ─────────────────────────────
@@ -380,6 +403,8 @@ class ASMAEEngine:
                 diagnostics=diagnostics,
                 scene_stack_status=scene_stack_status,
                 bundle=bundle,
+                retro_scores=retro_scores,
+                is_test_override=is_test_override,
             )
             check_timeout()
 
@@ -430,11 +455,15 @@ class ASMAEEngine:
             )
             check_timeout()
 
-            # Finalize provenance
-            provenance.completed_at = datetime.now(timezone.utc)
+            # Finalize provenance with invariant violations (hash & operator refs were set in _assemble_output)
             provenance.audit_log = self._audit_log
-            provenance.compute_content_hash()
-            output.provenance = provenance.to_dict()
+            if isinstance(output.provenance, dict):
+                output.provenance["invariant_violations"] = provenance.invariant_violations
+                output.provenance["audit_log"] = provenance.audit_log
+            else:
+                provenance.completed_at = datetime.now(timezone.utc)
+                provenance.compute_content_hash()
+                output.provenance = provenance.to_dict()
 
             return output
 
@@ -744,11 +773,15 @@ class ASMAEEngine:
     def _compute_production_usable(
         self, scene_stack_status, consistency_result,
         retro_result, bma_result, state_result,
+        is_test_override: bool = False,
     ) -> tuple:
         """Determine if output is production-usable.
 
         Returns (bool, reason_string).
         """
+        if is_test_override:
+            self._production_block_reasons = ["TEST_OVERRIDE_ACTIVE"]
+            return False, "test_override_active_blocks_certification"
         if getattr(self, "is_pseudo", False):
             self._production_block_reasons = ["PSEUDO_SCENE_FALLBACK"]
             return False, "pseudo_scene_fallback_mode"
@@ -960,6 +993,38 @@ class ASMAEEngine:
 
         return operators
 
+    @staticmethod
+    def _resolve_retro_scores(inp: ASMAEInput) -> Dict[int, float]:
+        """Resolve run-scoped retrovalidation scores from ASMAEInput without mutating self."""
+        retro_scores: Dict[int, float] = {}
+        residuals = getattr(inp, "retrovalidation_residuals", {}) or {}
+        if isinstance(residuals, dict):
+            for k, v in residuals.items():
+                try:
+                    res_key = int(k)
+                    retro_scores[res_key] = float(v)
+                except (ValueError, TypeError):
+                    pass
+            val = (
+                residuals.get("retro_score")
+                or residuals.get("mean_retro_score")
+                or residuals.get("res")
+                or residuals.get("r2")
+            )
+            if val is not None:
+                retro_scores[1] = float(val)
+
+        if not retro_scores and getattr(inp, "archive_metrics", None):
+            arch_m = inp.archive_metrics
+            r2_val = (
+                arch_m.get("r2")
+                or arch_m.get("retro_score")
+                or arch_m.get("historical_retro_r2")
+            )
+            if r2_val is not None:
+                retro_scores[1] = float(r2_val)
+        return retro_scores
+
     def _evaluate_resolution_ladder(
         self, scenes: list, operators: list, inp: ASMAEInput,
     ) -> ResolutionDecision:
@@ -978,27 +1043,7 @@ class ASMAEEngine:
                 polygon_points=polygon_points,
             )
 
-        # Resolve retro_scores from inp.retrovalidation_residuals (BC.10.17 P2.1)
-        retro_scores = {}
-        residuals = getattr(inp, "retrovalidation_residuals", {}) or {}
-        if isinstance(residuals, dict):
-            for k, v in residuals.items():
-                try:
-                    res_key = int(k)
-                    retro_scores[res_key] = float(v)
-                except ValueError:
-                    pass
-            val = residuals.get("retro_score") or residuals.get("mean_retro_score") or residuals.get("res") or residuals.get("r2")
-            if val is not None:
-                r2_f = float(val)
-                retro_scores[1] = r2_f
-
-        if not retro_scores and getattr(inp, "archive_metrics", None):
-            arch_m = inp.archive_metrics
-            r2_val = arch_m.get("r2") or arch_m.get("retro_score") or arch_m.get("historical_retro_r2")
-            if r2_val is not None:
-                r2_f = float(r2_val)
-                retro_scores[1] = r2_f
+        retro_scores = self._resolve_retro_scores(inp)
 
         decision = select_resolution(
             inp=inp,
@@ -1176,9 +1221,15 @@ class ASMAEEngine:
             n_zone_cols=n_zone_cols,
         )
 
+        graph._synthetic_empty_scene_grid = not bool(production_scenes)
         self._graph = graph
         self._biophysical_profiles = biophysical_profiles
-        return graph.summary()
+        summary = graph.summary()
+        if not production_scenes and isinstance(summary, dict):
+            summary["synthetic_empty_scene_grid"] = True
+            summary["diagnostic_only"] = True
+            summary["spatial_support_verified"] = False
+        return summary
 
     def _build_selected_bundle(
         self, scenes: list, operators_10m: list,
@@ -1653,12 +1704,23 @@ class ASMAEEngine:
         causal_result, bma_result, weak_labels,
         production_usable, production_reason, mode: str = "shadow",
         bundle: Optional[SelectedOperatorBundle] = None,
+        is_test_override: bool = False,
     ) -> dict:
         """Build comprehensive diagnostics dict for V80+ consumption."""
+        if is_test_override:
+            production_usable = False
+            production_reason = "test_override_active_blocks_certification"
         scientific_pass = production_usable
-        layer1_export_allowed = scientific_pass and mode != "shadow"
-        state_update_allowed = scientific_pass and mode != "shadow"
-        weak_label_export_allowed = scientific_pass and mode in ("training_export", "certification")
+        layer1_export_allowed = scientific_pass and mode != "shadow" and not is_test_override
+        state_update_allowed = scientific_pass and mode != "shadow" and not is_test_override
+        weak_label_export_allowed = (
+            scientific_pass
+            and mode in ("training_export", "certification")
+            and not is_test_override
+        )
+        prescription_driver_allowed = bool(
+            scientific_pass and mode not in ("shadow", "quick_visual") and not is_test_override
+        )
 
         # A spatial diagnostic raster precedes radiometric, retrovalidation and
         # BMA production gates. Those stages control authority, not whether a
@@ -1670,7 +1732,7 @@ class ASMAEEngine:
             and bundle is not None
             and bundle.operators
         )
-        diagnostic_only = not production_usable
+        diagnostic_only = (not production_usable) or bool(is_test_override)
 
         reason = production_reason
         if mode == "shadow" and scientific_pass:
@@ -1769,8 +1831,10 @@ class ASMAEEngine:
             "layer1_export_allowed": layer1_export_allowed,
             "state_update_allowed": state_update_allowed,
             "weak_label_export_allowed": weak_label_export_allowed,
+            "prescription_driver_allowed": prescription_driver_allowed,
             "visual_allowed": visual_allowed,
             "diagnostic_only": diagnostic_only,
+            "test_override_active": bool(is_test_override),
             "reason": reason,
             "learning_memory_used": lm_used,
             "memory_status": lm_status,
@@ -1859,7 +1923,12 @@ class ASMAEEngine:
 
         return out_grid
 
-    def _microzone_scalar_to_grid(self, mz_data: dict) -> List[List[Optional[float]]]:
+    def _microzone_scalar_to_grid(
+        self,
+        mz_data: dict,
+        target_rows: Optional[int] = None,
+        target_cols: Optional[int] = None,
+    ) -> List[List[Optional[float]]]:
         """Convert {mz_id: scalar} → [[2D grid]] preserving None for missing/unsupported cells."""
         if not mz_data:
             return []
@@ -1889,8 +1958,16 @@ class ASMAEEngine:
                 except ValueError:
                     pass
 
-        n_rows = max_r + 1
-        n_cols = max_c + 1
+        n_rows = (
+            max(max_r + 1, int(target_rows))
+            if target_rows is not None and int(target_rows) > 0
+            else (max_r + 1)
+        )
+        n_cols = (
+            max(max_c + 1, int(target_cols))
+            if target_cols is not None and int(target_cols) > 0
+            else (max_c + 1)
+        )
 
         if (
             np is not None
@@ -1935,6 +2012,8 @@ class ASMAEEngine:
         scene_stack_status=None,
         bundle: Optional[SelectedOperatorBundle] = None,
         consistency_result: dict = None,
+        retro_scores: Optional[Dict[int, float]] = None,
+        is_test_override: Optional[bool] = None,
     ) -> ASMAEOutput:
         """Assemble the final ASMAEOutput.
 
@@ -1942,6 +2021,40 @@ class ASMAEEngine:
         inside diagnostics, NOT in raster_maps.
         V922: observation_operator_refs come from the bundle.
         """
+        is_test_override = (
+            _is_test_override_active(inp)
+            if is_test_override is None
+            else bool(is_test_override)
+        )
+        resolved_retro_scores = (
+            dict(retro_scores)
+            if retro_scores is not None
+            else self._resolve_retro_scores(inp)
+        )
+        diagnostics["test_override_active"] = bool(is_test_override)
+        if is_test_override:
+            diagnostics["diagnostic_only"] = True
+            diagnostics["production_usable"] = False
+            diagnostics["scientific_pass"] = False
+            diagnostics["layer1_export_allowed"] = False
+            diagnostics["state_update_allowed"] = False
+            diagnostics["weak_label_export_allowed"] = False
+            diagnostics["prescription_driver_allowed"] = False
+
+        graph_obj = getattr(self, "_graph", None)
+        graph_grid_spec = getattr(graph_obj, "grid_spec", None) if graph_obj is not None else None
+        target_grid_rows = (
+            int(graph_grid_spec.get("height", 0) or 0)
+            if isinstance(graph_grid_spec, dict)
+            else 0
+        )
+        target_grid_cols = (
+            int(graph_grid_spec.get("width", 0) or 0)
+            if isinstance(graph_grid_spec, dict)
+            else 0
+        )
+        target_rows_arg = target_grid_rows if target_grid_rows > 0 else None
+        target_cols_arg = target_grid_cols if target_grid_cols > 0 else None
         production_scenes = list(getattr(self, "_production_scenes", []) or [])
         production_scene_records = list(
             getattr(self, "_production_scene_records", []) or []
@@ -1980,7 +2093,10 @@ class ASMAEEngine:
             uncertainty_maps = {}
             # Store debug surfaces in diagnostics
             debug_rasters = self._microzone_to_grid(
-                state_result.get("raster_maps", {}), resolution_decision,
+                state_result.get("raster_maps", {}),
+                resolution_decision,
+                target_rows=target_rows_arg,
+                target_cols=target_cols_arg,
             )
             diagnostics["debug_surfaces"] = debug_rasters
             diagnostics["debug_surfaces_note"] = "diagnostic_only, scientific_valid=false"
@@ -1989,21 +2105,28 @@ class ASMAEEngine:
             bma_maps = {}
         else:
             raster_maps = self._microzone_to_grid(
-                state_result.get("raster_maps", {}), resolution_decision,
+                state_result.get("raster_maps", {}),
+                resolution_decision,
+                target_rows=target_rows_arg,
+                target_cols=target_cols_arg,
             )
             uncertainty_maps = self._microzone_to_grid(
-                state_result.get("uncertainty_maps", {}), resolution_decision,
+                state_result.get("uncertainty_maps", {}),
+                resolution_decision,
+                target_rows=target_rows_arg,
+                target_cols=target_cols_arg,
             )
-            H_grid = 0
-            W_grid = 0
-            for candidate_grid in list(uncertainty_maps.values()) + list(raster_maps.values()):
-                if (
-                    isinstance(candidate_grid, list) and candidate_grid
-                    and isinstance(candidate_grid[0], list) and candidate_grid[0]
-                ):
-                    H_grid = len(candidate_grid)
-                    W_grid = len(candidate_grid[0])
-                    break
+            H_grid = target_grid_rows if target_grid_rows > 0 else 0
+            W_grid = target_grid_cols if target_grid_cols > 0 else 0
+            if H_grid <= 0 or W_grid <= 0:
+                for candidate_grid in list(uncertainty_maps.values()) + list(raster_maps.values()):
+                    if (
+                        isinstance(candidate_grid, list) and candidate_grid
+                        and isinstance(candidate_grid[0], list) and candidate_grid[0]
+                    ):
+                        H_grid = len(candidate_grid)
+                        W_grid = len(candidate_grid[0])
+                        break
 
             def grid_matches(value):
                 return bool(
@@ -2019,20 +2142,27 @@ class ASMAEEngine:
             # Compute and append overall_unc safely
             if uncertainty_maps:
                 STATE_SIGMA_SCALE = {
+                    # Canonical 13 STATE_NAMES (config.py)
                     "vigor": 0.5,
                     "lai": 3.0,
-                    "LAI": 3.0,
-                    "surface_wetness_event": 1.0,
-                    "structure": 1.0,
-                    "phenology_progress": 1.0,
-                    "stress_memory": 1.0,
                     "chlorophyll": 40.0,
                     "canopy_water": 1.0,
+                    "root_zone_water": 0.65,
+                    "surface_wetness_event": 1.0,
+                    "structure": 1.0,
+                    "bare_soil_fraction": 1.0,
+                    "salinity_stress": 1.0,
+                    "thermal_stress": 1.0,
+                    "biotic_confounder_risk": 1.0,
+                    "phenology_progress": 1.0,
+                    "stress_memory": 1.0,
+                    # Legacy / diagnostic compatibility aliases
+                    "LAI": 3.0,
                     "fapar": 1.0,
                     "fAPAR": 1.0,
                     "fcover": 1.0,
                     "fCover": 1.0,
-                    "root_zone_moisture": 1.0,
+                    "root_zone_moisture": 0.65,
                     "stem_density": 50.0,
                     "yield_potential": 1.0,
                 }
@@ -2133,60 +2263,67 @@ class ASMAEEngine:
                         for row in uncertainty_maps["ASMAE_UNCERTAINTY"]
                     ]
 
-            # Compile retrovalidation score map
-            retro_pm = retro_result.get("per_microzone", {})
+            # Compile retrovalidation score map (fail closed: never broadcast plot-wide R² into per-microzone cells)
+            retro_pm = retro_result.get("per_microzone", {}) if isinstance(retro_result, dict) else {}
             per_microzone_retro_scores = {}
             for nid, details in retro_pm.items():
                 if isinstance(details, dict):
-                    per_microzone_retro_scores[nid] = details.get("retro_score", 0.0)
+                    val = details.get("retro_score")
                 else:
-                    per_microzone_retro_scores[nid] = float(details)
-            
-            # If per_microzone is empty but overall retro_result or archive retrovalidation exists,
-            # seed the microzone retro scores from the certified overall score
-            if not per_microzone_retro_scores:
-                overall_retro = (
-                    retro_result.get("retro_score")
-                    or retro_result.get("r2")
-                    or (getattr(inp, "retrovalidation_residuals", {}).get("1") if isinstance(getattr(inp, "retrovalidation_residuals", None), dict) else None)
-                    or (getattr(inp, "retrovalidation_residuals", {}).get("r2") if isinstance(getattr(inp, "retrovalidation_residuals", None), dict) else None)
-                    or (inp.archive_metrics.get("r2") if getattr(inp, "archive_metrics", None) else None)
+                    val = details
+                if val is not None and not isinstance(val, bool):
+                    try:
+                        fval = float(val)
+                        if math.isfinite(fval):
+                            per_microzone_retro_scores[nid] = fval
+                    except (ValueError, TypeError):
+                        pass
+
+            microzone_retro_calibrated = bool(
+                per_microzone_retro_scores
+                and isinstance(retro_result, dict)
+                and retro_result.get("status") == "success_with_holdouts"
+            )
+            diagnostics["microzone_retrovalidation_calibrated"] = microzone_retro_calibrated
+            diagnostics["microzone_retrovalidation_support_status"] = (
+                "calibrated" if microzone_retro_calibrated else "missing_or_uncalibrated"
+            )
+
+            retrovalidation_maps = dict(retro_result.get("maps", {}) or {}) if isinstance(retro_result, dict) else {}
+            retro_score_grid = (
+                self._microzone_scalar_to_grid(
+                    per_microzone_retro_scores,
+                    target_rows=target_rows_arg,
+                    target_cols=target_cols_arg,
                 )
-                if overall_retro is not None and getattr(self, "_graph", None):
-                    val = float(overall_retro)
-                    node_ids = (
-                        self._graph.node_ids_ordered()
-                        if hasattr(self._graph, "node_ids_ordered")
-                        else list(getattr(self._graph, "_nodes", {}).keys())
-                    )
-                    for nid in node_ids:
-                        per_microzone_retro_scores[nid] = val
-            
-            retrovalidation_maps = dict(retro_result.get("maps", {}))
-            retro_score_grid = self._microzone_scalar_to_grid(per_microzone_retro_scores)
-            if grid_matches(retro_score_grid):
+                if per_microzone_retro_scores
+                else []
+            )
+            if microzone_retro_calibrated and grid_matches(retro_score_grid):
                 retrovalidation_maps["ASMAE_RETROVALIDATION_SCORE"] = retro_score_grid
             else:
                 retrovalidation_maps.pop("ASMAE_RETROVALIDATION_SCORE", None)
 
-            # Compile BMA disagreement map
-            bma_pm = bma_result.get("per_microzone_disagreement", {})
-            if not bma_pm and getattr(self, "_graph", None):
-                base_dis = float(bma_result.get("mean_disagreement", 0.0) if isinstance(bma_result, dict) else 0.0)
-                node_ids = (
-                    self._graph.node_ids_ordered()
-                    if hasattr(self._graph, "node_ids_ordered")
-                    else list(getattr(self._graph, "_nodes", {}).keys())
+            # Compile BMA disagreement map (fail closed: never paint 0.0 when BMA did not run or failed calibration)
+            bma_status_val = bma_result.get("status") if isinstance(bma_result, dict) else None
+            bma_calibrated = bool(bma_result.get("calibrated_from_holdouts", False)) if isinstance(bma_result, dict) else False
+            bma_valid = (bma_status_val == "success" and bma_calibrated)
+            diagnostics["bma_calibrated_from_holdouts"] = bma_calibrated
+
+            bma_maps = dict((bma_result.get("maps") or {}) if isinstance(bma_result, dict) else {})
+            bma_pm = bma_result.get("per_microzone_disagreement", {}) if isinstance(bma_result, dict) else {}
+            if bma_valid and bma_pm:
+                bma_disagreement_grid = self._microzone_scalar_to_grid(
+                    bma_pm,
+                    target_rows=target_rows_arg,
+                    target_cols=target_cols_arg,
                 )
-                bma_pm = {nid: base_dis for nid in node_ids}
-            bma_disagreement_grid = self._microzone_scalar_to_grid(bma_pm)
-            bma_result["maps"] = bma_result.get("maps", {}) or {}
-            if grid_matches(bma_disagreement_grid):
-                bma_result["maps"]["ASMAE_BMA_DISAGREEMENT"] = bma_disagreement_grid
+                if grid_matches(bma_disagreement_grid):
+                    bma_maps["ASMAE_BMA_DISAGREEMENT"] = bma_disagreement_grid
+                else:
+                    bma_maps.pop("ASMAE_BMA_DISAGREEMENT", None)
             else:
-                bma_result["maps"].pop("ASMAE_BMA_DISAGREEMENT", None)
-            
-            bma_maps = dict(bma_result.get("maps", {}))
+                bma_maps.pop("ASMAE_BMA_DISAGREEMENT", None)
 
             # ── V92.4-BC.9: Construct support surfaces at microzone grid level ──
             if H_grid > 0 and W_grid > 0:
@@ -2195,19 +2332,6 @@ class ASMAEEngine:
                 has_s1 = any(
                     getattr(scene, "sensor", "") == "S1"
                     for scene in production_scenes
-                )
-                
-                # Check for is_test_override
-                plot_id = getattr(inp, "plot_id", "")
-                run_id = getattr(inp, "run_id", "")
-                is_test_override = (
-                    getattr(inp, "is_test_override", False) or 
-                    plot_id.startswith("test_") or 
-                    plot_id.startswith("plot_test_") or 
-                    "unregistered" in plot_id or 
-                    "test" in run_id or 
-                    run_id.startswith("run_001") or 
-                    os.environ.get("ASMAE_TEST_OVERRIDE") == "true"
                 )
 
                 if is_test_override:
@@ -2313,11 +2437,11 @@ class ASMAEEngine:
                 retrovalidation_maps["ASMAE_ENKF_SUPPORT"] = enkf_support_grid
 
                 # 4. ASMAE_RADIOMETRIC_SUPPORT
-                # BC.10.13 P0c: absent retrovalidation → 0.0 weight, not 0.85.
+                # BC.10.13 P0c: absent/uncalibrated microzone retrovalidation → 0.0 weight.
                 rad_mode_val = diagnostics.get("radiometric_mode")
                 rad_active = (rad_mode_val == "ht_per_pixel")
                 base_rad = 0.92 if rad_active else 0.40
-                if not _has_retro:
+                if not (_has_retro and microzone_retro_calibrated):
                     rad_support_grid = [[0.0] * W_grid for _ in range(H_grid)]
                 elif np is not None:
                     r_arr2 = np.asarray(retro_grid, dtype=float)
@@ -2379,7 +2503,7 @@ class ASMAEEngine:
                 evidence_res = build_resolution_evidence(
                     inp=inp,
                     scene_stack=production_stack_view,
-                    retro_scores=getattr(self, "_retro_scores", {}),
+                    retro_scores=resolved_retro_scores,
                     local_retro_support=local_retro_support,
                     local_archive_map=local_archive_map,
                     local_bma_map=local_bma_map,
@@ -2392,12 +2516,14 @@ class ASMAEEngine:
 
 
 
-        # IR-04: preserve native scientific rasters before quick_visual may
-        # rebind the public maps to display-only, bilinearly resampled grids.
-        # These are references to the original graph-grid dictionaries;
-        # display resampling constructs new dictionaries below.
-        statewise_scientific_raster_maps = raster_maps
-        statewise_scientific_uncertainty_maps = uncertainty_maps
+        # IR-04: snapshot pure 13 canonical state grids before quick_visual resampling
+        # or appending the 18 diagnostic/mask layers into raster_maps / uncertainty_maps.
+        statewise_scientific_raster_maps = {
+            k: v for k, v in raster_maps.items() if k in STATE_NAMES
+        }
+        statewise_scientific_uncertainty_maps = {
+            k: v for k, v in uncertainty_maps.items() if k in STATE_NAMES
+        }
 
         # P0-3: quick_visual bilinear grid resampling to match display-grid
         if is_quick_visual and not is_degraded and inp.source_policy != "hybrid":
@@ -2506,11 +2632,19 @@ class ASMAEEngine:
         approval_reasons_by_cell = None
 
         if not is_degraded:
-            target_h = 0
-            target_w = 0
-            if "vigor" in raster_maps:
-                target_h = len(raster_maps["vigor"])
-                target_w = len(raster_maps["vigor"][0]) if target_h > 0 else 0
+            target_h = target_grid_rows if target_grid_rows > 0 else H_grid
+            target_w = target_grid_cols if target_grid_cols > 0 else W_grid
+            if target_h <= 0 or target_w <= 0:
+                for candidate_grid in raster_maps.values():
+                    if (
+                        isinstance(candidate_grid, list)
+                        and candidate_grid
+                        and isinstance(candidate_grid[0], list)
+                        and candidate_grid[0]
+                    ):
+                        target_h = len(candidate_grid)
+                        target_w = len(candidate_grid[0])
+                        break
             
             if target_h > 0 and target_w > 0:
                 one_meter_advisory_mask = [[False] * target_w for _ in range(target_h)]
@@ -2541,11 +2675,6 @@ class ASMAEEngine:
 
                 # Check archive context
                 is_pseudo = getattr(inp, "is_pseudo", False)
-                is_test_override = (
-                    bool(getattr(inp, "is_test_override", False)) or
-                    os.environ.get("ASMAE_TEST_OVERRIDE") == "true" or
-                    os.environ.get("AGRIBRAIN_ENV") == "test"
-                )
 
                 archive_metrics = getattr(inp, "archive_metrics", None) or {}
                 
@@ -2607,8 +2736,11 @@ class ASMAEEngine:
                     except (ValueError, TypeError):
                         return False
 
-                vigor_grid = raster_maps.get("vigor")
-                cw_grid = raster_maps.get("canopy_water")
+                state_grids = [
+                    raster_maps[s]
+                    for s in STATE_NAMES
+                    if isinstance(raster_maps.get(s), list) and grid_matches(raster_maps[s])
+                ]
                 retro_score_grid = retrovalidation_maps.get("ASMAE_RETROVALIDATION_SCORE")
                 if not grid_matches(retro_score_grid):
                     retro_score_grid = None
@@ -2621,11 +2753,12 @@ class ASMAEEngine:
 
                 for r in range(target_h):
                     for c in range(target_w):
-                        # 1. Inside valid plot geometry
-                        val_vigor = vigor_grid[r][c] if vigor_grid is not None else None
-                        val_cw = cw_grid[r][c] if cw_grid is not None else None
+                        # 1. Inside valid plot geometry (any canonical state finite)
+                        has_valid_state_cell = any(
+                            is_valid_float(g[r][c]) for g in state_grids
+                        )
 
-                        if not (is_valid_float(val_vigor) or is_valid_float(val_cw)):
+                        if not has_valid_state_cell:
                             approval_reasons_by_cell[r][c].append("outside_plot_geometry")
                             effective_resolution_map[r][c] = None
                             continue
@@ -2634,19 +2767,32 @@ class ASMAEEngine:
                         
                         # Check physics/geometry
                         physics_rejections = []
+                        if is_test_override:
+                            physics_rejections.append("test_override_active_blocks_approval")
                         if state_result.get("enkf_mode") != "ht_per_pixel":
                             physics_rejections.append("enkf_mode_not_ht_per_pixel")
                         if diagnostics.get("radiometric_mode") != "ht_per_pixel":
                             physics_rejections.append("radiometric_mode_not_ht_per_pixel")
 
-                        retro_score_cell = retro_score_grid[r][c] if retro_score_grid is not None else 0.0
+                        retro_score_cell = (
+                            retro_score_grid[r][c]
+                            if (retro_score_grid is not None and microzone_retro_calibrated)
+                            else 0.0
+                        )
                         physics_rejections_1m = []
-                        if not is_valid_float(retro_score_cell) or retro_score_cell < 0.50:
+                        if not microzone_retro_calibrated or retro_score_grid is None:
+                            physics_rejections.append("microzone_retrovalidation_missing")
+                        elif not is_valid_float(retro_score_cell) or retro_score_cell < 0.50:
                             physics_rejections.append(f"retro_score_low:{retro_score_cell}")
                         elif retro_score_cell < RETRO_SCORE_1M_ADVISORY:
                             physics_rejections_1m.append(f"retro_score_sub_1m:{retro_score_cell}")
 
-                        bma_dis_cell = bma_dis_grid[r][c] if bma_dis_grid is not None else 0.0
+                        # Fail closed on missing/uncalibrated BMA disagreement
+                        bma_dis_cell = (
+                            bma_dis_grid[r][c]
+                            if (bma_dis_grid is not None and bma_valid)
+                            else 1.0
+                        )
                         if not is_valid_float(bma_dis_cell) or bma_dis_cell > 0.20:
                             physics_rejections.append(f"bma_disagreement_high:{bma_dis_cell}")
 
@@ -2766,11 +2912,11 @@ class ASMAEEngine:
                         s_map[mz_id] = float(getattr(p, "salinity_persistence_index", 0.1))
                         t_map[mz_id] = float(getattr(p, "thermal_sensitivity_index", 0.3))
                     
-                    c_grid = self._microzone_scalar_to_grid(c_map)
-                    w_grid = self._microzone_scalar_to_grid(w_map)
-                    n_grid = self._microzone_scalar_to_grid(n_map)
-                    s_grid = self._microzone_scalar_to_grid(s_map)
-                    t_grid = self._microzone_scalar_to_grid(t_map)
+                    c_grid = self._microzone_scalar_to_grid(c_map, target_rows=target_rows_arg, target_cols=target_cols_arg)
+                    w_grid = self._microzone_scalar_to_grid(w_map, target_rows=target_rows_arg, target_cols=target_cols_arg)
+                    n_grid = self._microzone_scalar_to_grid(n_map, target_rows=target_rows_arg, target_cols=target_cols_arg)
+                    s_grid = self._microzone_scalar_to_grid(s_map, target_rows=target_rows_arg, target_cols=target_cols_arg)
+                    t_grid = self._microzone_scalar_to_grid(t_map, target_rows=target_rows_arg, target_cols=target_cols_arg)
                     
                     if grid_matches(c_grid):
                         raster_maps["ASMAE_BIOPHYSICAL_CLUSTERS"] = c_grid
@@ -2855,9 +3001,36 @@ class ASMAEEngine:
                     f"which is below the required 60.0% threshold. Disabling strict 1m approval but keeping ASMAE advisory."
                 )
 
-        # V922: Operator refs from bundle (not state_result)
+        # V922: Operator refs from selected_bundle (persisted deterministically before hashing)
         if bundle is not None:
-            op_refs = list(bundle.operator_ids)
+            op_refs = []
+            try:
+                from .cache import save_ht_matrix_artifact
+            except Exception:
+                save_ht_matrix_artifact = None
+            for op in bundle.operators:
+                op_id = getattr(op, "operator_id", "")
+                ref = ""
+                if (
+                    save_ht_matrix_artifact is not None
+                    and hasattr(op, "H_matrix")
+                    and op.H_matrix is not None
+                ):
+                    try:
+                        ref = save_ht_matrix_artifact(
+                            op_id,
+                            op.H_matrix,
+                            tenant_id=getattr(inp, "tenant_id", None),
+                            farm_id=getattr(inp, "farm_id", None),
+                            plot_id=getattr(inp, "plot_id", None),
+                            geometry_hash=getattr(inp, "geometry_hash", None),
+                        )
+                    except Exception:
+                        ref = ""
+                if ref:
+                    op_refs.append(ref)
+                elif op_id:
+                    op_refs.append(op_id)
         elif isinstance(state_result.get("operators"), list):
             op_refs = [
                 op.get("ref", "") for op in state_result["operators"]
@@ -2874,6 +3047,18 @@ class ASMAEEngine:
             raise ASMAEChainIntegrityError(
                 "Scientific raster output has no bound graph/operator grid"
             )
+        is_synthetic_empty_grid = bool(
+            getattr(graph, "_synthetic_empty_scene_grid", False)
+            or not production_scenes
+        )
+        if is_synthetic_empty_grid:
+            grid_spec["synthetic_empty_scene_grid"] = True
+            grid_spec["diagnostic_only"] = True
+            grid_spec["spatial_support_verified"] = False
+            diagnostics["synthetic_empty_scene_grid"] = True
+            diagnostics["spatial_support_verified"] = False
+            diagnostics["diagnostic_only"] = True
+            diagnostics["production_usable"] = False
         from .geometry.spatial_reference import require_projected_metric_crs
         require_projected_metric_crs(str(grid_spec.get("crs", "")))
         transform = list(grid_spec.get("transform") or [])
@@ -2888,7 +3073,7 @@ class ASMAEEngine:
             )
         grid_spec["transform"] = transform
         grid_spec["transform_convention"] = "GDAL"
-        grid_spec["metric_grid_authoritative"] = True
+        grid_spec["metric_grid_authoritative"] = not is_synthetic_empty_grid
 
         # IR-04/IR-08: evaluate 13 state-specific support layers on the
         # *scientific graph* (never on the resampled quick-visual grid).
@@ -3393,18 +3578,20 @@ class ASMAEEngine:
             build_plot_state_artifact,
             intersect_artifact_authority,
         )
-        scientific_production_usable = bool(diagnostics.get("production_usable", False))
+        scientific_production_usable = bool(diagnostics.get("production_usable", False)) and not is_test_override
         permissions = dict(getattr(inp, "execution_permissions", {}) or {})
         # Shadow / quick visual may compute diagnostics but must never
         # acquire state, Layer1, prescription or weak-label export authority.
-        production_allowed = production_mode_allowed(inp.mode, permissions)
+        production_allowed = production_mode_allowed(inp.mode, permissions) and not is_test_override
         current_spatial = bool(
             state_result_dict.get("status") == "success"
             and raster_maps
             and not is_degraded
         )
         requested_authority = (
-            "RETROVALIDATED"
+            "DIAGNOSTIC"
+            if is_test_override
+            else "RETROVALIDATED"
             if scientific_production_usable
             and used_retrovalidation
             and prod_bma_valid
@@ -3438,7 +3625,9 @@ class ASMAEEngine:
             geometry_hash=inp.geometry_hash,
             evidence_hash=bundle.content_hash if bundle else "",
             reason=(
-                diagnostics.get("production_usable_reason", "")
+                "test_override_active_blocks_certification"
+                if is_test_override
+                else diagnostics.get("production_usable_reason", "")
                 if not scientific_production_usable
                 else "spatial_posterior_passed_scientific_gates"
             ),
@@ -3448,21 +3637,24 @@ class ASMAEEngine:
             production_allowed=production_allowed,
             scientific_production_usable=scientific_production_usable,
         )
-        final_production_usable = bool(artifact.get("production_usable", False))
+        final_production_usable = bool(artifact.get("production_usable", False)) and not is_test_override
         out_obj.plot_state_artifact = artifact
         diagnostics["scientific_production_usable"] = scientific_production_usable
         diagnostics["production_authority_allowed"] = production_allowed
         diagnostics["production_usable"] = final_production_usable
+        diagnostics["diagnostic_only"] = (not final_production_usable) or bool(is_test_override)
         diagnostics["authority_level"] = artifact["authority_level"]
         diagnostics["state_availability"] = artifact["state_availability"]
         diagnostics["current_spatial_assimilation"] = current_spatial
         diagnostics["spatial_raster_available"] = bool(current_spatial and raster_maps)
         diagnostics["state_update_allowed"] = final_production_usable
         diagnostics["layer1_export_allowed"] = final_production_usable
+        diagnostics["prescription_driver_allowed"] = bool(final_production_usable and not is_test_override)
         diagnostics["weak_label_export_allowed"] = bool(
             final_production_usable
             and permissions.get("training_export_allowed") is True
             and inp.mode not in ("shadow", "quick_visual")
+            and not is_test_override
         )
         if not diagnostics["weak_label_export_allowed"]:
             out_obj.weak_labels = []
@@ -3471,12 +3663,15 @@ class ASMAEEngine:
             "authority_level": artifact["authority_level"],
             "posterior_available": bool(artifact.get("posterior")),
             "production_usable": final_production_usable,
+            "diagnostic_only": bool(diagnostics["diagnostic_only"]),
+            "test_override": bool(asmae_evidence_state.get("test_override", False) or is_test_override),
             "current_spatial_assimilation": current_spatial,
             "spatial_raster_available": bool(current_spatial and raster_maps),
             "state_update_allowed": final_production_usable,
-            "prescription_driver_allowed": final_production_usable,
+            "prescription_driver_allowed": bool(final_production_usable and not is_test_override),
+            "scientific_surface_allowed": bool(final_production_usable and not is_test_override),
             "current_1m_approval_allowed": bool(
-                final_production_usable and has_local_evidence
+                final_production_usable and has_local_evidence and not is_test_override
             ),
         })
         for status in features_dict.values():
@@ -3492,6 +3687,7 @@ class ASMAEEngine:
             "scientific_production_usable": scientific_production_usable,
             "production_authority_allowed": production_allowed,
             "field_approval_allowed": final_production_usable,
+            "test_override_active": bool(is_test_override),
             "plot_state_content_hash": artifact["content_hash"],
         }
         asmae_proof["spatial_normalization"] = list(
@@ -3500,10 +3696,48 @@ class ASMAEEngine:
         out_obj.asmae_evidence_state = asmae_evidence_state
         out_obj.asmae_feature_pack = feat_pack
         out_obj.asmae_proof = asmae_proof
+
+        # Populate Layer 1 / Layer 10 integration summaries & finalize provenance
+        # BEFORE provenance.compute_content_hash() and ASMAEOutput.content_hash().
+        out_obj.layer1_raster_composites = {
+            "export_allowed": bool(final_production_usable),
+            "resolution_m": (
+                resolution_decision.selected_effective_resolution_m
+                if resolution_decision else DEFAULT_RESOLUTION_M
+            ),
+            "state_keys": sorted(statewise_scientific_raster_maps.keys()),
+            "grid_spec": dict(grid_spec),
+        }
+        out_obj.layer10_surfaces = {
+            "visual_allowed": bool(diagnostics.get("visual_allowed", False)),
+            "resolution_m": (
+                resolution_decision.selected_visual_resolution_m
+                if resolution_decision else DEFAULT_RESOLUTION_M
+            ),
+            "safe_for_1m_claim": bool(
+                resolution_decision.safe_for_1m_claim and not is_test_override
+            ) if resolution_decision else False,
+            "diagnostic_only": bool(diagnostics["diagnostic_only"]),
+            "available_state_surfaces": sorted(statewise_scientific_raster_maps.keys()),
+            "available_confidence_surfaces": sorted(confidence_maps.keys()),
+            "available_retrovalidation_surfaces": sorted(retrovalidation_maps.keys()),
+            "available_bma_surfaces": sorted(bma_maps.keys()),
+            "grid_spec": dict(grid_spec),
+        }
+
+        provenance.operator_manifest_refs = list(op_refs)
+        provenance.completed_at = datetime.now(timezone.utc)
+        provenance.audit_log = self._audit_log
+        provenance.compute_content_hash()
+        out_obj.provenance = provenance.to_dict()
         return out_obj
 
     def _microzone_to_grid(
-        self, mz_data: dict, rd: Optional[ResolutionDecision] = None,
+        self,
+        mz_data: dict,
+        rd: Optional[ResolutionDecision] = None,
+        target_rows: Optional[int] = None,
+        target_cols: Optional[int] = None,
     ) -> dict:
         """Convert {mz_id: [val_per_state]} → {state_name: [[2D grid]]}."""
         if not mz_data:
@@ -3539,8 +3773,16 @@ class ASMAEEngine:
                 except ValueError:
                     pass
 
-        n_rows = max_r + 1
-        n_cols = max_c + 1
+        n_rows = (
+            max(max_r + 1, int(target_rows))
+            if target_rows is not None and int(target_rows) > 0
+            else (max_r + 1)
+        )
+        n_cols = (
+            max(max_c + 1, int(target_cols))
+            if target_cols is not None and int(target_cols) > 0
+            else (max_c + 1)
+        )
 
         if (
             np is not None

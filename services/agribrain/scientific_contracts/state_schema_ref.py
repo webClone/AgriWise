@@ -132,7 +132,7 @@ CANONICAL_13_STATE_CATALOG: dict[str, dict[str, Any]] = {
         "surface_type": "ASMAE_ROOT_ZONE_WATER",
         "semantic_name": "Root-zone soil moisture",
         "units": "fraction",
-        "render_range": (0.0, 1.0),
+        "render_range": (0.0, 0.65),
         "uncertainty_association": "posterior_uncertainty",
         "authority_ceiling": "DIAGNOSTIC",
         "identifiability_class": "INDIRECTLY_CONSTRAINED",

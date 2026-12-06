@@ -259,7 +259,10 @@ def _extract_day_weather(w_day: Optional[Dict[str, Any]]) -> Dict[str, Optional[
 
 def _safe_crop_profile(crop_type: str) -> Any:
     from dataclasses import replace as dc_replace
-    from crop_database import get_crop_with_provenance
+    try:
+        from services.agribrain.crop_database import get_crop_with_provenance
+    except ImportError:
+        from crop_database import get_crop_with_provenance
     raw = str(crop_type or "").strip().lower()
     if raw and raw not in {"unknown", "unverified", "fallow"}:
         try:

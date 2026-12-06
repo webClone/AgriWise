@@ -9,7 +9,7 @@ import numpy as np
 
 from .archive_holdouts import ArchiveHoldouts
 from .archive_metrics import ArchiveMetrics
-from .event_retrovalidation import EventRetrovalidator, EventRetrovalidationResult
+from .event_retrovalidation import EventRetrovalidator, EventRetrovalidationResult, extract_vv_db_scalar
 from ..history.crop_season_segmenter import CropSeasonSegmenter
 from ..history.event_detector import IntraSeasonalEventDetector, SeasonalEventRecord
 from ..history.historical_assimilation_runner import HistoricalAssimilationRunner
@@ -149,9 +149,8 @@ class YearlyBacktest:
                     try:
                         model_fn = get_observation_model("vv")
                         vv_pred, _, _ = model_fn(state_vals)
-                        vv_obs = val_runtime.bands.get("vv")
-                        if vv_obs is not None:
-                            val_f = float(np.mean(vv_obs) if isinstance(vv_obs, np.ndarray) else vv_obs)
+                        val_f = extract_vv_db_scalar(val_runtime.bands)
+                        if val_f is not None:
                             seg_y_true.append(val_f)
                             seg_y_pred.append(float(vv_pred))
                             all_y_true.append(val_f)

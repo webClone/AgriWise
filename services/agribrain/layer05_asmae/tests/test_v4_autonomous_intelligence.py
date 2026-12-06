@@ -704,6 +704,10 @@ def test_v4e_underdispersed_gain_shadow_mode_bounded_step_and_rollback():
             )
         )
 
+    from services.agribrain.layer05_asmae.history.controlled_learning import (
+        CAUSAL_LEARNING_DIAGNOSTIC_FLAG_V45,
+    )
+
     # 1. plot_qualified=False -> CANDIDATE_SHADOW_ONLY with production_promotion_blocked=True
     shadow_res = learner.propose_controlled_update(
         current_bma_weights=init_weights,
@@ -714,6 +718,7 @@ def test_v4e_underdispersed_gain_shadow_mode_bounded_step_and_rollback():
         max_relative_step=0.15,
         heldout_validation_fraction=0.30,
         plot_qualified=False,
+        causal_learning_diagnostic_flag=CAUSAL_LEARNING_DIAGNOSTIC_FLAG_V45,
     )
     assert shadow_res["status"] == "CANDIDATE_SHADOW_ONLY"
     assert shadow_res["parameters_updated"] is True
@@ -766,6 +771,7 @@ def test_v4e_underdispersed_gain_shadow_mode_bounded_step_and_rollback():
         heldout_validation_fraction=0.30,
         plot_qualified=True,
         require_production_grid_qualification=False,
+        causal_learning_diagnostic_flag=CAUSAL_LEARNING_DIAGNOSTIC_FLAG_V45,
     )
     assert approved_res["status"] == "APPROVED_DIAGNOSTIC_CANDIDATE"
     assert approved_res["parameters_updated"] is True
@@ -782,6 +788,7 @@ def test_v4e_underdispersed_gain_shadow_mode_bounded_step_and_rollback():
         max_relative_step=0.15,
         heldout_validation_fraction=0.30,
         plot_qualified=True,
+        causal_learning_diagnostic_flag=CAUSAL_LEARNING_DIAGNOSTIC_FLAG_V45,
     )
     assert tier4_gated_res["status"] == "CANDIDATE_SHADOW_ONLY"
     assert tier4_gated_res["production_promotion_blocked"] is True

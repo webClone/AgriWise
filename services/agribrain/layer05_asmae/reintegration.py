@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import os
 import sys
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Callable, Dict, Mapping, Optional
 
 _AGRIBRAIN_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if _AGRIBRAIN_ROOT not in sys.path:
@@ -137,10 +137,15 @@ def _commit_canonical_snapshot_event(
     manifest_hash: str,
     parent_event_id: str = "",
     run_lineage: Optional[Mapping[str, Any]] = None,
+    fencing_guard: Optional[Callable[[], Any]] = None,
+    fencing_generation: Optional[int] = None,
+    require_complete_scope: bool = False,
 ) -> Dict[str, Any]:
     """Commit the final worldline edge from immutable publication metadata."""
+    from services.agribrain.common.plot_namespace import _coerce_namespace
     from services.agribrain.world_model.canonical_worldline import CanonicalWorldlineService
 
+    ns = _coerce_namespace(plot_namespace, strict=require_complete_scope)
     plot_state = _mapping(result.get("plot_state_artifact"))
     evidence_state = _mapping(result.get("asmae_evidence_state"))
     worldline_time = str(
@@ -169,15 +174,19 @@ def _commit_canonical_snapshot_event(
         parent_event_id or result.get("worldline_event_id") or ""
     ).strip()
     return CanonicalWorldlineService().commit_event(
-        plot_id=str(getattr(plot_namespace, "plot_id", "") or ""),
+        plot_id=ns.plot_id,
         event_type="CANONICAL_PLOT_SNAPSHOT",
         geometry_hash=str(geometry_hash or ""),
         authority=authority_ref,
         effective_at=worldline_time,
         observation_or_valid_time=worldline_time,
-        tenant_id=str(getattr(plot_namespace, "tenant_id", "") or ""),
+        tenant_id=ns.tenant_id,
+        farm_id=ns.farm_id,
         namespace=worldline_namespace,
         parent_event_ids=[parent] if parent else [],
+        fencing_guard=fencing_guard,
+        fencing_generation=fencing_generation,
+        require_complete_scope=require_complete_scope,
         payload={
             "snapshot_id": result.get("snapshot_id"),
             "snapshot_ref": head.get("node_ref") or head.get("snapshot_ref"),
@@ -255,6 +264,10 @@ def rebuild_canonical_plot_snapshot(
     manifest_hash: str,
     parent_event_id: str = "",
     force: bool = False,
+    fencing_guard: Optional[Callable[[], Any]] = None,
+    fencing_generation: Optional[int] = None,
+    plot_namespace: Optional[Any] = None,
+    require_complete_scope: bool = False,
 ) -> Dict[str, Any]:
     """Re-run downstream layers around one completed ASMAE snapshot.
 
@@ -306,34 +319,90 @@ def rebuild_canonical_plot_snapshot(
         )
     if str(raw_input.get("plot_id")) != str(result.get("plot_id")):
         raise ValueError("reintegration plot identity mismatch")
-    if str(raw_input.get("geometry_hash") or "") != str(
-        context.get("geometry_hash") or ""
-    ):
+    resolved_geometry_hash = str(raw_input.get("geometry_hash") or "").strip()
+    if resolved_geometry_hash != str(context.get("geometry_hash") or "").strip():
         raise ValueError("reintegration geometry identity mismatch")
 
     from services.agribrain.common.plot_namespace import (
+        DomainScopeKey,
+        PlotNamespace,
         _coerce_namespace,
+        is_placeholder_identifier,
+        resolve_and_validate_fencing_generation,
+        validate_strict_scope_identifier,
     )
     raw_namespace = raw_input.get("plot_namespace")
-    plot_namespace = _coerce_namespace(
-        raw_namespace if isinstance(raw_namespace, Mapping) else str(raw_input.get("plot_id") or ""),
+    resolved_plot_namespace = _coerce_namespace(
+        raw_namespace if isinstance(raw_namespace, (PlotNamespace, Mapping)) else str(raw_input.get("plot_id") or ""),
         tenant_id=str(raw_input.get("tenant_id") or context.get("tenant_id") or ""),
         farm_id=str(raw_input.get("farm_id") or context.get("farm_id") or ""),
+        strict=require_complete_scope,
     )
     durable_namespace = _coerce_namespace(
         context.get("plot_namespace")
-        if isinstance(context.get("plot_namespace"), Mapping)
+        if isinstance(context.get("plot_namespace"), (PlotNamespace, Mapping))
         else str(context.get("plot_id") or result.get("plot_id") or ""),
         tenant_id=str(context.get("tenant_id") or ""),
         farm_id=str(context.get("farm_id") or ""),
+        strict=require_complete_scope,
     )
-    if plot_namespace != durable_namespace:
+    if resolved_plot_namespace != durable_namespace:
         raise ValueError("reintegration durable namespace mismatch")
-    if plot_namespace.plot_id != str(result.get("plot_id") or ""):
+    if plot_namespace is not None:
+        supplied_namespace = _coerce_namespace(plot_namespace, strict=require_complete_scope)
+        if supplied_namespace != resolved_plot_namespace:
+            raise ValueError("reintegration supplied plot_namespace mismatch")
+    if resolved_plot_namespace.plot_id != str(result.get("plot_id") or ""):
         raise ValueError("reintegration result namespace mismatch")
+    plot_namespace = resolved_plot_namespace
     worldline_namespace = _canonical_worldline_namespace(
         context, plot_namespace
     )
+
+    if require_complete_scope:
+        geom_low = resolved_geometry_hash.lower()
+        geom_unprefixed = geom_low[7:] if geom_low.startswith("sha256:") else geom_low
+        if (
+            is_placeholder_identifier(resolved_geometry_hash)
+            or geom_low in {"default", "default_geom", "f750290c", "g1", "e1"}
+            or geom_unprefixed in {"default", "default_geom", "f750290c", "g1", "e1"}
+        ):
+            raise ValueError(
+                f"invalid_or_placeholder_scope_geometry_hash:{resolved_geometry_hash!r}"
+            )
+        validate_strict_scope_identifier(
+            resolved_geometry_hash, field_name="geometry_hash"
+        )
+        DomainScopeKey(
+            tenant_id=plot_namespace.tenant_id,
+            farm_id=plot_namespace.farm_id,
+            plot_id=plot_namespace.plot_id,
+            geometry_hash=resolved_geometry_hash,
+            namespace=worldline_namespace,
+        )
+
+    from .plot_snapshot_store import _publication_scope_hash
+    expected_scope_hash = _publication_scope_hash(
+        plot_namespace,
+        resolved_geometry_hash,
+        worldline_namespace=worldline_namespace,
+    )
+
+    eff_fencing_guard = (
+        fencing_guard if fencing_guard is not None else context.get("fencing_guard")
+    )
+    eff_fencing_generation = (
+        fencing_generation
+        if fencing_generation is not None
+        else context.get("fencing_generation")
+    )
+    if eff_fencing_guard is not None or eff_fencing_generation is not None:
+        resolve_and_validate_fencing_generation(
+            fencing_guard=eff_fencing_guard,
+            fencing_generation=eff_fencing_generation,
+            require_generation=False,
+            expected_scope_hash=expected_scope_hash,
+        )
 
     # A worker may crash after atomically publishing node/publication/receipt
     # but before committing the final worldline edge or terminal job record.
@@ -364,6 +433,9 @@ def rebuild_canonical_plot_snapshot(
             manifest_hash=manifest_hash,
             parent_event_id=parent_event_id,
             run_lineage=lineage,
+            fencing_guard=eff_fencing_guard,
+            fencing_generation=eff_fencing_generation,
+            require_complete_scope=require_complete_scope,
         )
         return {
             "status": "completed",
@@ -731,10 +803,10 @@ def rebuild_canonical_plot_snapshot(
     from .plot_snapshot_store import publish_canonical_plot_snapshot
 
     head = publish_canonical_plot_snapshot(
-        namespace=orchestrator_input.plot_namespace,
-        plot_id=orchestrator_input.plot_id,
-        tenant_id=orchestrator_input.tenant_id,
-        farm_id=orchestrator_input.farm_id,
+        namespace=plot_namespace,
+        plot_id=plot_namespace.plot_id,
+        tenant_id=plot_namespace.tenant_id,
+        farm_id=plot_namespace.farm_id,
         geometry_hash=orchestrator_input.geometry_hash,
         snapshot_id=snapshot_id,
         asmae_result=result,
@@ -754,6 +826,10 @@ def rebuild_canonical_plot_snapshot(
             ),
         },
         allow_overwrite=False,
+        worldline_namespace=worldline_namespace,
+        fencing_guard=eff_fencing_guard,
+        fencing_generation=eff_fencing_generation,
+        require_complete_scope=require_complete_scope,
     )
     run_lineage = {
         "orchestrator_run_id": artifact.meta.orchestrator_run_id,
@@ -774,6 +850,9 @@ def rebuild_canonical_plot_snapshot(
         manifest_hash=manifest_hash,
         parent_event_id=parent_event_id,
         run_lineage=run_lineage,
+        fencing_guard=eff_fencing_guard,
+        fencing_generation=eff_fencing_generation,
+        require_complete_scope=require_complete_scope,
     )
     return {
         "status": "completed",

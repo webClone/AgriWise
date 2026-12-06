@@ -12,8 +12,9 @@ These contracts are the source of truth for integration.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 
 # ============================================================================
@@ -244,6 +245,8 @@ def validate_contract(contract_name: str, data: Dict[str, Any]) -> List[str]:
     """Validate data against a named contract. Returns list of violations."""
     if contract_name not in ALL_CONTRACTS:
         return [f"Unknown contract: {contract_name}"]
+    if not isinstance(data, Mapping):
+        return [f"Contract payload for {contract_name} must be a mapping"]
 
     contract = ALL_CONTRACTS[contract_name]()
     violations = []
@@ -252,6 +255,35 @@ def validate_contract(contract_name: str, data: Dict[str, Any]) -> List[str]:
         for field_name in contract.required_fields:
             if field_name not in data or data.get(field_name) is None:
                 violations.append(f"Missing required field: {field_name}")
+
+    if hasattr(contract, "provided_fields"):
+        for field_name in contract.provided_fields:
+            if field_name not in data or data.get(field_name) is None:
+                violations.append(f"Missing provided field: {field_name}")
+
+    if contract_name == "layer0_to_asmae":
+        qa_score = data.get("qa_score")
+        if qa_score is not None:
+            if (
+                isinstance(qa_score, bool)
+                or not isinstance(qa_score, (int, float))
+                or not math.isfinite(float(qa_score))
+                or not (0.0 <= float(qa_score) <= 1.0)
+            ):
+                violations.append("Invalid layer0 qa_score: must be finite in [0, 1]")
+        transform = data.get("transform")
+        if transform is not None:
+            if (
+                not isinstance(transform, (list, tuple))
+                or len(transform) != 6
+                or any(
+                    isinstance(v, bool)
+                    or not isinstance(v, (int, float))
+                    or not math.isfinite(float(v))
+                    for v in transform
+                )
+            ):
+                violations.append("Invalid layer0 transform: must be 6 finite floats")
 
     if hasattr(contract, "layer_keys"):
         for layer_name, scientific_fields in contract.layer_keys.items():

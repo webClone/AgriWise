@@ -34,16 +34,44 @@ def _extract_mgmt_days(
         if isinstance(ev, dict):
             ev_type = str(ev.get("type") or ev.get("event_type") or "").lower()
             status = str(ev.get("confirmationStatus") or ev.get("status") or ev.get("execution_status") or "applied").lower()
-            raw_dt = ev.get("observedAt") or ev.get("observed_at") or ev.get("effective_start") or ev.get("timestamp") or ev.get("date") or ev.get("createdAt")
-            raw_k = ev.get("knowledge_time") or ev.get("known_from") or ev.get("createdAt") or raw_dt
+            raw_dt = (
+                ev.get("observedAt")
+                or ev.get("observed_at")
+                or ev.get("valid_from")
+                or ev.get("effective_start")
+                or ev.get("timestamp")
+                or ev.get("date")
+                or ev.get("createdAt")
+            )
+            raw_k = (
+                ev.get("knowledge_time")
+                or ev.get("known_from")
+                or ev.get("recorded_at")
+                or ev.get("createdAt")
+                or raw_dt
+            )
             amt = ev.get("amount_mm") or ev.get("volume_mm") or ev.get("quantity")
             explicit_confirmed = bool(ev.get("confirmed") is True or ev.get("verified") is True or ev.get("is_confirmed") is True)
             title = ev.get("title")
         else:
             ev_type = str(getattr(ev, "event_type", None) or getattr(ev, "type", "") or "").lower()
             status = str(getattr(ev, "execution_status", None) or getattr(ev, "status", "applied") or "applied").lower()
-            raw_dt = getattr(ev, "observedAt", None) or getattr(ev, "effective_start", None) or getattr(ev, "timestamp", None) or getattr(ev, "date", None)
-            raw_k = getattr(ev, "createdAt", None) or raw_dt
+            raw_dt = (
+                getattr(ev, "observedAt", None)
+                or getattr(ev, "observed_at", None)
+                or getattr(ev, "valid_from", None)
+                or getattr(ev, "effective_start", None)
+                or getattr(ev, "timestamp", None)
+                or getattr(ev, "date", None)
+                or getattr(ev, "createdAt", None)
+            )
+            raw_k = (
+                getattr(ev, "knowledge_time", None)
+                or getattr(ev, "known_from", None)
+                or getattr(ev, "recorded_at", None)
+                or getattr(ev, "createdAt", None)
+                or raw_dt
+            )
             amt = getattr(ev, "quantity", None) or getattr(ev, "amount_mm", None)
             explicit_confirmed = bool(getattr(ev, "confirmed", False) or getattr(ev, "verified", False))
             title = getattr(ev, "title", None)
@@ -57,7 +85,7 @@ def _extract_mgmt_days(
             if knowledge_cutoff_K is not None and ev_k > knowledge_cutoff_K:
                 continue
         except Exception:
-            pass
+            continue
         day_str = raw_dt.strftime("%Y-%m-%d") if hasattr(raw_dt, "strftime") else str(raw_dt)[:10]
         by_day.setdefault(day_str, []).append({
             "type": ev_type,

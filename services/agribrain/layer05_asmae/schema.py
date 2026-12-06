@@ -21,11 +21,13 @@ Schema pairs:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import math
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple
 
 try:
     import numpy as np
@@ -194,6 +196,10 @@ class ASMAEInput:
             self.crop_influence_manifest = manifest.to_dict()
             self.crop_influence_manifest_hash = manifest.content_hash
 
+    def safe_copy(self) -> "ASMAEInput":
+        """Return a deep copy so downstream consumers cannot mutate caller input."""
+        return copy.deepcopy(self)
+
 
 # ============================================================================
 # Scene — Runtime vs Manifest
@@ -237,9 +243,9 @@ class ASMAESceneRuntime:
     production_usable: bool = False
     diagnostic_only: bool = True
 
-    visualization_allowed: bool = True
-    experimental_visual_allowed: bool = True
-    composite_advisory_allowed: bool = True
+    visualization_allowed: bool = False
+    experimental_visual_allowed: bool = False
+    composite_advisory_allowed: bool = False
     scientific_surface_allowed: bool = False
     prescription_driver_allowed: bool = False
     current_1m_approval_allowed: bool = False
@@ -321,18 +327,45 @@ class MicroZoneStateVector:
     update_count: int = 0
 
     def clamp(self) -> None:
-        """Clamp state values to physical bounds."""
+        """Clamp finite state values to physical bounds; fail closed on non-finite values."""
         for i, name in enumerate(STATE_NAMES):
+            val = self.values[i]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise ValueError(
+                    f"Non-finite state value for '{name}' in MicroZoneStateVector {self.microzone_id!r}: {val!r}"
+                )
             lo, hi = STATE_BOUNDS[name]
-            self.values[i] = max(lo, min(hi, self.values[i]))
+            self.values[i] = max(lo, min(hi, float(val)))
 
     def to_dict(self) -> Dict[str, Any]:
+        state_out: Dict[str, float] = {}
+        sigma_out: Dict[str, float] = {}
+        for i, name in enumerate(STATE_NAMES):
+            val = self.values[i]
+            sig = self.sigma[i]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                raise ValueError(
+                    f"Non-finite state value for '{name}' in MicroZoneStateVector {self.microzone_id!r}: {val!r}"
+                )
+            if (
+                isinstance(sig, bool)
+                or not isinstance(sig, (int, float))
+                or not math.isfinite(float(sig))
+                or float(sig) < 0.0
+            ):
+                raise ValueError(
+                    f"Non-finite or negative sigma for '{name}' in MicroZoneStateVector {self.microzone_id!r}: {sig!r}"
+                )
+            rval = round(float(val), 6)
+            rsig = round(float(sig), 6)
+            state_out[name] = 0.0 if rval == 0.0 else rval
+            sigma_out[name] = 0.0 if rsig == 0.0 else rsig
         return {
             "microzone_id": self.microzone_id,
             "resolution_m": self.resolution_m,
             "day": self.day,
-            "state": {name: round(self.values[i], 6) for i, name in enumerate(STATE_NAMES)},
-            "sigma": {name: round(self.sigma[i], 6) for i, name in enumerate(STATE_NAMES)},
+            "state": state_out,
+            "sigma": sigma_out,
             "days_since_observation": self.days_since_observation,
             "update_count": self.update_count,
         }
@@ -520,6 +553,12 @@ class ASMAEOutput:
     asmae_feature_pack: Dict[str, Any] = field(default_factory=dict)
     asmae_proof: Dict[str, Any] = field(default_factory=dict)
     plot_state_artifact: Dict[str, Any] = field(default_factory=dict)
+    as_of: Optional[Any] = None
+    spatial_evidence_cutoff: Optional[Any] = None
+    tenant_id: Optional[str] = None
+    farm_id: Optional[str] = None
+    geometry_hash: Optional[str] = None
+    served_projection_hash: Optional[str] = None
 
     def content_hash(self) -> str:
         """Output content hash — deterministic, excludes run_id/timestamps.
@@ -541,10 +580,17 @@ class ASMAEOutput:
             "cert_level": self.certification.certification_level
                 if self.certification else "none",
         }
-        raw = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
         plot_state_science = {
             key: value for key, value in dict(self.plot_state_artifact or {}).items()
-            if key not in {'run_id', 'generated_at', 'content_hash'}
+            if key not in {
+                'run_id',
+                'generated_at',
+                'content_hash',
+                'scientific_content_hash',
+                'served_projection_hash',
+                'served_authority_level',
+                'served_production_usable',
+            }
         }
         payload.update({
             'confidence_values_hash': hash_grid_dict(self.confidence_maps),
@@ -571,21 +617,145 @@ class ASMAEOutput:
         statewise_sha = ((self.diagnostics or {}).get('statewise_spatial_support') or {}).get('support_records_sha256')
         if statewise_sha:
             payload['statewise_support_records_sha256'] = statewise_sha
-        raw = json.dumps(payload, sort_keys=True, default=str).encode('utf-8')
+        raw = json.dumps(payload, sort_keys=True, default=str, allow_nan=False).encode('utf-8')
         return hashlib.sha256(raw).hexdigest()
 
-    def artifact_instance_hash(self) -> str:
-        """Instance hash — includes run_id and timestamps.
+    def safe_copy(self) -> "ASMAEOutput":
+        """Return an isolated deep copy of ASMAEOutput."""
+        return copy.deepcopy(self)
+
+    def to_layer10_payload(self) -> Dict[str, Any]:
+        """Return a safe copy aligned with ASMAEToLayer10Contract."""
+        rd = self.resolution_decision
+        return {
+            "layer10_surfaces": copy.deepcopy(self.layer10_surfaces or {}),
+            "resolution_decision": (
+                {
+                    "candidate_resolutions_tested_m": list(rd.candidate_resolutions_tested_m),
+                    "selected_effective_resolution_m": rd.selected_effective_resolution_m,
+                    "selected_visual_resolution_m": rd.selected_visual_resolution_m,
+                    "selected_state_update_resolution_m": rd.selected_state_update_resolution_m,
+                    "selected_training_resolution_m": rd.selected_training_resolution_m,
+                    "research_resolution_m": rd.research_resolution_m,
+                    "safe_for_1m_claim": rd.safe_for_1m_claim,
+                    "demoted_candidates": copy.deepcopy(rd.demoted_candidates),
+                    "candidate_scores": copy.deepcopy(rd.candidate_scores),
+                    "reason_codes": copy.deepcopy(rd.reason_codes),
+                    "resource_plans": copy.deepcopy(rd.resource_plans),
+                }
+                if rd is not None
+                else None
+            ),
+            "confidence_maps": copy.deepcopy(self.confidence_maps or {}),
+            "retrovalidation_maps": copy.deepcopy(self.retrovalidation_maps or {}),
+        }
+
+    def artifact_instance_hash(self, *, served_projection_hash: Optional[str] = None) -> str:
+        """Instance hash — includes run_id, timestamps, shadow_ml, and served_projection_hash.
 
         Different run_id → different instance hash, even if content is same.
         """
-        payload = {
-            "output_content_hash": self.content_hash(),
-            "plot_id": self.plot_id,
-            "run_id": self.run_id,
-            "generated_at": self.generated_at.isoformat() if self.generated_at else "",
-        }
-        if isinstance(self.diagnostics, dict) and "shadow_ml" in self.diagnostics:
-            payload["shadow_ml"] = self.diagnostics["shadow_ml"]
-        raw = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
-        return hashlib.sha256(raw).hexdigest()
+        eff_served = (
+            served_projection_hash
+            if served_projection_hash is not None
+            else self.served_projection_hash
+        )
+        return compute_artifact_instance_hash(
+            output_content_hash=self.content_hash(),
+            plot_id=self.plot_id,
+            run_id=self.run_id,
+            generated_at=self.generated_at,
+            diagnostics=self.diagnostics,
+            served_projection_hash=eff_served,
+        )
+
+
+_UNSET = object()
+
+
+def compute_artifact_instance_hash(
+    output_or_content_hash: Any = None,
+    plot_id: str = "",
+    run_id: str = "",
+    generated_at: Optional[Any] = None,
+    *,
+    output_content_hash: Optional[str] = None,
+    diagnostics: Optional[Mapping[str, Any]] = None,
+    shadow_ml: Any = _UNSET,
+    served_projection_hash: Optional[str] = None,
+) -> str:
+    """Unified instance hash helper shared by fresh ASMAEOutput instances and cached/served results."""
+    eff_content_hash = output_content_hash
+    eff_plot_id = plot_id
+    eff_run_id = run_id
+    eff_generated_at = generated_at
+    eff_diagnostics = diagnostics
+    eff_served_hash = served_projection_hash
+
+    if isinstance(output_or_content_hash, Mapping):
+        src = output_or_content_hash
+        if eff_content_hash is None:
+            eff_content_hash = src.get("content_hash")
+            if eff_content_hash is None:
+                eff_content_hash = src.get("output_content_hash")
+        if not eff_plot_id:
+            eff_plot_id = str(src.get("plot_id") or "")
+        if not eff_run_id:
+            eff_run_id = str(src.get("run_id") or "")
+        if eff_generated_at is None:
+            eff_generated_at = src.get("generated_at")
+            if eff_generated_at is None:
+                eff_generated_at = src.get("original_generated_at")
+        if eff_diagnostics is None and isinstance(src.get("diagnostics"), Mapping):
+            eff_diagnostics = src.get("diagnostics")
+        if eff_served_hash is None:
+            eff_served_hash = src.get("served_projection_hash")
+    elif output_or_content_hash is not None and not isinstance(output_or_content_hash, str):
+        src_obj = output_or_content_hash
+        if eff_content_hash is None:
+            content_fn = getattr(src_obj, "content_hash", None)
+            eff_content_hash = (
+                content_fn()
+                if callable(content_fn)
+                else getattr(src_obj, "output_content_hash", None)
+            )
+        if not eff_plot_id:
+            eff_plot_id = str(getattr(src_obj, "plot_id", "") or "")
+        if not eff_run_id:
+            eff_run_id = str(getattr(src_obj, "run_id", "") or "")
+        if eff_generated_at is None:
+            eff_generated_at = getattr(src_obj, "generated_at", None)
+        if eff_diagnostics is None:
+            diag_attr = getattr(src_obj, "diagnostics", None)
+            if isinstance(diag_attr, Mapping):
+                eff_diagnostics = diag_attr
+        if eff_served_hash is None:
+            eff_served_hash = getattr(src_obj, "served_projection_hash", None)
+    elif isinstance(output_or_content_hash, str) and eff_content_hash is None:
+        eff_content_hash = output_or_content_hash
+
+    if eff_generated_at is not None and hasattr(eff_generated_at, "isoformat"):
+        gen_str = eff_generated_at.isoformat()
+    elif eff_generated_at:
+        gen_str = str(eff_generated_at)
+    else:
+        gen_str = ""
+
+    payload: Dict[str, Any] = {
+        "output_content_hash": str(eff_content_hash or ""),
+        "plot_id": str(eff_plot_id or ""),
+        "run_id": str(eff_run_id or ""),
+        "generated_at": gen_str,
+    }
+    if shadow_ml is not _UNSET:
+        if shadow_ml is not None:
+            payload["shadow_ml"] = shadow_ml
+    elif isinstance(eff_diagnostics, Mapping) and "shadow_ml" in eff_diagnostics:
+        payload["shadow_ml"] = eff_diagnostics["shadow_ml"]
+
+    served_str = str(eff_served_hash or "").strip()
+    if served_str:
+        payload["served_projection_hash"] = served_str
+
+    raw = json.dumps(payload, sort_keys=True, default=str, allow_nan=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()

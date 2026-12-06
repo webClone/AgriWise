@@ -36,7 +36,12 @@ from typing import Any, Dict, List, Optional, Tuple
 from ..config import CANDIDATE_RESOLUTIONS_M, N_STATES
 from ..schema import ASMAESceneRuntime, ObservationOperatorRuntime
 from .coregistration import CoregistrationResult
-from .psf import PSFModel, get_default_psf_sigma, get_psf_model
+from .psf import (
+    PSFModel,
+    get_default_psf_sigma,
+    get_psf_model,
+    get_psf_models_by_resolution_group,
+)
 from .spatial_reference import (
     TargetMicrozoneGrid,
     affine_from_gdal,
@@ -46,6 +51,8 @@ from .spatial_reference import (
 )
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_MIN_FOOTPRINT_SUPPORT = 0.50
 
 # Try scipy for real sparse matrices
 try:
@@ -92,6 +99,8 @@ def compute_fractional_overlaps(
     cloud_mask: Optional[List[List[bool]]] = None,
     max_zone_rows: Optional[int] = None,
     max_zone_cols: Optional[int] = None,
+    target_grid: Optional[TargetMicrozoneGrid] = None,
+    min_footprint_support: float = DEFAULT_MIN_FOOTPRINT_SUPPORT,
 ) -> List[PixelMicrozoneOverlap]:
     """Compute fractional overlap weights for all pixel-zone pairs.
 
@@ -120,6 +129,12 @@ def compute_fractional_overlaps(
         shift_y_m: Coregistration shift in Y (scene → reference).
         psf_model: PSF model for blur weighting.
         cloud_mask: Boolean mask (True = valid).
+        max_zone_rows: Target micro-zone grid row count.
+        max_zone_cols: Target micro-zone grid column count.
+        target_grid: Optional canonical TargetMicrozoneGrid.
+        min_footprint_support: Minimum fraction of pixel area that must overlap
+            valid target microzones before row normalization (prevents exterior
+            parcel-edge slivers from inflating to weight 1.0).
 
     Returns:
         List of PixelMicrozoneOverlap entries (sparse representation).
@@ -127,7 +142,15 @@ def compute_fractional_overlaps(
     if pixel_size_m <= 0 or zone_size_m <= 0:
         return []
 
-    # Maximum valid zone grid extents (based on the pixel grid coverage)
+    if target_grid is not None:
+        target_origin_x = float(target_grid.origin_x)
+        target_origin_y = float(target_grid.origin_y)
+        if max_zone_rows is None:
+            max_zone_rows = int(target_grid.n_rows)
+        if max_zone_cols is None:
+            max_zone_cols = int(target_grid.n_cols)
+
+    # Maximum valid zone grid extents (from target_grid when provided, else pixel grid)
     field_size_x = n_pixel_cols * pixel_size_m
     field_size_y = n_pixel_rows * pixel_size_m
     max_zone_cols = (
@@ -142,6 +165,7 @@ def compute_fractional_overlaps(
     )
 
     overlaps: List[PixelMicrozoneOverlap] = []
+    pixel_area = pixel_size_m * pixel_size_m
 
     for pr in range(n_pixel_rows):
         for pc in range(n_pixel_cols):
@@ -162,28 +186,28 @@ def compute_fractional_overlaps(
             px_cx = (px_left + px_right) / 2.0
             px_cy = (px_top + px_bottom) / 2.0
 
-            # Which target micro-zone rows/cols does this shifted pixel overlap?
-            # Zone grid uses the FIXED target/reference origin, NOT the scene origin.
-            zone_col_start = int(math.floor(
+            # Unclamped target micro-zone index range overlapped by this pixel
+            raw_col_start = int(math.floor(
                 (px_left - target_origin_x) / zone_size_m
             ))
-            zone_col_end = int(math.ceil(
+            raw_col_end = int(math.ceil(
                 (px_right - target_origin_x) / zone_size_m
             ))
-            zone_row_start = int(math.floor(
+            raw_row_start = int(math.floor(
                 (target_origin_y - px_top) / zone_size_m
             ))
-            zone_row_end = int(math.ceil(
+            raw_row_end = int(math.ceil(
                 (target_origin_y - px_bottom) / zone_size_m
             ))
 
-            # Clamp to valid grid range AFTER computing overlap indices.
-            # This prevents silently dropping legitimate overlap area
-            # before normalization (the bug that caused row-sum < 1.0).
-            zone_col_start = max(0, zone_col_start)
-            zone_col_end = min(zone_col_end, max_zone_cols)
-            zone_row_start = max(0, zone_row_start)
-            zone_row_end = min(zone_row_end, max_zone_rows)
+            # Clamp to valid target_grid range AFTER computing unclamped bounds.
+            zone_col_start = max(0, raw_col_start)
+            zone_col_end = min(raw_col_end, max_zone_cols)
+            zone_row_start = max(0, raw_row_start)
+            zone_row_end = min(raw_row_end, max_zone_rows)
+
+            pixel_entries: List[PixelMicrozoneOverlap] = []
+            covered_geom_fraction = 0.0
 
             for zr in range(zone_row_start, zone_row_end):
                 for zc in range(zone_col_start, zone_col_end):
@@ -203,11 +227,12 @@ def compute_fractional_overlaps(
                         continue  # No overlap
 
                     inter_area = (inter_right - inter_left) * (inter_top - inter_bottom)
-                    pixel_area = pixel_size_m * pixel_size_m
                     geometric_overlap = inter_area / pixel_area
 
                     if geometric_overlap < 1e-6:
                         continue  # Negligible
+
+                    covered_geom_fraction += geometric_overlap
 
                     # PSF weight
                     psf_weight = 1.0
@@ -223,7 +248,7 @@ def compute_fractional_overlaps(
                     combined = geometric_overlap * psf_weight
                     mz_id = f"mz_{zr}_{zc}"
 
-                    overlaps.append(PixelMicrozoneOverlap(
+                    pixel_entries.append(PixelMicrozoneOverlap(
                         pixel_row=pr,
                         pixel_col=pc,
                         microzone_row=zr,
@@ -235,10 +260,37 @@ def compute_fractional_overlaps(
                         is_masked=is_masked,
                     ))
 
+            # Enforce minimum footprint support inside valid target microzones so
+            # tiny parcel-edge exterior slivers are not inflated to full 1.0 weight.
+            if not is_masked and covered_geom_fraction + 1e-9 < float(min_footprint_support):
+                for entry in pixel_entries:
+                    entry.is_masked = True
+
+            overlaps.extend(pixel_entries)
+
     return overlaps
 
 
 # ── Operator Construction ───────────────────────────────────────────────────
+
+class OperatorStackList(list):
+    """List of ObservationOperatorRuntime carrying structured failure diagnostics."""
+
+    def __init__(
+        self,
+        items: Optional[List[ObservationOperatorRuntime]] = None,
+        failure_diagnostics: Optional[List[Dict[str, Any]]] = None,
+        resolution_m: Optional[int] = None,
+    ) -> None:
+        super().__init__(items or [])
+        self.failure_diagnostics: List[Dict[str, Any]] = list(failure_diagnostics or [])
+        self.failure_manifest: Dict[str, Any] = {
+            "resolution_m": resolution_m,
+            "n_succeeded": len(self),
+            "n_failed": len(self.failure_diagnostics),
+            "failures": list(self.failure_diagnostics),
+        }
+
 
 def build_observation_operator(
     scene: ASMAESceneRuntime,
@@ -248,6 +300,8 @@ def build_observation_operator(
     cloud_mask: Optional[List[List[bool]]] = None,
     reference_origin: Optional[Tuple[float, float]] = None,
     target_grid: Optional[TargetMicrozoneGrid] = None,
+    band: Optional[str] = None,
+    min_footprint_support: float = DEFAULT_MIN_FOOTPRINT_SUPPORT,
 ) -> ObservationOperatorRuntime:
     """Build H_t observation operator for a single scene.
 
@@ -277,14 +331,14 @@ def build_observation_operator(
         reference_origin: Fixed (x, y) origin for the target microzone grid.
             If None, defaults to this scene's own transform origin
             (correct only for the reference/first scene).
+        target_grid: Optional precomputed TargetMicrozoneGrid.
+        band: Optional band/channel name for band-aware PSF selection.
+        min_footprint_support: Minimum fraction of pixel area inside valid
+            target microzones before row normalization.
 
     Returns:
         ObservationOperatorRuntime with H_t matrix.
     """
-    # Defaults
-    if psf_model is None:
-        psf_model = get_psf_model(scene.sensor)
-
     shift_x = 0.0
     shift_y = 0.0
     reg_uncertainty = 0.0
@@ -303,6 +357,13 @@ def build_observation_operator(
         raise ValueError('rotated_scene_requires_north_up_reprojection')
     if abs(abs(float(affine.a)) - abs(float(affine.e))) > max(1e-6, pixel_size_m * 0.01):
         raise ValueError('non_square_scene_pixels_not_supported')
+
+    if psf_model is None:
+        psf_model = get_psf_model(
+            scene.sensor,
+            band=band or "",
+            native_resolution_m=(pixel_size_m if not band else None),
+        )
 
     # P0-4: Explicit source vs target origin separation
     source_origin_x, source_origin_y = origin_xy(transform)
@@ -355,6 +416,8 @@ def build_observation_operator(
         cloud_mask=(cloud_mask if cloud_mask is not None else getattr(scene, 'valid_support', None)),
         max_zone_rows=n_zone_rows,
         max_zone_cols=n_zone_cols,
+        target_grid=target_grid,
+        min_footprint_support=min_footprint_support,
     )
 
     # ── Row normalization ────────────────────────────────────────────
@@ -374,6 +437,8 @@ def build_observation_operator(
         rs = row_sums.get(key, 1.0)
         if rs > 1e-8:
             ov.combined_weight /= rs
+        else:
+            ov.combined_weight = 0.0
 
     # ── Build sparse matrix ──────────────────────────────────────────
     H_matrix = None
@@ -406,13 +471,16 @@ def build_observation_operator(
     valid_pixels = sum(1 for k, v in row_sums.items() if v > 1e-8)
     support_score = valid_pixels / max(n_pixels, 1)
 
-    # Condition number proxy: ratio of max/min row sums
-    if row_sums:
+    # Condition number proxy: ratio of max/min row sums (0.0 when matrix is missing)
+    if H_matrix is not None and row_sums:
         rs_vals = [v for v in row_sums.values() if v > 1e-8]
         if rs_vals:
             cond_proxy = max(rs_vals) / min(rs_vals) if min(rs_vals) > 0 else 1e6
         else:
             cond_proxy = 0.0
+    elif not HAS_SCIPY and row_sums:
+        rs_vals = [v for v in row_sums.values() if v > 1e-8]
+        cond_proxy = (max(rs_vals) / min(rs_vals) if min(rs_vals) > 0 else 1e6) if rs_vals else 0.0
     else:
         cond_proxy = 0.0
 
@@ -427,6 +495,8 @@ def build_observation_operator(
         "shift": [round(shift_x, 3), round(shift_y, 3)],
         "psf_sigma": psf_model.sigma_m,
     }
+    if band:
+        id_payload["band"] = str(band)
     id_payload['source_crs'] = str(scene.crs)
     id_payload['target_crs'] = str(target_grid.crs if target_grid is not None else scene.crs)
     id_payload['valid_support_hash'] = str(getattr(scene, 'valid_support_hash', '') or '')
@@ -435,7 +505,7 @@ def build_observation_operator(
     ).hexdigest()[:16]
     operator_id = f"Ht_{scene.scene_id}_{candidate_resolution_m}m_{id_hash}"
 
-    return ObservationOperatorRuntime(
+    op = ObservationOperatorRuntime(
         operator_id=operator_id,
         scene_id=scene.scene_id,
         sensor=scene.sensor,
@@ -462,6 +532,14 @@ def build_observation_operator(
         transform_convention='gdal',
         valid_mask_ref='scene.valid_support',
     )
+    scene_bands = getattr(scene, "bands", None)
+    if isinstance(scene_bands, dict) and scene_bands:
+        op.band_resolution_group_psfs = get_psf_models_by_resolution_group(
+            scene.sensor,
+            scene_bands.keys(),
+            native_resolution_m=pixel_size_m,
+        )
+    return op
 
 
 def build_operators_for_stack(
@@ -471,7 +549,11 @@ def build_operators_for_stack(
     cloud_masks: Optional[Dict[str, List[List[bool]]]] = None,
     polygon_points: Optional[List[Tuple[float, float]]] = None,
     target_grid: Optional[TargetMicrozoneGrid] = None,
-) -> List[ObservationOperatorRuntime]:
+    band: Optional[str] = None,
+    fail_closed: bool = False,
+    failure_diagnostics: Optional[List[Dict[str, Any]]] = None,
+    min_footprint_support: float = DEFAULT_MIN_FOOTPRINT_SUPPORT,
+) -> OperatorStackList:
     """Build H_t operators for an entire scene stack at a given resolution.
 
     P0-4: The first scene in the stack defines the reference origin.
@@ -484,11 +566,18 @@ def build_operators_for_stack(
         cloud_masks: Optional cloud masks keyed by scene_id.
         polygon_points: Optional polygon boundary points in projected metric CRS.
         target_grid: Optional precomputed target grid.
+        band: Optional band/channel name for band-aware PSF selection.
+        fail_closed: If True, raise RuntimeError on any scene operator failure.
+        failure_diagnostics: Optional list populated with structured failure dicts.
+        min_footprint_support: Minimum pixel footprint overlap inside target grid.
 
     Returns:
-        List of ObservationOperatorRuntime (one per scene).
+        OperatorStackList (list subclass of ObservationOperatorRuntime) with
+        ``failure_diagnostics`` and ``failure_manifest`` metadata attached.
     """
-    operators = []
+    operators: List[ObservationOperatorRuntime] = []
+    failures: List[Dict[str, Any]] = []
+    psf_cache: Dict[Tuple[str, str, Optional[float]], PSFModel] = {}
 
     if target_grid is None and scenes:
         target_grid = target_grid_from_reference(
@@ -504,9 +593,18 @@ def build_operators_for_stack(
         if cloud_masks and scene.scene_id in cloud_masks:
             mask = cloud_masks[scene.scene_id]
 
-        psf = get_psf_model(scene.sensor)
-
         try:
+            px_size = canonical_pixel_size_m(scene) if not band else None
+            cache_key = (str(scene.sensor), str(band or ""), px_size)
+            psf = psf_cache.get(cache_key)
+            if psf is None:
+                psf = get_psf_model(
+                    scene.sensor,
+                    band=band or "",
+                    native_resolution_m=px_size,
+                )
+                psf_cache[cache_key] = psf
+
             op = build_observation_operator(
                 scene=scene,
                 candidate_resolution_m=candidate_resolution_m,
@@ -514,12 +612,38 @@ def build_operators_for_stack(
                 psf_model=psf,
                 cloud_mask=mask,
                 target_grid=target_grid,
+                band=band,
+                min_footprint_support=min_footprint_support,
             )
             operators.append(op)
         except Exception as e:
+            failure_record = {
+                "scene_id": str(getattr(scene, "scene_id", "")),
+                "sensor": str(getattr(scene, "sensor", "")),
+                "resolution_m": int(candidate_resolution_m),
+                "band": str(band or ""),
+                "error_type": type(e).__name__,
+                "error": str(e),
+            }
+            failures.append(failure_record)
+            if failure_diagnostics is not None:
+                failure_diagnostics.append(failure_record)
             logger.warning(
                 "Failed to build H_t for scene %s at %dm: %s",
-                scene.scene_id, candidate_resolution_m, e,
+                getattr(scene, "scene_id", "?"), candidate_resolution_m, e,
             )
+            if fail_closed:
+                raise RuntimeError(
+                    f"Failed to build H_t for scene {getattr(scene, 'scene_id', '?')} "
+                    f"at {candidate_resolution_m}m: {e}"
+                ) from e
 
-    return operators
+    build_operators_for_stack.last_failure_diagnostics = list(failures)  # type: ignore[attr-defined]
+    return OperatorStackList(
+        operators,
+        failure_diagnostics=failures,
+        resolution_m=int(candidate_resolution_m),
+    )
+
+
+build_operators_for_stack.last_failure_diagnostics = []  # type: ignore[attr-defined]

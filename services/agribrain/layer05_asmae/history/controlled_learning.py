@@ -39,19 +39,25 @@ import inspect
 import json
 import math
 import random
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, fields as dataclass_fields
 from datetime import date, datetime, timedelta, timezone
+from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
 from services.agribrain.layer05_asmae.assimilation.filter import (
+    _forecast_elapsed_interval,
     _forecast_step_array,
+    _predict_observation_array,
     clamp_ensemble,
     initialize_ensemble,
+    update_step_ht,
 )
-from services.agribrain.layer05_asmae.bma.physics_experts import _water_balance as _bma_water_balance_expert
+from services.agribrain.layer05_asmae.bma.physics_experts import compute_physics_experts
+from services.agribrain.layer05_asmae.bma.posterior import _apply_caps_and_renormalize
 from services.agribrain.layer05_asmae.config import (
+    BMA_EXPERTS,
     IDX_BARE_SOIL,
     IDX_BIOTIC,
     IDX_CANOPY_WATER,
@@ -68,12 +74,20 @@ from services.agribrain.layer05_asmae.config import (
     STATE_BOUNDS,
     STATE_NAMES,
 )
-from services.agribrain.layer05_asmae.observation.index_state_mapping import INDEX_STATE_REGISTRY
+from services.agribrain.layer05_asmae.observation.index_state_mapping import (
+    INDEX_STATE_REGISTRY,
+    validate_forbidden_state_update,
+)
 from services.agribrain.layer05_asmae.observation.observation_noise import compute_observation_noise
 from services.agribrain.layer05_asmae.observation.s1_sar_model import predict_sar_observation
 from services.agribrain.layer05_asmae.observation.s2_forward_model import predict_observation
+from services.agribrain.layer05_asmae.state.descriptors import (
+    STATE_DESCRIPTORS,
+    AssimilationPolicy,
+)
 
 CONTRACT_VERSION = "asmae_controlled_learning_v4"
+CAUSAL_LEARNING_DIAGNOSTIC_FLAG_V45 = "asmae_causal_learning_diagnostic_v4_5"
 
 LEARNING_MODE_CAUSAL_FORECASTING_REPLAY = "CAUSAL_FORECASTING_REPLAY"
 LEARNING_MODE_RETROSPECTIVE_RECONSTRUCTION = "RETROSPECTIVE_PHYSICAL_RECONSTRUCTION"
@@ -109,12 +123,58 @@ _STATE_CARRY_RHO0 = 0.15
 _STATE_CARRY_TAU_DAYS = 14.0
 
 
+def _freeze_value(val: Any) -> Any:
+    """Recursively freeze nested containers into immutable MappingProxyType / tuple structures."""
+    if isinstance(val, Mapping):
+        return MappingProxyType({k: _freeze_value(v) for k, v in val.items()})
+    if isinstance(val, (list, tuple)):
+        return tuple(_freeze_value(item) for item in val)
+    if isinstance(val, np.ndarray):
+        return tuple(_freeze_value(item) for item in val.tolist())
+    if isinstance(val, np.generic):
+        return val.item()
+    if isinstance(val, (set, frozenset)):
+        return frozenset(_freeze_value(item) for item in val)
+    if isinstance(val, (int, float, str, bool, type(None))):
+        return val
+    return copy.deepcopy(val)
+
+
+def _unfreeze_value(val: Any) -> Any:
+    """Recursively convert frozen/numpy containers to fresh plain JSON-compatible structures."""
+    if isinstance(val, Mapping):
+        return {k: _unfreeze_value(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_unfreeze_value(item) for item in val]
+    if isinstance(val, np.ndarray):
+        return _unfreeze_value(val.tolist())
+    if isinstance(val, np.generic):
+        return val.item()
+    return val
+
+
 def _canonical_json(payload: Mapping[str, Any]) -> str:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str, ensure_ascii=True)
+    clean = _unfreeze_value(payload)
+    return json.dumps(
+        clean,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+        ensure_ascii=True,
+        allow_nan=False,
+    )
 
 
 def _sha256_payload(payload: Any) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str, ensure_ascii=True)
+    clean = _unfreeze_value(payload)
+    encoded = json.dumps(
+        clean,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+        ensure_ascii=True,
+        allow_nan=False,
+    )
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
@@ -126,6 +186,39 @@ def _finite_float(val: Any) -> Optional[float]:
         return f if math.isfinite(f) else None
     except (TypeError, ValueError):
         return None
+
+
+def _require_finite_float(val: Any, name: str) -> float:
+    fv = _finite_float(val)
+    if fv is None:
+        raise ValueError(f"non_finite_numeric_parameter:{name}:{val!r}")
+    return fv
+
+
+def _allowed_state_update_mask(channel: str) -> Tuple[np.ndarray, bool]:
+    """Return (boolean_mask[N_STATES], channel_has_any_allowed_target).
+
+    Blocks any state failing ``validate_forbidden_state_update(channel, s_idx)``
+    OR ``STATE_DESCRIPTORS[s_idx].assimilation_policy == AssimilationPolicy.NOT_ASSIMILATED``.
+    When ``channel`` is registered in ``INDEX_STATE_REGISTRY``, at least one of its
+    declared ``target_state_indices`` must also pass both checks.
+    """
+    ch = str(channel or "").strip().lower()
+    mask = np.ones(N_STATES, dtype=bool)
+    for s_idx in range(N_STATES):
+        if validate_forbidden_state_update(ch, s_idx):
+            mask[s_idx] = False
+        elif STATE_DESCRIPTORS[s_idx].assimilation_policy == AssimilationPolicy.NOT_ASSIMILATED:
+            mask[s_idx] = False
+    mapping = INDEX_STATE_REGISTRY.get(ch)
+    if mapping is not None:
+        allowed_targets = [
+            idx for idx in mapping.target_state_indices
+            if 0 <= idx < N_STATES and bool(mask[idx])
+        ]
+        if not allowed_targets:
+            return np.zeros(N_STATES, dtype=bool), False
+    return mask, bool(np.any(mask))
 
 
 def _parse_utc(raw: Any) -> Optional[datetime]:
@@ -334,6 +427,7 @@ class LearningDatasetAdmissionContract:
     require_prospective_qualification_boundary: bool = True
     require_explicit_oos_flag: bool = True
     deduplicate_realized_observations: bool = True
+    learning_replay_mode: str = LEARNING_MODE_CAUSAL_FORECASTING_REPLAY
 
     @staticmethod
     def _is_disallowed_source(rec: Mapping[str, Any]) -> bool:
@@ -386,10 +480,22 @@ class LearningDatasetAdmissionContract:
         prospective_score_receipts: Sequence[Any],
         historical_walkforward_residuals: Sequence[Any],
         effective_cutoff_dt: Optional[datetime] = None,
+        learning_replay_mode: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
         """Apply strict fail-closed admission & canonical realized-observation deduplication."""
+        eff_mode = str(
+            learning_replay_mode if learning_replay_mode is not None else self.learning_replay_mode
+        ).strip().upper()
+        if eff_mode not in VALID_LEARNING_REPLAY_MODES:
+            raise ValueError(
+                f"invalid_learning_replay_mode:{eff_mode!r}:allowed={VALID_LEARNING_REPLAY_MODES}"
+            )
+        strict_causal_mode = (eff_mode == LEARNING_MODE_CAUSAL_FORECASTING_REPLAY)
+
         admitted_raw: List[Dict[str, Any]] = []
         rejected_by_reason: Dict[str, int] = {}
+        degraded_unprovenanced_excluded_count = 0
+        degraded_unprovenanced_admitted_count = 0
 
         def _reject(reason: str) -> None:
             rejected_by_reason[reason] = rejected_by_reason.get(reason, 0) + 1
@@ -462,15 +568,36 @@ class LearningDatasetAdmissionContract:
                 continue
 
             observed_dt = _parse_utc(rec.get("observed_at"))
-            obs_comm_dt = _parse_utc(rec.get("obs_committed_at"))
+            raw_comm = (
+                rec.get("obs_committed_at")
+                if rec.get("obs_committed_at") is not None
+                else rec.get("committed_at")
+            )
+            obs_comm_dt = _parse_utc(raw_comm)
             scored_dt = _parse_utc(rec.get("scored_at"))
+            if obs_comm_dt is None:
+                if strict_causal_mode:
+                    degraded_unprovenanced_excluded_count += 1
+                    _reject(
+                        "prospective_missing_bitemporal_timestamps"
+                        if eff_cutoff_ts is not None
+                        else "prospective_degraded_unprovenanced_missing_committed_at"
+                    )
+                    continue
+                prov_status = "degraded_unprovenanced"
+                is_provenanced = False
+                degraded_unprovenanced_admitted_count += 1
+            else:
+                prov_status = "provenanced"
+                is_provenanced = True
+
             if eff_cutoff_ts is not None:
-                if observed_dt is None or obs_comm_dt is None or scored_dt is None:
+                if observed_dt is None or scored_dt is None or (strict_causal_mode and obs_comm_dt is None):
                     _reject("prospective_missing_bitemporal_timestamps")
                     continue
                 if (
                     observed_dt.timestamp() > eff_cutoff_ts
-                    or obs_comm_dt.timestamp() > eff_cutoff_ts
+                    or (obs_comm_dt is not None and obs_comm_dt.timestamp() > eff_cutoff_ts)
                     or scored_dt.timestamp() > eff_cutoff_ts
                 ):
                     _reject("prospective_after_cutoff")
@@ -503,6 +630,8 @@ class LearningDatasetAdmissionContract:
                 "obs_sigma": obs_sigma if (obs_sigma is not None and obs_sigma > 0.0) else None,
                 "y_pers": y_pers,
                 "expert_errors": exp_errs,
+                "causal_provenance_status": prov_status,
+                "is_causal_provenanced": is_provenanced,
                 **bitemp,
             })
 
@@ -568,26 +697,42 @@ class LearningDatasetAdmissionContract:
                 continue
 
             ts_dt = _parse_utc(ts_raw)
-            if eff_cutoff_ts is not None:
-                if ts_dt is None or ts_dt.timestamp() > eff_cutoff_ts:
-                    _reject("historical_after_cutoff_or_missing_timestamp")
+            if eff_cutoff_ts is not None and (ts_dt is None or ts_dt.timestamp() > eff_cutoff_ts):
+                _reject("historical_after_cutoff_or_missing_timestamp")
+                continue
+
+            # Explicit causal commit provenance check (V45-E-04): never synthesize comm_dt from sc_dt/obs_dt
+            raw_hist_comm = (
+                rec.get("obs_committed_at")
+                if rec.get("obs_committed_at") is not None
+                else rec.get("committed_at")
+            )
+            has_raw_hist_comm = raw_hist_comm is not None and str(raw_hist_comm).strip() != ""
+            hist_comm_dt = _parse_utc(raw_hist_comm) if has_raw_hist_comm else None
+            # Reject if either obs_committed_at or committed_at is unparseable or post-cutoff
+            bad_comm_field = False
+            for comm_key in ("obs_committed_at", "committed_at"):
+                raw_k_val = rec.get(comm_key)
+                if raw_k_val is not None and str(raw_k_val).strip():
+                    c_dt = _parse_utc(raw_k_val)
+                    if c_dt is None or (eff_cutoff_ts is not None and c_dt.timestamp() > eff_cutoff_ts):
+                        _reject("historical_committed_after_cutoff")
+                        bad_comm_field = True
+                        break
+            if bad_comm_field:
+                continue
+
+            if hist_comm_dt is None:
+                if strict_causal_mode:
+                    degraded_unprovenanced_excluded_count += 1
+                    _reject("historical_degraded_unprovenanced_missing_committed_at")
                     continue
-                for comm_key in ("obs_committed_at", "committed_at"):
-                    if rec.get(comm_key) is not None and str(rec.get(comm_key)).strip():
-                        c_dt = _parse_utc(rec.get(comm_key))
-                        if c_dt is None or c_dt.timestamp() > eff_cutoff_ts:
-                            _reject("historical_committed_after_cutoff")
-                            break
-                else:
-                    pass
-                # If inner break triggered, continue outer loop
-                if any(
-                    rec.get(k) is not None
-                    and str(rec.get(k)).strip()
-                    and ((_parse_utc(rec.get(k)) is None) or (_parse_utc(rec.get(k)).timestamp() > eff_cutoff_ts))
-                    for k in ("obs_committed_at", "committed_at")
-                ):
-                    continue
+                hist_prov_status = "degraded_unprovenanced"
+                hist_is_provenanced = False
+                degraded_unprovenanced_admitted_count += 1
+            else:
+                hist_prov_status = "provenanced"
+                hist_is_provenanced = True
 
             lead_days = _finite_float(
                 rec.get("actual_lead_days")
@@ -615,6 +760,8 @@ class LearningDatasetAdmissionContract:
                 "obs_sigma": obs_sigma if (obs_sigma is not None and obs_sigma > 0.0) else None,
                 "y_pers": _finite_float(rec.get("y_pers")),
                 "expert_errors": exp_errs,
+                "causal_provenance_status": hist_prov_status,
+                "is_causal_provenanced": hist_is_provenanced,
                 **bitemp,
             })
 
@@ -649,6 +796,7 @@ class LearningDatasetAdmissionContract:
         rejected_total = sum(rejected_by_reason.values())
         audit = {
             "effective_cutoff": effective_cutoff_dt.isoformat() if effective_cutoff_dt is not None else None,
+            "learning_replay_mode": eff_mode,
             "raw_prospective_count": len(prospective_list),
             "raw_historical_count": len(hist_list),
             "admitted_before_dedup_count": admitted_before_dedup,
@@ -656,6 +804,8 @@ class LearningDatasetAdmissionContract:
             "eligible_sample_count": len(deduped),
             "rejected_count": rejected_total,
             "rejected_by_reason": dict(sorted(rejected_by_reason.items())),
+            "degraded_unprovenanced_excluded_count": degraded_unprovenanced_excluded_count,
+            "degraded_unprovenanced_admitted_count": degraded_unprovenanced_admitted_count,
             "excluded_reused_validation_count": 0,
         }
         return deduped, audit
@@ -715,29 +865,43 @@ class LearningProposalReceipt:
     min_verified_samples: int
     max_relative_step: float
     heldout_validation_fraction: float
-    previous_parameters: Dict[str, Any]
-    candidate_parameters: Dict[str, Any]
-    effective_parameters: Dict[str, Any]
-    rollback_parameters: Dict[str, Any]
+    previous_parameters: Mapping[str, Any]
+    candidate_parameters: Mapping[str, Any]
+    effective_parameters: Mapping[str, Any]
+    rollback_parameters: Mapping[str, Any]
     previous_parameter_hash: str
     candidate_parameter_hash: str
     dataset_manifest_hash: str
-    validation_observation_ids: List[str]
-    dataset_admission_audit: Dict[str, Any]
-    kalman_replay_diagnostics: Dict[str, Any]
-    train_diagnostics: Dict[str, Any]
-    heldout_metrics: Dict[str, Any]
+    validation_observation_ids: Sequence[str]
+    dataset_admission_audit: Mapping[str, Any]
+    kalman_replay_diagnostics: Mapping[str, Any]
+    train_diagnostics: Mapping[str, Any]
+    heldout_metrics: Mapping[str, Any]
     block_reasons: Tuple[str, ...]
     receipt_sha256: str
     learning_tier: int = 0
     promotion_blocked_reason: Optional[str] = None
     approved: bool = False
 
+    def __post_init__(self) -> None:
+        for f in dataclass_fields(self):
+            val = getattr(self, f.name)
+            if f.name == "block_reasons":
+                frozen = tuple(str(x) for x in (val or ()))
+            elif f.name == "validation_observation_ids":
+                frozen = tuple(str(x) for x in (val or ()))
+            else:
+                frozen = _freeze_value(val)
+            object.__setattr__(self, f.name, frozen)
+
     def body_dict(self) -> Dict[str, Any]:
-        d = asdict(self)
+        d: Dict[str, Any] = {}
+        for f in dataclass_fields(self):
+            if f.name == "receipt_sha256":
+                continue
+            d[f.name] = _unfreeze_value(getattr(self, f.name))
         d["block_reasons"] = list(self.block_reasons)
         d["validation_observation_ids"] = list(self.validation_observation_ids)
-        d.pop("receipt_sha256", None)
         return d
 
     def to_dict(self) -> Dict[str, Any]:
@@ -746,10 +910,13 @@ class LearningProposalReceipt:
         return d
 
     def verify_integrity(self) -> bool:
-        expected_prev = _sha256_payload(self.previous_parameters)
-        expected_cand = _sha256_payload(self.candidate_parameters)
-        expected_rb = _sha256_payload(self.rollback_parameters)
-        expected_rec = _sha256_payload(self.body_dict())
+        try:
+            expected_prev = _sha256_payload(_unfreeze_value(self.previous_parameters))
+            expected_cand = _sha256_payload(_unfreeze_value(self.candidate_parameters))
+            expected_rb = _sha256_payload(_unfreeze_value(self.rollback_parameters))
+            expected_rec = _sha256_payload(self.body_dict())
+        except (TypeError, ValueError):
+            return False
         return (
             self.previous_parameter_hash == expected_prev
             and self.candidate_parameter_hash == expected_cand
@@ -829,6 +996,7 @@ class ASMAECandidateModelExecutor:
         n_ensemble: int = 12,
         seed: str = "asmae_coupled_13state_executor_v4_2",
         learning_replay_mode: str = LEARNING_MODE_CAUSAL_FORECASTING_REPLAY,
+        causal_learning_diagnostic_flag: Optional[str] = None,
     ) -> None:
         eff_mode = str(learning_replay_mode or LEARNING_MODE_CAUSAL_FORECASTING_REPLAY).strip().upper()
         if eff_mode not in VALID_LEARNING_REPLAY_MODES:
@@ -836,6 +1004,14 @@ class ASMAECandidateModelExecutor:
                 f"invalid_learning_replay_mode:{learning_replay_mode!r}:allowed={VALID_LEARNING_REPLAY_MODES}"
             )
         self.learning_replay_mode: str = eff_mode
+        self.causal_learning_diagnostic_flag: Optional[str] = (
+            str(causal_learning_diagnostic_flag).strip()
+            if causal_learning_diagnostic_flag is not None and str(causal_learning_diagnostic_flag).strip()
+            else None
+        )
+        self._diagnostic_record_expert_blend_enabled: bool = (
+            self.causal_learning_diagnostic_flag == CAUSAL_LEARNING_DIAGNOSTIC_FLAG_V45
+        )
         self.trajectory: List[Dict[str, Any]] = [
             dict(step) for step in (trajectory or ()) if isinstance(step, Mapping)
         ]
@@ -912,16 +1088,20 @@ class ASMAECandidateModelExecutor:
         self,
         start_dt: Optional[datetime],
         end_dt: Optional[datetime],
-        max_days: int = 15,
+        max_days: Optional[int] = None,
         *,
         knowledge_cutoff_dt: Optional[datetime] = None,
     ) -> List[Tuple[str, Dict[str, Any]]]:
-        """Select weather forcing rows strictly causally available at ``knowledge_cutoff_dt`` (V42-P1-04).
+        """Select weather forcing rows strictly via ``filter_causal_daily_weather_at_cutoff`` (V45-E-02).
 
-        Every candidate weather row MUST have ``day <= eff_k.date()`` AND an explicit,
-        parseable ``available_at`` (or ``known_from``) timestamp ``<= eff_k``. Missing,
-        unparseable, or post-cutoff availability metadata fails closed and is excluded.
+        Covers the full ``[start_day, end_day]`` interval without a 15-day truncation.
+        In ``CAUSAL_FORECASTING_REPLAY`` mode, enforces publication lag and strict
+        availability fail-closed semantics.
         """
+        from services.agribrain.layer05_asmae.history.historical_state_reconstructor import (
+            filter_causal_daily_weather_at_cutoff,
+        )
+
         self._last_weather_excluded_count = 0
         if not self.daily_weather or end_dt is None:
             return []
@@ -929,43 +1109,40 @@ class ASMAECandidateModelExecutor:
         eff_k = _parse_utc(eff_k_raw)
         if eff_k is None:
             return []
-        eff_k_day = eff_k.date()
 
         end_day = end_dt.date()
         if start_dt is not None and end_dt > start_dt:
             start_day = start_dt.date()
         else:
             start_day = end_day - timedelta(days=5)
-        span = max(1, (end_day - start_day).days)
-        if span > max_days:
-            start_day = end_day - timedelta(days=max_days)
+        start_iso = start_day.isoformat()
+        end_iso = end_day.isoformat()
 
-        rows: List[Tuple[str, Dict[str, Any]]] = []
-        excluded = 0
-        cursor = start_day
-        while cursor <= end_day:
-            day_iso = cursor.isoformat()
-            raw = self.daily_weather.get(day_iso)
-            if isinstance(raw, Mapping):
-                if cursor > eff_k_day:
-                    excluded += 1
-                    cursor += timedelta(days=1)
-                    continue
-                avail_raw = (
-                    raw.get("available_at")
-                    if raw.get("available_at") is not None
-                    else raw.get("known_from")
-                )
-                avail_dt = _parse_utc(avail_raw)
-                if avail_dt is None or avail_dt > eff_k:
-                    excluded += 1
-                    cursor += timedelta(days=1)
-                    continue
-                rows.append((day_iso, self._normalize_weather_row(raw)))
-            cursor += timedelta(days=1)
+        scoped_weather: Dict[str, Dict[str, Any]] = {}
+        for d_key, raw_row in self.daily_weather.items():
+            d_clean = str(d_key)[:10]
+            if not (start_iso <= d_clean <= end_iso) or not isinstance(raw_row, Mapping):
+                continue
+            row_copy = dict(raw_row)
+            if row_copy.get("available_at") is None and row_copy.get("known_from") is not None:
+                row_copy["available_at"] = row_copy.get("known_from")
+            scoped_weather[d_clean] = row_copy
 
-        self._last_weather_excluded_count = excluded
-        return rows
+        is_causal_mode = (self.learning_replay_mode == LEARNING_MODE_CAUSAL_FORECASTING_REPLAY)
+        stats: Dict[str, Any] = {}
+        filtered_wx = filter_causal_daily_weather_at_cutoff(
+            scoped_weather,
+            cutoff_dt=end_dt,
+            knowledge_cutoff_dt=eff_k if is_causal_mode else None,
+            enforce_publication_lag=is_causal_mode,
+            strict_causal_availability=is_causal_mode,
+            stats_out=stats,
+        )
+        self._last_weather_excluded_count = int(stats.get("excluded_reanalysis_lag_count") or 0)
+        return [
+            (day_iso, self._normalize_weather_row(filtered_wx[day_iso]))
+            for day_iso in sorted(filtered_wx.keys())
+        ]
 
     def _select_strictly_prior_trajectory_init(
         self,
@@ -1107,20 +1284,19 @@ class ASMAECandidateModelExecutor:
         return init_post
 
     @staticmethod
-    def _forward_predict_channel(channel: str, state_vec: Sequence[float]) -> float:
-        ch = str(channel or "ndvi").strip().lower()
+    def _forward_predict_channel(channel: str, state_vec: Sequence[float]) -> Optional[float]:
+        ch = str(channel or "").strip().lower()
+        if not ch:
+            return None
         state_list = [float(v) for v in state_vec]
         mapping = INDEX_STATE_REGISTRY.get(ch)
         pred: Optional[float] = None
-        if ch.startswith("sar_") or (mapping is not None and mapping.sensor == "S1"):
+        if ch.startswith("sar_") or ch == "delta_sar" or (mapping is not None and mapping.sensor == "S1"):
             pred = predict_sar_observation(ch, state_list)
         else:
             pred = predict_observation(ch, state_list)
         if pred is None or not math.isfinite(float(pred)):
-            # Physical fallback: canopy vigor / water proxy if channel is custom
-            if "water" in ch or "ndmi" in ch or "moisture" in ch:
-                return float(state_list[IDX_CANOPY_WATER])
-            return float(state_list[IDX_VIGOR])
+            return None
         return float(pred)
 
     def _causal_management_events_for_interval(
@@ -1191,7 +1367,7 @@ class ASMAECandidateModelExecutor:
         knowledge_cutoff_dt: Optional[datetime] = None,
         management_events: Optional[Sequence[Any]] = None,
     ) -> np.ndarray:
-        """Propagate the 13-state ensemble using ASMAE's coupled physics & scale process noise Q by q_scale."""
+        """Propagate the 13-state ensemble via ``assimilation.filter._forecast_elapsed_interval`` (V45-E-02)."""
         if dt_days <= 0.0:
             return ensemble
         var_prev = np.var(ensemble, axis=1, ddof=1, keepdims=True)
@@ -1201,28 +1377,43 @@ class ASMAECandidateModelExecutor:
             else self._weather_window_for_interval(
                 prev_dt,
                 cur_dt,
-                max_days=15,
                 knowledge_cutoff_dt=knowledge_cutoff_dt or cur_dt,
             )
         )
-        eff_mgmt = list(management_events or ())
+        wx_dict: Dict[str, Dict[str, Any]] = {
+            str(day_iso)[:10]: self._normalize_weather_row(wx_day)
+            for day_iso, wx_day in eff_wx
+        }
+        eff_mgmt = (
+            list(management_events)
+            if management_events is not None
+            else self._causal_management_events_for_interval(
+                prev_dt,
+                cur_dt,
+                knowledge_cutoff_dt=knowledge_cutoff_dt or cur_dt,
+            )
+        )
         work = np.array(ensemble, dtype=np.float64, copy=True)
-        if eff_wx:
-            step_dt = max(0.25, dt_days / float(len(eff_wx)))
-            for idx_w, (day_iso, wx_day) in enumerate(eff_wx):
-                day_mgmt = eff_mgmt if idx_w == len(eff_wx) - 1 else []
-                work = _forecast_step_array(
-                    work,
-                    priors={},
-                    crop_context=self.crop_context,
-                    rng=rng,
-                    scenes=[],
-                    weather_day=wx_day,
-                    soil_context=self.soil_context,
-                    management_events=day_mgmt,
-                    process_day=day_iso,
-                    delta_days=step_dt,
-                )
+
+        eff_prev_dt: Optional[datetime] = prev_dt
+        eff_cur_dt: Optional[datetime] = cur_dt
+        if eff_cur_dt is not None and (eff_prev_dt is None or eff_cur_dt <= eff_prev_dt):
+            eff_prev_dt = eff_cur_dt - timedelta(seconds=float(dt_days) * 86400.0)
+
+        if eff_prev_dt is not None and eff_cur_dt is not None and eff_cur_dt > eff_prev_dt:
+            work, _ = _forecast_elapsed_interval(
+                work,
+                eff_prev_dt,
+                eff_cur_dt,
+                priors={},
+                crop_context=self.crop_context,
+                rng=rng,
+                scenes=[],
+                weather_daily_series=wx_dict,
+                soil_context=self.soil_context,
+                management_events=eff_mgmt,
+            )
+            work = np.asarray(work, dtype=np.float64)
         else:
             work = _forecast_step_array(
                 work,
@@ -1233,9 +1424,14 @@ class ASMAECandidateModelExecutor:
                 weather_day={},
                 soil_context=self.soil_context,
                 management_events=eff_mgmt,
-                process_day=cur_dt.date().isoformat() if cur_dt is not None else None,
+                process_day=eff_cur_dt.date().isoformat() if eff_cur_dt is not None else None,
                 delta_days=dt_days,
             )
+
+        # Preserve exact filter.py equivalence when q_scale == 1.0
+        q_val = float(q_scale)
+        if abs(q_val - 1.0) <= 1e-12:
+            return clamp_ensemble(work)
 
         prop_mean = np.mean(work, axis=1, keepdims=True)
         prop_anom = work - prop_mean
@@ -1244,7 +1440,7 @@ class ASMAECandidateModelExecutor:
         # Scale the step's process-noise variance contribution by q_scale (Q_eff = q_scale * Q_base)
         damp = 0.85 ** max(0.25, min(30.0, dt_days))
         q_base_var = np.maximum(1e-10, var_prop - damp * var_prev)
-        var_target = damp * var_prev + max(0.1, float(q_scale)) * q_base_var
+        var_target = damp * var_prev + max(0.1, q_val) * q_base_var
         scale_fac = np.where(
             var_prop > 1e-12,
             np.sqrt(np.maximum(1e-12, var_target) / np.maximum(1e-12, var_prop)),
@@ -1259,94 +1455,105 @@ class ASMAECandidateModelExecutor:
         *,
         channel: str,
         x_prior_mean: np.ndarray,
-        y_enkf_mean: float,
+        y_enkf_mean: Optional[float],
         rec: Mapping[str, Any],
         bma_weights: Mapping[str, float],
         wx_rows: Sequence[Tuple[str, Dict[str, Any]]],
         recent_ndvi: Sequence[float],
         bma_node_ids: Optional[Sequence[str]] = None,
         bma_node_weights: Optional[np.ndarray] = None,
-    ) -> Tuple[float, List[str]]:
-        """Combine coupled 13-state EnKF prior with BMA physics experts & reported specialist weights."""
+    ) -> Tuple[Optional[float], List[str]]:
+        """Combine coupled 13-state EnKF prior with canonical BMA physics experts (V45-E-01)."""
         y_obs = float(rec["y_obs"])
-        used_experts: List[str] = []
         eff_node_ids = list(bma_node_ids) if bma_node_ids else ["plot_0"]
+        enkf_val = _finite_float(y_enkf_mean)
 
-        # 1. Physics-backed BMA experts evaluated directly on the 13-state vector
-        phys_preds: Dict[str, float] = {
-            "asmae_causal_calibrated": y_enkf_mean,
-            "optical_physiology": y_enkf_mean,
-            "sar_structure": y_enkf_mean,
-        }
+        # 1. Canonical physics experts via bma.physics_experts.compute_physics_experts
+        phys_preds: Dict[str, float] = {}
+        if enkf_val is not None:
+            phys_preds["asmae_causal_calibrated"] = enkf_val
 
-        # Water-balance physics expert via bma/physics_experts._water_balance
         eff_soil = dict(self.soil_context)
-        eff_soil.setdefault("root_zone_water", float(x_prior_mean[IDX_ROOT_ZONE_WATER]))
-        eff_soil.setdefault("field_capacity", 0.35)
-        eff_soil.setdefault("wilting_point", 0.12)
-        if wx_rows:
-            wb_ctx = {
-                "weather_daily_series": [row for _, row in wx_rows],
-                "soil_context": eff_soil,
-                "crop_context": self.crop_context,
-            }
-            wb_out = _bma_water_balance_expert(eff_node_ids, wb_ctx)
-            if wb_out and isinstance(wb_out.get("predictions"), Mapping):
-                node_wb_preds: List[float] = []
-                node_wb_w: List[float] = []
-                for idx_n, nid in enumerate(eff_node_ids):
-                    wb_vec = wb_out["predictions"].get(nid)
-                    wb_state = x_prior_mean.copy()
-                    if isinstance(wb_vec, list) and len(wb_vec) == N_STATES:
-                        for idx_s, val_s in enumerate(wb_vec):
-                            if val_s is not None and math.isfinite(float(val_s)):
-                                wb_state[idx_s] = float(val_s)
-                    node_wb_preds.append(self._forward_predict_channel(channel, wb_state))
-                    w_n = (
-                        float(bma_node_weights[idx_n])
-                        if bma_node_weights is not None and idx_n < len(bma_node_weights)
-                        else 1.0 / float(len(eff_node_ids))
-                    )
-                    node_wb_w.append(w_n)
-                w_norm = sum(node_wb_w)
-                phys_preds["water_balance"] = (
-                    sum(w * p for w, p in zip(node_wb_w, node_wb_preds)) / w_norm
-                    if w_norm > 0.0
-                    else self._forward_predict_channel(channel, x_prior_mean)
+        has_soil_hydraulics = any(
+            _finite_float(eff_soil.get(k)) is not None
+            for k in (
+                "field_capacity",
+                "theta_fc",
+                "wilting_point",
+                "theta_wp",
+                "root_zone_water",
+                "soil_moisture",
+                "sm_10_40",
+            )
+        )
+        if has_soil_hydraulics and _finite_float(eff_soil.get("root_zone_water")) is None:
+            eff_soil["root_zone_water"] = float(x_prior_mean[IDX_ROOT_ZONE_WATER])
+
+        means_for_bma: Dict[str, List[float]] = {
+            str(nid): [float(v) for v in x_prior_mean]
+            for nid in eff_node_ids
+        }
+        bma_ctx: Dict[str, Any] = {
+            "weather_daily_series": [row for _, row in wx_rows] if wx_rows else [],
+            "soil_context": eff_soil,
+            "crop_context": self.crop_context,
+            "scenes": list(rec.get("scenes") or ()),
+            "plot_timeseries": [{"ndvi": float(v)} for v in recent_ndvi] if recent_ndvi else [],
+            "phenology_posterior": (
+                rec.get("phenology_posterior")
+                or self.crop_context.get("phenology_posterior")
+                or {}
+            ),
+            "forecast_target_time": (
+                rec.get("observed_at")
+                or rec.get("acquisition_time")
+                or rec.get("timestamp")
+            ),
+            "cutoff_time": rec.get("issued_at") or rec.get("observed_at"),
+        }
+        expert_specs = compute_physics_experts(means_for_bma, bma_ctx)
+        for exp_name, spec in expert_specs.items():
+            preds_map = spec.get("predictions") if isinstance(spec, Mapping) else None
+            if not isinstance(preds_map, Mapping):
+                continue
+            node_preds: List[float] = []
+            node_w: List[float] = []
+            for idx_n, nid in enumerate(eff_node_ids):
+                exp_vec = preds_map.get(str(nid))
+                exp_state = x_prior_mean.copy()
+                if isinstance(exp_vec, Sequence) and len(exp_vec) == N_STATES:
+                    for idx_s, val_s in enumerate(exp_vec):
+                        fval = _finite_float(val_s)
+                        if fval is not None:
+                            exp_state[idx_s] = fval
+                pred_ch = self._forward_predict_channel(channel, exp_state)
+                if pred_ch is None:
+                    continue
+                w_n = (
+                    float(bma_node_weights[idx_n])
+                    if bma_node_weights is not None and idx_n < len(bma_node_weights)
+                    else 1.0 / float(len(eff_node_ids))
                 )
-            else:
-                phys_preds["water_balance"] = self._forward_predict_channel(channel, x_prior_mean)
-        else:
-            phys_preds["water_balance"] = self._forward_predict_channel(channel, x_prior_mean)
+                if w_n > 0.0:
+                    node_preds.append(pred_ch)
+                    node_w.append(w_n)
+            w_norm = sum(node_w)
+            if node_preds and w_norm > 0.0:
+                phys_preds[str(exp_name)] = sum(w * p for w, p in zip(node_w, node_preds)) / w_norm
 
-        # Phenology-memory physics expert derived from 13-state phenology & stress memory
-        pheno_state = x_prior_mean.copy()
-        pheno_prog = float(np.clip(x_prior_mean[IDX_PHENOLOGY], 0.0, 1.0))
-        stress_mem = float(np.clip(x_prior_mean[IDX_STRESS_MEMORY], 0.0, 1.0))
-        seasonal_vigor = max(0.05, min(0.95, 0.20 + 0.65 * math.sin(math.pi * pheno_prog) * (1.0 - 0.35 * stress_mem)))
-        if recent_ndvi:
-            mem_vigor = max(0.0, min(1.0, (sum(recent_ndvi[-3:]) / len(recent_ndvi[-3:]) + 0.1) / 0.9))
-            pheno_state[IDX_VIGOR] = 0.55 * mem_vigor + 0.45 * seasonal_vigor
-        else:
-            pheno_state[IDX_VIGOR] = 0.50 * float(x_prior_mean[IDX_VIGOR]) + 0.50 * seasonal_vigor
-        pheno_state[IDX_LAI] = min(8.0, max(0.0, -2.2 * math.log(max(0.03, 1.0 - 0.92 * pheno_state[IDX_VIGOR]))))
-        pheno_state[IDX_BARE_SOIL] = max(0.0, min(1.0, 1.0 - pheno_state[IDX_VIGOR]))
-        phys_preds["phenology_memory"] = self._forward_predict_channel(channel, pheno_state)
-
-        # 2. Check whether record carries explicit per-expert errors/predictions
-        rec_exp_errs = rec.get("expert_errors")
-        if not isinstance(rec_exp_errs, Mapping) or not rec_exp_errs:
-            raw_preds = rec.get("expert_preds")
-            if isinstance(raw_preds, Mapping) and raw_preds:
-                rec_exp_errs = {
-                    str(k): float(v) - y_obs
-                    for k, v in raw_preds.items()
-                    if _finite_float(v) is not None
-                }
-            else:
-                rec_exp_errs = None
-
-        if bma_weights:
+        # 2. Explicit versioned diagnostic record-expert blend ONLY if explicitly enabled
+        if self._diagnostic_record_expert_blend_enabled and bma_weights and enkf_val is not None:
+            rec_exp_errs = rec.get("expert_errors")
+            if not isinstance(rec_exp_errs, Mapping) or not rec_exp_errs:
+                raw_preds = rec.get("expert_preds")
+                if isinstance(raw_preds, Mapping) and raw_preds:
+                    rec_exp_errs = {
+                        str(k): float(v) - y_obs
+                        for k, v in raw_preds.items()
+                        if _finite_float(v) is not None
+                    }
+                else:
+                    rec_exp_errs = None
             if isinstance(rec_exp_errs, Mapping) and all(k in rec_exp_errs for k in bma_weights):
                 w_sum = sum(max(0.0, float(v)) for v in bma_weights.values())
                 if w_sum > 0.0:
@@ -1355,21 +1562,52 @@ class ASMAECandidateModelExecutor:
                         for k in bma_weights
                     )
                     used_experts = sorted(str(k) for k in bma_weights.keys())
-                    # Blend coupled 13-state EnKF forward dynamics with BMA specialist consensus
-                    return 0.30 * y_enkf_mean + 0.70 * y_bma_rec, used_experts
+                    return 0.30 * enkf_val + 0.70 * y_bma_rec, used_experts
+
+        # 3. Canonical BMA weight caps & renormalization via bma.posterior._apply_caps_and_renormalize
+        if bma_weights:
+            clean_req: Dict[str, float] = {}
+            for k, v in bma_weights.items():
+                fv = _finite_float(v)
+                if fv is not None and fv >= 0.0:
+                    clean_req[str(k)] = fv
+
+            non_enkf_req = {k: v for k, v in clean_req.items() if k != "asmae_causal_calibrated"}
+            prod_non_enkf, _ = (
+                _apply_caps_and_renormalize(non_enkf_req, active_ml_experts=[])
+                if non_enkf_req
+                else ({}, {})
+            )
+
+            w_enkf_raw = clean_req.get("asmae_causal_calibrated", 0.0)
+            sum_non_enkf_raw = sum(non_enkf_req.values())
+            total_raw = w_enkf_raw + sum_non_enkf_raw
+
+            eff_weights: Dict[str, float] = {}
+            if total_raw > 0.0:
+                if "asmae_causal_calibrated" in clean_req:
+                    eff_weights["asmae_causal_calibrated"] = w_enkf_raw / total_raw
+                non_enkf_share = sum_non_enkf_raw / total_raw
+                for k, w_norm in prod_non_enkf.items():
+                    if k in BMA_EXPERTS:
+                        eff_weights[k] = non_enkf_share * float(w_norm)
 
             matched_phys = {
-                str(k): (max(0.0, float(w)), phys_preds[str(k)])
-                for k, w in bma_weights.items()
-                if str(k) in phys_preds
+                k: (w, phys_preds[k])
+                for k, w in eff_weights.items()
+                if k in phys_preds and w > 0.0
             }
             w_tot = sum(item[0] for item in matched_phys.values())
             if w_tot > 0.0:
                 y_bma_phys = sum((w / w_tot) * val for w, val in matched_phys.values())
-                used_experts = sorted(matched_phys.keys())
-                return float(y_bma_phys), used_experts
+                return float(y_bma_phys), sorted(matched_phys.keys())
 
-        return y_enkf_mean, ["asmae_coupled_13state_enkf"]
+            if enkf_val is not None:
+                return enkf_val, ["diagnostic_fallback_enkf_only_missing_expert_inputs"]
+
+        if enkf_val is not None:
+            return enkf_val, ["asmae_coupled_13state_enkf"]
+        return None, ["excluded_missing_forward_model"]
 
     @staticmethod
     def _fit_frozen_knkf_from_train_innovations(
@@ -1419,10 +1657,12 @@ class ASMAECandidateModelExecutor:
             comm_ts = comm_dt.timestamp()
         if comm_dt is None and comm_ts is not None and comm_ts > 0.0:
             comm_dt = datetime.fromtimestamp(comm_ts, tz=timezone.utc)
-        if comm_dt is None:
-            sc_dt = _parse_utc(rec.get("scored_at"))
-            comm_dt = sc_dt or obs_dt
-            comm_ts = comm_dt.timestamp() if comm_dt is not None else float(ts_val)
+
+        # V45-E-04: Never synthesize comm_dt = sc_dt or obs_dt when commit provenance is missing!
+        is_causal_provenanced = comm_dt is not None and comm_ts is not None
+        causal_provenance_status = (
+            "provenanced" if is_causal_provenanced else "degraded_unprovenanced"
+        )
 
         issued_ts = _finite_float(rec.get("issued_ts"))
         iss_dt = _parse_utc(rec.get("issued_at"))
@@ -1439,10 +1679,17 @@ class ASMAECandidateModelExecutor:
             pred_k_ts = float(ts_val)
 
         if self.learning_replay_mode == LEARNING_MODE_CAUSAL_FORECASTING_REPLAY:
-            avail_ts = max(float(ts_val), float(comm_ts if comm_ts is not None else ts_val))
+            if is_causal_provenanced and comm_ts is not None:
+                avail_ts: Optional[float] = max(float(ts_val), float(comm_ts))
+                avail_dt: Optional[datetime] = (
+                    datetime.fromtimestamp(avail_ts, tz=timezone.utc) if avail_ts > 0.0 else obs_dt
+                )
+            else:
+                avail_ts = None
+                avail_dt = None
         else:
             avail_ts = float(ts_val)
-        avail_dt = datetime.fromtimestamp(avail_ts, tz=timezone.utc) if avail_ts > 0.0 else obs_dt
+            avail_dt = datetime.fromtimestamp(avail_ts, tz=timezone.utc) if avail_ts > 0.0 else obs_dt
 
         obs_id = str(
             rec.get("obs_id")
@@ -1464,13 +1711,15 @@ class ASMAECandidateModelExecutor:
             "forecast_id": forecast_id,
             "observed_at": obs_dt.isoformat() if obs_dt is not None else (str(raw_obs_ts) if raw_obs_ts else None),
             "obs_committed_at": comm_dt.isoformat() if comm_dt is not None else (str(raw_comm) if raw_comm else None),
-            "obs_committed_ts": float(comm_ts) if comm_ts is not None else float(ts_val),
+            "obs_committed_ts": float(comm_ts) if comm_ts is not None else None,
             "issued_at": iss_dt.isoformat() if iss_dt is not None else None,
             "issued_ts": float(issued_ts) if issued_ts is not None else None,
             "pred_k_ts": float(pred_k_ts),
             "pred_k_dt": pred_k_dt,
-            "avail_ts": float(avail_ts),
+            "avail_ts": avail_ts,
             "avail_dt": avail_dt,
+            "is_causal_provenanced": is_causal_provenanced,
+            "causal_provenance_status": causal_provenance_status,
         }
 
     @staticmethod
@@ -1586,17 +1835,17 @@ class ASMAECandidateModelExecutor:
         init_rng_tag: str,
         step_rng_tag: str,
         rng_dims: Tuple[int, ...],
-        eval_forward_fn: Callable[[np.ndarray, str, Mapping[str, Any]], Tuple[np.ndarray, float, float, float, np.ndarray]],
+        eval_forward_fn: Callable[[np.ndarray, str, Mapping[str, Any]], Tuple[Optional[np.ndarray], Optional[float], Optional[float], float, np.ndarray]],
         apply_update_fn: Callable[[np.ndarray, str, float, float, Mapping[str, Any]], Tuple[np.ndarray, float, float, np.ndarray]],
         bma_node_ids: Optional[Sequence[str]] = None,
         bma_node_weights: Optional[np.ndarray] = None,
         track_management_events: bool = False,
     ) -> Dict[str, Any]:
         """Execute a strict bitemporal knowledge-time replay pass across Tier 2, Tier 3, or Tier 4."""
-        q_scale = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, float(params.get("q_scale", 1.0))))
-        r_scale = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, float(params.get("r_scale", 1.0))))
+        q_scale = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, _require_finite_float(params.get("q_scale", 1.0), "q_scale")))
+        r_scale = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, _require_finite_float(params.get("r_scale", 1.0), "r_scale")))
         bma_weights = dict(params.get("bma_weights") or {})
-        knkf_weight = max(_KNKF_MIN_WEIGHT, min(_KNKF_MAX_WEIGHT, float(params.get("knkf_blend_weight", 0.0))))
+        knkf_weight = max(_KNKF_MIN_WEIGHT, min(_KNKF_MAX_WEIGHT, _require_finite_float(params.get("knkf_blend_weight", 0.0), "knkf_blend_weight")))
         is_causal_mode = (self.learning_replay_mode == LEARNING_MODE_CAUSAL_FORECASTING_REPLAY)
 
         init_rng = self._make_deterministic_rng(self.seed, init_rng_tag, *rng_dims)
@@ -1604,9 +1853,23 @@ class ASMAECandidateModelExecutor:
         all_items: List[Dict[str, Any]] = []
         train_items: List[Dict[str, Any]] = []
         heldout_items: List[Dict[str, Any]] = []
+        degraded_unprovenanced_excluded_count = 0
+        degraded_unprovenanced_admitted_count = 0
+        excluded_observations_audit: List[Dict[str, Any]] = []
 
         for idx, rec in enumerate(train_records):
             info = self._extract_record_fields(rec)
+            if not info["is_causal_provenanced"]:
+                if is_causal_mode:
+                    degraded_unprovenanced_excluded_count += 1
+                    excluded_observations_audit.append({
+                        "obs_id": info["obs_id"],
+                        "channel": info["channel"],
+                        "causal_provenance_status": "degraded_unprovenanced",
+                        "reason": "excluded_degraded_unprovenanced_missing_committed_at",
+                    })
+                    continue
+                degraded_unprovenanced_admitted_count += 1
             item = {
                 "rec": rec,
                 "info": info,
@@ -1622,6 +1885,17 @@ class ASMAECandidateModelExecutor:
         base_ho_idx = len(train_records)
         for offset, rec in enumerate(heldout_records):
             info = self._extract_record_fields(rec)
+            if not info["is_causal_provenanced"]:
+                if is_causal_mode:
+                    degraded_unprovenanced_excluded_count += 1
+                    excluded_observations_audit.append({
+                        "obs_id": info["obs_id"],
+                        "channel": info["channel"],
+                        "causal_provenance_status": "degraded_unprovenanced",
+                        "reason": "excluded_degraded_unprovenanced_missing_committed_at",
+                    })
+                    continue
+                degraded_unprovenanced_admitted_count += 1
             item = {
                 "rec": rec,
                 "info": info,
@@ -1672,6 +1946,15 @@ class ASMAECandidateModelExecutor:
         total_event_groups_count = 0
         weather_days_excluded_causal = 0
         management_events_applied = 0
+        excluded_missing_forward_model_count = 0
+        excluded_forbidden_or_not_assimilated_count = 0
+        ht_spatial_updates_count = 0
+        proxy_scalar_only_updates_count = 0
+        self._last_step_update_meta: Dict[str, Any] = {
+            "mode": "proxy_scalar_only",
+            "proxy_scalar_only": True,
+            "excluded_reason": None,
+        }
 
         heldout_crps: List[float] = []
         heldout_sq_err: List[float] = []
@@ -1702,7 +1985,7 @@ class ASMAECandidateModelExecutor:
         ) -> Tuple[np.ndarray, Optional[float], Optional[datetime], List[Tuple[str, Dict[str, Any]]]]:
             nonlocal propagation_steps_executed, weather_days_excluded_causal, management_events_applied
             if cur_ts is not None and target_ts > cur_ts and cur_ts > 0.0:
-                dt_days = max(0.0, min(45.0, (target_ts - cur_ts) / 86400.0))
+                dt_days = max(0.0, (target_ts - cur_ts) / 86400.0)
                 wx_start_dt = cur_dt
             else:
                 dt_days = 0.0
@@ -1711,7 +1994,6 @@ class ASMAECandidateModelExecutor:
             wx_rows = self._weather_window_for_interval(
                 wx_start_dt,
                 target_dt,
-                max_days=15,
                 knowledge_cutoff_dt=knowledge_cutoff_dt,
             )
             if count_metrics:
@@ -1745,7 +2027,10 @@ class ASMAECandidateModelExecutor:
         def _is_item_eligible_at(item: Mapping[str, Any], pred_k_ts: float) -> bool:
             info = item["info"]
             if is_causal_mode:
-                return float(info["avail_ts"]) <= pred_k_ts and float(info["ts"]) <= pred_k_ts
+                avail_ts = info.get("avail_ts")
+                if avail_ts is None:
+                    return False
+                return float(avail_ts) <= pred_k_ts and float(info["ts"]) <= pred_k_ts
             return float(info["ts"]) <= pred_k_ts
 
         def _assimilate_obs_group(
@@ -1755,7 +2040,9 @@ class ASMAECandidateModelExecutor:
             count_metrics: bool,
         ) -> None:
             nonlocal ensemble, cur_state_ts, cur_state_dt, last_assimilated_obs_ts
-            nonlocal channel_updates_executed
+            nonlocal channel_updates_executed, excluded_missing_forward_model_count
+            nonlocal excluded_forbidden_or_not_assimilated_count
+            nonlocal ht_spatial_updates_count, proxy_scalar_only_updates_count
 
             g_items = list(obs_group.get("items") or ())
             if not g_items:
@@ -1783,7 +2070,22 @@ class ASMAECandidateModelExecutor:
             for it in g_items:
                 info = it["info"]
                 ch = info["channel"]
-                _, y_enkf_mean, _, _, parcel_mean = eval_forward_fn(prior_ens, ch, it["rec"])
+                y_ens_fwd, y_enkf_mean, p_obs_fwd, _, parcel_mean = eval_forward_fn(prior_ens, ch, it["rec"])
+                if (
+                    y_ens_fwd is None
+                    or y_enkf_mean is None
+                    or p_obs_fwd is None
+                    or not math.isfinite(float(y_enkf_mean))
+                    or not math.isfinite(float(p_obs_fwd))
+                ):
+                    if count_metrics:
+                        excluded_missing_forward_model_count += 1
+                        excluded_observations_audit.append({
+                            "obs_id": info["obs_id"],
+                            "channel": ch,
+                            "reason": "excluded_missing_forward_model",
+                        })
+                    continue
                 y_prior_bma, step_experts = self._compute_bma_prior_prediction(
                     channel=ch,
                     x_prior_mean=parcel_mean,
@@ -1795,23 +2097,57 @@ class ASMAECandidateModelExecutor:
                     bma_node_ids=bma_node_ids,
                     bma_node_weights=bma_node_weights,
                 )
+                if y_prior_bma is None or not math.isfinite(float(y_prior_bma)):
+                    if count_metrics:
+                        excluded_missing_forward_model_count += 1
+                    continue
                 experts_used.update(step_experts)
                 if it["train_innov"] is None:
                     it["train_innov"] = info["y_obs"] - y_prior_bma
-                staged.append((it, y_prior_bma))
+                staged.append((it, float(y_prior_bma)))
 
             for it, y_prior_bma in staged:
                 info = it["info"]
                 ch = info["channel"]
                 y_obs = info["y_obs"]
+                self._last_step_update_meta = {
+                    "mode": "proxy_scalar_only",
+                    "proxy_scalar_only": True,
+                    "excluded_reason": None,
+                }
                 ensemble, k_obs_gain, k_l2, parcel_post_13 = apply_update_fn(
                     ensemble, ch, y_obs, float(it["r_eff"]), it["rec"]
                 )
+                upd_meta = dict(self._last_step_update_meta or {})
+                excl_reason = upd_meta.get("excluded_reason")
                 oidx = int(it["orig_idx"])
                 assimilated_item_ids.add(oidx)
+                if excl_reason == "excluded_missing_forward_model":
+                    if count_metrics:
+                        excluded_missing_forward_model_count += 1
+                        excluded_observations_audit.append({
+                            "obs_id": info["obs_id"],
+                            "channel": ch,
+                            "reason": "excluded_missing_forward_model",
+                        })
+                    continue
+                if excl_reason == "excluded_forbidden_or_not_assimilated":
+                    if count_metrics:
+                        excluded_forbidden_or_not_assimilated_count += 1
+                        excluded_observations_audit.append({
+                            "obs_id": info["obs_id"],
+                            "channel": ch,
+                            "reason": "excluded_forbidden_or_not_assimilated",
+                        })
+                    continue
+
                 if oidx not in counted_assimilated_ids:
                     counted_assimilated_ids.add(oidx)
                     channel_updates_executed += 1
+                    if upd_meta.get("mode") == "ht_per_pixel_ensrf" and not upd_meta.get("proxy_scalar_only"):
+                        ht_spatial_updates_count += 1
+                    else:
+                        proxy_scalar_only_updates_count += 1
                     if it["was_deferred_at_prediction"]:
                         deferred_assimilated_later_ids.add(info["obs_id"] or f"idx_{oidx}")
                     if it["is_heldout"]:
@@ -1881,10 +2217,8 @@ class ASMAECandidateModelExecutor:
             is_superset = assimilated_item_ids.issubset(target_ids)
             newly_added = [it for it in eligible_items if int(it["orig_idx"]) not in assimilated_item_ids]
             min_new_obs_ts = min((float(it["info"]["ts"]) for it in newly_added), default=float("inf"))
-            out_of_order = (
-                last_assimilated_obs_ts is not None
-                and min_new_obs_ts < float(last_assimilated_obs_ts) - 60.0
-            )
+            ref_ts = max(float(last_assimilated_obs_ts or 0.0), float(cur_state_ts or 0.0))
+            out_of_order = ref_ts > 0.0 and min_new_obs_ts < ref_ts - 60.0
 
             if is_superset and not out_of_order:
                 for obs_g in self._group_items_for_assimilation(newly_added):
@@ -1919,6 +2253,7 @@ class ASMAECandidateModelExecutor:
         def _process_prediction_group(ev_group: Mapping[str, Any], *, is_heldout: bool) -> None:
             nonlocal ensemble, cur_state_ts, cur_state_dt
             nonlocal heldout_cov1, heldout_cov2, total_event_groups_count, simultaneous_event_groups_count
+            nonlocal excluded_missing_forward_model_count
 
             g_items = list(ev_group.get("items") or ())
             if not g_items:
@@ -2010,9 +2345,24 @@ class ASMAECandidateModelExecutor:
                 ch = info["channel"]
                 y_obs = info["y_obs"]
 
-                _, y_enkf_prior_mean, p_prior_obs, sp_std, prior_parcel_mean = eval_forward_fn(
+                y_ens_fwd, y_enkf_prior_mean, p_prior_obs, sp_std, prior_parcel_mean = eval_forward_fn(
                     prior_ens, ch, it["rec"]
                 )
+                if (
+                    y_ens_fwd is None
+                    or y_enkf_prior_mean is None
+                    or p_prior_obs is None
+                    or not math.isfinite(float(y_enkf_prior_mean))
+                    or not math.isfinite(float(p_prior_obs))
+                ):
+                    excluded_missing_forward_model_count += 1
+                    excluded_observations_audit.append({
+                        "obs_id": info["obs_id"],
+                        "channel": ch,
+                        "reason": "excluded_missing_forward_model",
+                    })
+                    continue
+
                 spatial_node_obs_stds.append(sp_std)
 
                 y_prior_bma, step_experts = self._compute_bma_prior_prediction(
@@ -2026,6 +2376,9 @@ class ASMAECandidateModelExecutor:
                     bma_node_ids=bma_node_ids,
                     bma_node_weights=bma_node_weights,
                 )
+                if y_prior_bma is None or not math.isfinite(float(y_prior_bma)):
+                    excluded_missing_forward_model_count += 1
+                    continue
                 experts_used.update(step_experts)
 
                 if is_heldout and knkf_weight > 0.0:
@@ -2035,15 +2388,15 @@ class ASMAECandidateModelExecutor:
                     mean_e_c = float(km.get("mean_e", 0.0))
                     prev_e = float(prev_innov_by_ch.get(ch, mean_e_c))
                     knkf_rhat = bias_c + phi_c * (prev_e - mean_e_c)
-                    y_prior_pred = y_prior_bma + knkf_weight * knkf_rhat
+                    y_prior_pred = float(y_prior_bma) + knkf_weight * knkf_rhat
                 else:
-                    y_prior_pred = y_prior_bma
+                    y_prior_pred = float(y_prior_bma)
 
                 r_eff = float(it["r_eff"])
-                s_prior = max(1e-10, p_prior_obs + r_eff)
+                s_prior = max(1e-10, float(p_prior_obs) + r_eff)
                 sigma_prior = math.sqrt(s_prior)
 
-                it["train_innov"] = y_obs - y_prior_bma
+                it["train_innov"] = y_obs - float(y_prior_bma)
 
                 if is_heldout:
                     innov_score = y_obs - y_prior_pred
@@ -2054,6 +2407,11 @@ class ASMAECandidateModelExecutor:
                         heldout_cov1 += 1
                     if abs_z <= 2.0:
                         heldout_cov2 += 1
+                    has_ht_op = (
+                        isinstance(it["rec"], Mapping)
+                        and getattr(it["rec"].get("operator"), "H_matrix", None) is not None
+                        and it["rec"].get("scene") is not None
+                    )
                     heldout_predictions.append({
                         "forecast_id": info["forecast_id"],
                         "obs_id": info["obs_id"],
@@ -2066,6 +2424,8 @@ class ASMAECandidateModelExecutor:
                         "y_pred": float(y_prior_pred),
                         "pred_sigma": float(sigma_prior),
                         "deferred_obs_ids_at_prediction": list(withheld_here),
+                        "causal_provenance_status": info["causal_provenance_status"],
+                        "proxy_scalar_only": not bool(has_ht_op),
                     })
 
             for it in g_items:
@@ -2085,7 +2445,10 @@ class ASMAECandidateModelExecutor:
             it for it in obs_pool if int(it["orig_idx"]) not in counted_assimilated_ids
         ]
         if remaining_unassimilated:
-            max_avail_ts = max((float(it["info"]["avail_ts"]) for it in obs_pool), default=0.0)
+            max_avail_ts = max(
+                (float(it["info"]["avail_ts"]) for it in obs_pool if it["info"]["avail_ts"] is not None),
+                default=0.0,
+            )
             final_k_dt = (
                 datetime.fromtimestamp(max_avail_ts, tz=timezone.utc) if max_avail_ts > 0.0 else None
             )
@@ -2111,17 +2474,43 @@ class ASMAECandidateModelExecutor:
 
         n_ho = max(1, len(heldout_crps))
         withheld_ids_sorted = sorted(withheld_obs_details.keys())
+        if ht_spatial_updates_count > 0 and proxy_scalar_only_updates_count == 0:
+            upd_prov_mode = "ht_per_pixel_ensrf"
+            proxy_scalar_only_flag = False
+        elif ht_spatial_updates_count > 0 and proxy_scalar_only_updates_count > 0:
+            upd_prov_mode = "mixed_ht_and_proxy_scalar_only"
+            proxy_scalar_only_flag = True
+        else:
+            upd_prov_mode = "proxy_scalar_only"
+            proxy_scalar_only_flag = True
+
         return {
             "pass_tag": pass_tag,
             "learning_replay_mode": self.learning_replay_mode,
             "is_causal_forecasting_replay": is_causal_mode,
             "bitemporal_knowledge_causality_enforced": is_causal_mode,
+            "causal_learning_diagnostic_flag": self.causal_learning_diagnostic_flag,
+            "diagnostic_record_expert_blend_enabled": self._diagnostic_record_expert_blend_enabled,
+            "production_filter_equivalence_preserved": (
+                abs(q_scale - 1.0) <= 1e-12
+                and abs(r_scale - 1.0) <= 1e-12
+                and not self._diagnostic_record_expert_blend_enabled
+            ),
             "late_arriving_observations_withheld_from_causal_predictions": len(withheld_ids_sorted),
             "late_arriving_observation_ids_withheld": withheld_ids_sorted,
             "late_arriving_observations_withheld_details": [
                 withheld_obs_details[k] for k in withheld_ids_sorted
             ],
             "deferred_late_observations_assimilated_later_count": len(deferred_assimilated_later_ids),
+            "degraded_unprovenanced_excluded_count": degraded_unprovenanced_excluded_count,
+            "degraded_unprovenanced_admitted_count": degraded_unprovenanced_admitted_count,
+            "excluded_missing_forward_model_count": excluded_missing_forward_model_count,
+            "excluded_forbidden_or_not_assimilated_count": excluded_forbidden_or_not_assimilated_count,
+            "excluded_observations_audit": excluded_observations_audit,
+            "ht_spatial_updates_count": ht_spatial_updates_count,
+            "proxy_scalar_only_updates_count": proxy_scalar_only_updates_count,
+            "proxy_scalar_only": proxy_scalar_only_flag,
+            "update_provenance_mode": upd_prov_mode,
             "heldout_predictions": heldout_predictions,
             "metrics": {
                 "crps": round(sum(heldout_crps) / n_ho, 6),
@@ -2188,16 +2577,16 @@ class ASMAECandidateModelExecutor:
 
         def _eval_tier2(
             ens_arr: np.ndarray, ch: str, _rec: Mapping[str, Any]
-        ) -> Tuple[np.ndarray, float, float, float, np.ndarray]:
+        ) -> Tuple[Optional[np.ndarray], Optional[float], Optional[float], float, np.ndarray]:
             x_mat = ens_arr[0]
-            y_ens = np.array(
-                [self._forward_predict_channel(ch, x_mat[m]) for m in range(self.n_ensemble)],
-                dtype=np.float64,
-            )
+            parcel_mean = np.mean(x_mat, axis=0)
+            y_vals = [self._forward_predict_channel(ch, x_mat[m]) for m in range(self.n_ensemble)]
+            if any(v is None for v in y_vals):
+                return None, None, None, 0.0, parcel_mean
+            y_ens = np.array([float(v) for v in y_vals], dtype=np.float64)
             y_mean = float(np.mean(y_ens))
             a_y = y_ens - y_mean
             p_obs = max(1e-8, float(np.dot(a_y, a_y) / max(1, self.n_ensemble - 1)))
-            parcel_mean = np.mean(x_mat, axis=0)
             return y_ens, y_mean, p_obs, 0.0, parcel_mean
 
         def _update_tier2(
@@ -2205,17 +2594,33 @@ class ASMAECandidateModelExecutor:
         ) -> Tuple[np.ndarray, float, float, np.ndarray]:
             x_mat = ens_arr[0]
             x_bar = np.mean(x_mat, axis=0)
+            allowed_mask, has_allowed = _allowed_state_update_mask(ch)
+            if not has_allowed:
+                self._last_step_update_meta = {
+                    "mode": "excluded_forbidden_or_not_assimilated",
+                    "proxy_scalar_only": True,
+                    "excluded_reason": "excluded_forbidden_or_not_assimilated",
+                }
+                return ens_arr, 0.0, 0.0, x_bar.copy()
+
+            y_vals = [self._forward_predict_channel(ch, x_mat[m]) for m in range(self.n_ensemble)]
+            if any(v is None for v in y_vals):
+                self._last_step_update_meta = {
+                    "mode": "excluded_missing_forward_model",
+                    "proxy_scalar_only": True,
+                    "excluded_reason": "excluded_missing_forward_model",
+                }
+                return ens_arr, 0.0, 0.0, x_bar.copy()
+
             a_x = x_mat - x_bar[None, :]
-            y_ens = np.array(
-                [self._forward_predict_channel(ch, x_mat[m]) for m in range(self.n_ensemble)],
-                dtype=np.float64,
-            )
+            y_ens = np.array([float(v) for v in y_vals], dtype=np.float64)
             y_enkf_mean = float(np.mean(y_ens))
             a_y = y_ens - y_enkf_mean
             p_obs_cur = max(1e-8, float(np.dot(a_y, a_y) / max(1, self.n_ensemble - 1)))
             s_t = max(1e-10, p_obs_cur + r_eff)
             p_xy = (a_x.T @ a_y) / float(max(1, self.n_ensemble - 1))
             k_vec = p_xy / s_t
+            k_vec = np.where(allowed_mask, k_vec, 0.0)
             k_obs_gain = p_obs_cur / s_t
             alpha_ensrf = 1.0 / (1.0 + math.sqrt(max(0.0, r_eff) / s_t))
             innov_enkf = y_obs - y_enkf_mean
@@ -2224,6 +2629,11 @@ class ASMAECandidateModelExecutor:
             x_post = np.empty_like(ens_arr)
             x_post[0] = x_post_mean[None, :] + a_x_post
             new_ens = clamp_ensemble(x_post)
+            self._last_step_update_meta = {
+                "mode": "proxy_scalar_only",
+                "proxy_scalar_only": True,
+                "excluded_reason": None,
+            }
             return new_ens, float(k_obs_gain), float(np.linalg.norm(k_vec)), np.mean(new_ens[0], axis=0).copy()
 
         return self._execute_bitemporal_replay_pass(
@@ -2308,6 +2718,16 @@ class ASMAECandidateModelExecutor:
                 "learning_replay_mode": self.learning_replay_mode,
                 "is_causal_forecasting_replay": cand_out["is_causal_forecasting_replay"],
                 "bitemporal_knowledge_causality_enforced": cand_out["bitemporal_knowledge_causality_enforced"],
+                "causal_learning_diagnostic_flag": cand_out["causal_learning_diagnostic_flag"],
+                "production_filter_equivalence_preserved": cand_out["production_filter_equivalence_preserved"],
+                "proxy_scalar_only": cand_out["proxy_scalar_only"],
+                "update_provenance_mode": cand_out["update_provenance_mode"],
+                "ht_spatial_updates_count": int(cand_out["ht_spatial_updates_count"]),
+                "proxy_scalar_only_updates_count": int(cand_out["proxy_scalar_only_updates_count"]),
+                "degraded_unprovenanced_excluded_count": int(cand_out["degraded_unprovenanced_excluded_count"]),
+                "degraded_unprovenanced_admitted_count": int(cand_out["degraded_unprovenanced_admitted_count"]),
+                "excluded_missing_forward_model_count": int(cand_out["excluded_missing_forward_model_count"]),
+                "excluded_forbidden_or_not_assimilated_count": int(cand_out["excluded_forbidden_or_not_assimilated_count"]),
                 "late_arriving_observations_withheld_from_causal_predictions": int(
                     cand_out["late_arriving_observations_withheld_from_causal_predictions"]
                 ),
@@ -2387,6 +2807,7 @@ class ASMAESpatialCandidateModelExecutor(ASMAECandidateModelExecutor):
         n_ensemble: int = 12,
         seed: str = "asmae_tier3_spatial_executor_v4_3",
         learning_replay_mode: str = LEARNING_MODE_CAUSAL_FORECASTING_REPLAY,
+        causal_learning_diagnostic_flag: Optional[str] = None,
     ) -> None:
         super().__init__(
             trajectory=trajectory,
@@ -2397,6 +2818,7 @@ class ASMAESpatialCandidateModelExecutor(ASMAECandidateModelExecutor):
             n_ensemble=n_ensemble,
             seed=seed,
             learning_replay_mode=learning_replay_mode,
+            causal_learning_diagnostic_flag=causal_learning_diagnostic_flag,
         )
         self.polygon_geojson: Optional[Dict[str, Any]] = (
             dict(polygon_geojson) if isinstance(polygon_geojson, Mapping) else None
@@ -2554,12 +2976,15 @@ class ASMAESpatialCandidateModelExecutor(ASMAECandidateModelExecutor):
 
         def _evaluate_spatial_forward(
             ens_arr: np.ndarray, ch: str
-        ) -> Tuple[np.ndarray, float, float, float]:
+        ) -> Tuple[Optional[np.ndarray], Optional[float], Optional[float], float]:
             """Evaluate per-node forward operator h_ch(X[n, m]) -> parcel ensemble, mean, prior_var, spatial_std."""
             y_node_ens = np.empty((n_nodes, self.n_ensemble), dtype=np.float64)
             for n_idx in range(n_nodes):
                 for m_idx in range(self.n_ensemble):
-                    y_node_ens[n_idx, m_idx] = self._forward_predict_channel(ch, ens_arr[n_idx, m_idx])
+                    pred_v = self._forward_predict_channel(ch, ens_arr[n_idx, m_idx])
+                    if pred_v is None:
+                        return None, None, None, 0.0
+                    y_node_ens[n_idx, m_idx] = pred_v
             y_ens = np.tensordot(self.node_weights, y_node_ens, axes=([0], [0]))  # shape (M,)
             y_mean = float(np.mean(y_ens))
             a_y = y_ens - y_mean
@@ -2571,7 +2996,7 @@ class ASMAESpatialCandidateModelExecutor(ASMAECandidateModelExecutor):
 
         def _eval_tier3(
             ens_arr: np.ndarray, ch: str, _rec: Mapping[str, Any]
-        ) -> Tuple[np.ndarray, float, float, float, np.ndarray]:
+        ) -> Tuple[Optional[np.ndarray], Optional[float], Optional[float], float, np.ndarray]:
             y_ens, y_mean, p_total_obs, sp_std = _evaluate_spatial_forward(ens_arr, ch)
             node_means = np.mean(ens_arr, axis=1)
             parcel_mean = np.tensordot(self.node_weights, node_means, axes=([0], [0]))
@@ -2580,7 +3005,26 @@ class ASMAESpatialCandidateModelExecutor(ASMAECandidateModelExecutor):
         def _update_tier3(
             ens_arr: np.ndarray, ch: str, y_obs: float, r_eff: float, _rec: Mapping[str, Any]
         ) -> Tuple[np.ndarray, float, float, np.ndarray]:
+            node_means_prior = np.mean(ens_arr, axis=1)
+            parcel_prior = np.tensordot(self.node_weights, node_means_prior, axes=([0], [0]))
+            allowed_mask, has_allowed = _allowed_state_update_mask(ch)
+            if not has_allowed:
+                self._last_step_update_meta = {
+                    "mode": "excluded_forbidden_or_not_assimilated",
+                    "proxy_scalar_only": True,
+                    "excluded_reason": "excluded_forbidden_or_not_assimilated",
+                }
+                return ens_arr, 0.0, 0.0, parcel_prior.copy()
+
             y_ens, y_enkf_mean, p_obs_cur, _ = _evaluate_spatial_forward(ens_arr, ch)
+            if y_ens is None or y_enkf_mean is None or p_obs_cur is None:
+                self._last_step_update_meta = {
+                    "mode": "excluded_missing_forward_model",
+                    "proxy_scalar_only": True,
+                    "excluded_reason": "excluded_missing_forward_model",
+                }
+                return ens_arr, 0.0, 0.0, parcel_prior.copy()
+
             a_y = y_ens - y_enkf_mean
             s_t = max(1e-10, p_obs_cur + r_eff)
             k_obs_gain = p_obs_cur / s_t
@@ -2595,6 +3039,7 @@ class ASMAESpatialCandidateModelExecutor(ASMAECandidateModelExecutor):
                 a_x_n = x_mat_n - x_bar_n[None, :]
                 p_xy_n = (a_x_n.T @ a_y) / float(max(1, self.n_ensemble - 1))
                 k_vec_n = p_xy_n / s_t
+                k_vec_n = np.where(allowed_mask, k_vec_n, 0.0)
                 x_post_mean_n = x_bar_n + k_vec_n * innov_enkf
                 a_x_post_n = a_x_n - alpha_ensrf * np.outer(a_y, k_vec_n)
                 x_post[n_idx] = x_post_mean_n[None, :] + a_x_post_n
@@ -2604,6 +3049,11 @@ class ASMAESpatialCandidateModelExecutor(ASMAECandidateModelExecutor):
             post_node_means = np.mean(new_ens, axis=1)
             parcel_post_13 = np.tensordot(self.node_weights, post_node_means, axes=([0], [0]))
             mean_k_l2 = float(sum(node_k_l2s) / max(1, len(node_k_l2s)))
+            self._last_step_update_meta = {
+                "mode": "proxy_scalar_only",
+                "proxy_scalar_only": True,
+                "excluded_reason": None,
+            }
             return new_ens, float(k_obs_gain), mean_k_l2, parcel_post_13.copy()
 
         return self._execute_bitemporal_replay_pass(
@@ -2690,6 +3140,16 @@ class ASMAESpatialCandidateModelExecutor(ASMAECandidateModelExecutor):
                 "learning_replay_mode": self.learning_replay_mode,
                 "is_causal_forecasting_replay": cand_out["is_causal_forecasting_replay"],
                 "bitemporal_knowledge_causality_enforced": cand_out["bitemporal_knowledge_causality_enforced"],
+                "causal_learning_diagnostic_flag": cand_out["causal_learning_diagnostic_flag"],
+                "production_filter_equivalence_preserved": cand_out["production_filter_equivalence_preserved"],
+                "proxy_scalar_only": cand_out["proxy_scalar_only"],
+                "update_provenance_mode": cand_out["update_provenance_mode"],
+                "ht_spatial_updates_count": int(cand_out["ht_spatial_updates_count"]),
+                "proxy_scalar_only_updates_count": int(cand_out["proxy_scalar_only_updates_count"]),
+                "degraded_unprovenanced_excluded_count": int(cand_out["degraded_unprovenanced_excluded_count"]),
+                "degraded_unprovenanced_admitted_count": int(cand_out["degraded_unprovenanced_admitted_count"]),
+                "excluded_missing_forward_model_count": int(cand_out["excluded_missing_forward_model_count"]),
+                "excluded_forbidden_or_not_assimilated_count": int(cand_out["excluded_forbidden_or_not_assimilated_count"]),
                 "late_arriving_observations_withheld_from_causal_predictions": int(
                     cand_out["late_arriving_observations_withheld_from_causal_predictions"]
                 ),
@@ -2760,76 +3220,31 @@ def _build_canonical_grid_from_polygon(polygon_geojson: Mapping[str, Any]) -> Op
     return build_canonical_parcel_grid(dict(polygon_geojson))
 
 
-def _vectorized_forward_predict_channel(channel: str, state_arr: np.ndarray) -> np.ndarray:
-    """Vectorized physical observation operator h_ch(X) over shape (..., 13)."""
-    ch = str(channel or "ndvi").strip().lower()
-    if ch == "ndvi":
-        lai_norm = np.minimum(state_arr[..., IDX_LAI] / 5.0, 1.0)
-        val = 0.7 * state_arr[..., IDX_VIGOR] + 0.2 * lai_norm - 0.3 * state_arr[..., IDX_BARE_SOIL] + 0.1
-        return np.clip(val, -1.0, 1.0)
-    if ch == "evi":
-        lai_norm = np.minimum(state_arr[..., IDX_LAI] / 6.0, 1.0)
-        val = 0.35 * state_arr[..., IDX_VIGOR] + 0.15 * lai_norm - 0.20 * state_arr[..., IDX_BARE_SOIL] + 0.05
-        return np.clip(val, -1.0, 1.0)
-    if ch == "ndre":
-        chl_norm = np.minimum(state_arr[..., IDX_CHLOROPHYLL] / 60.0, 1.0)
-        lai_norm = np.minimum(state_arr[..., IDX_LAI] / 5.0, 1.0)
-        val = 0.30 * chl_norm + 0.15 * lai_norm - 0.15 * state_arr[..., IDX_BARE_SOIL] + 0.05
-        return np.clip(val, -1.0, 1.0)
-    if ch == "ndmi":
-        lai_norm = np.minimum(state_arr[..., IDX_LAI] / 5.0, 1.0)
-        val = 0.6 * state_arr[..., IDX_CANOPY_WATER] + 0.2 * lai_norm + 0.05
-        return np.clip(val, -1.0, 1.0)
-    if ch == "ndwi":
-        val = (
-            -0.65 * state_arr[..., IDX_VIGOR]
-            - 0.20 * state_arr[..., IDX_BARE_SOIL]
-            + 0.6 * state_arr[..., IDX_SURFACE_WETNESS]
-            - 0.05
-        )
-        return np.clip(val, -1.0, 1.0)
-    if ch == "bsi":
-        return np.clip(0.6 * state_arr[..., IDX_BARE_SOIL] - 0.3 * state_arr[..., IDX_VIGOR], -1.0, 1.0)
-    if ch == "ndsi":
-        val = (
-            0.55 * state_arr[..., IDX_SALINITY]
-            + 0.35 * state_arr[..., IDX_BARE_SOIL]
-            - 0.20 * state_arr[..., IDX_VIGOR]
-        )
-        return np.clip(val, -1.0, 1.0)
-    if ch == "cwsi":
-        ndvi = _vectorized_forward_predict_channel("ndvi", state_arr)
-        ndmi = _vectorized_forward_predict_channel("ndmi", state_arr)
-        return np.clip(1.0 - (ndmi + 0.2) / np.maximum(ndvi, 0.05), 0.0, 1.0)
-    if ch == "phenology_index":
-        pheno_c = np.clip(state_arr[..., IDX_PHENOLOGY], 0.0, 1.0)
-        pheno_sig = 0.25 * pheno_c + 0.15 * np.sin(math.pi * pheno_c)
-        chl_norm = np.minimum(state_arr[..., IDX_CHLOROPHYLL] / 60.0, 1.0)
-        lai_norm = np.minimum(state_arr[..., IDX_LAI] / 5.0, 1.0)
-        ndre_base = 0.30 * chl_norm + 0.15 * lai_norm - 0.15 * state_arr[..., IDX_BARE_SOIL] + 0.05
-        return np.clip(0.60 * ndre_base + 0.40 * (pheno_sig + 0.05), -1.0, 1.0)
-    if ch == "stress_memory_index":
-        return np.clip(0.65 * state_arr[..., IDX_STRESS_MEMORY] + 0.35 * state_arr[..., IDX_SALINITY], 0.0, 1.0)
-    if ch == "biotic_anomaly":
-        return np.clip(0.75 * state_arr[..., IDX_BIOTIC] - 0.25 * state_arr[..., IDX_VIGOR], 0.0, 1.0)
-    if ch == "sar_vv":
-        val = (
-            0.35 * state_arr[..., IDX_STRUCTURE]
-            + 0.25 * state_arr[..., IDX_SURFACE_WETNESS]
-            + 0.2 * state_arr[..., IDX_ROOT_ZONE_WATER]
-            + 0.1 * state_arr[..., IDX_BARE_SOIL]
-            + 0.05
-        )
-        return np.clip(val, 0.0, 1.0)
-    if ch == "sar_vh":
-        return np.clip(0.6 * state_arr[..., IDX_STRUCTURE] + 0.2 * state_arr[..., IDX_SURFACE_WETNESS] + 0.1, 0.0, 1.0)
-    if ch == "sar_ratio":
-        return np.clip(0.65 * state_arr[..., IDX_STRUCTURE] + 0.10 * state_arr[..., IDX_SURFACE_WETNESS] + 0.05, 0.0, 1.0)
-    if ch == "delta_sar":
-        return np.clip(0.5 * state_arr[..., IDX_SURFACE_WETNESS] + 0.3 * state_arr[..., IDX_BARE_SOIL], 0.0, 1.0)
-    if "water" in ch or "ndmi" in ch or "moisture" in ch:
-        return np.asarray(state_arr[..., IDX_CANOPY_WATER], dtype=np.float64)
-    return np.asarray(state_arr[..., IDX_VIGOR], dtype=np.float64)
+def _vectorized_forward_predict_channel(channel: str, state_arr: np.ndarray) -> Optional[np.ndarray]:
+    """Vectorized physical observation operator h_ch(X) delegated to ``filter._predict_observation_array`` (V45-E-03)."""
+    ch = str(channel or "").strip().lower()
+    if not ch:
+        return None
+    arr = np.asarray(state_arr, dtype=np.float64)
+    squeeze_1d = False
+    if arr.ndim == 1:
+        if arr.shape[0] < N_STATES:
+            return None
+        arr = arr[None, :]
+        squeeze_1d = True
+    mapping = INDEX_STATE_REGISTRY.get(ch)
+    sensor = (
+        mapping.sensor
+        if mapping is not None
+        else ("S1" if ch.startswith("sar_") or ch == "delta_sar" else "S2")
+    )
+    pred = _predict_observation_array(ch, arr, sensor)
+    if pred is None:
+        return None
+    out = np.asarray(pred, dtype=np.float64)
+    if not np.all(np.isfinite(out)):
+        return None
+    return out[0] if squeeze_1d else out
 
 
 class ASMAEProductionGridCandidateModelExecutor(ASMAESpatialCandidateModelExecutor):
@@ -2863,10 +3278,12 @@ class ASMAEProductionGridCandidateModelExecutor(ASMAESpatialCandidateModelExecut
         soil_context: Optional[Mapping[str, Any]] = None,
         management_events: Optional[Sequence[Any]] = None,
         native_support_masks: Optional[Mapping[str, Any]] = None,
+        spatial_operators: Optional[Mapping[str, Any]] = None,
         n_ensemble: int = 12,
         max_active_cells: int = 4096,
         seed: str = "asmae_tier4_production_grid_executor_v4_4",
         learning_replay_mode: str = LEARNING_MODE_CAUSAL_FORECASTING_REPLAY,
+        causal_learning_diagnostic_flag: Optional[str] = None,
     ) -> None:
         self.polygon_geojson: Optional[Dict[str, Any]] = (
             dict(polygon_geojson) if isinstance(polygon_geojson, Mapping) else None
@@ -2951,6 +3368,10 @@ class ASMAEProductionGridCandidateModelExecutor(ASMAESpatialCandidateModelExecut
             n_ensemble=n_ensemble,
             seed=seed,
             learning_replay_mode=learning_replay_mode,
+            causal_learning_diagnostic_flag=causal_learning_diagnostic_flag,
+        )
+        self.spatial_operators: Dict[str, Any] = (
+            dict(spatial_operators) if isinstance(spatial_operators, Mapping) else {}
         )
         self.canonical_grid: Dict[str, Any] = eff_grid
         self.grid_height: int = height
@@ -2992,6 +3413,7 @@ class ASMAEProductionGridCandidateModelExecutor(ASMAESpatialCandidateModelExecut
                     },
                     sort_keys=True,
                     separators=(",", ":"),
+                    allow_nan=False,
                 ).encode("utf-8")
                 + mask_u8.tobytes()
             ).hexdigest()[:24]
@@ -3431,9 +3853,11 @@ class ASMAEProductionGridCandidateModelExecutor(ASMAESpatialCandidateModelExecut
             ens_arr: np.ndarray,
             ch: str,
             w_ch: np.ndarray,
-        ) -> Tuple[np.ndarray, float, float, float]:
+        ) -> Tuple[Optional[np.ndarray], Optional[float], Optional[float], float]:
             """Vectorized mask-weighted observation operator H_ch(X) across (n_cells, n_ensemble, 13)."""
             y_cell_ens = _vectorized_forward_predict_channel(ch, ens_arr)  # (n_cells, n_ensemble)
+            if y_cell_ens is None or not np.all(np.isfinite(y_cell_ens)):
+                return None, None, None, 0.0
             y_ens = w_ch @ y_cell_ens  # (n_ensemble,)
             y_mean = float(np.mean(y_ens))
             a_y = y_ens - y_mean
@@ -3445,7 +3869,7 @@ class ASMAEProductionGridCandidateModelExecutor(ASMAESpatialCandidateModelExecut
 
         def _eval_tier4(
             ens_arr: np.ndarray, ch: str, rec: Mapping[str, Any]
-        ) -> Tuple[np.ndarray, float, float, float, np.ndarray]:
+        ) -> Tuple[Optional[np.ndarray], Optional[float], Optional[float], float, np.ndarray]:
             w_ch = self._support_weights_for_channel(ch, rec)
             y_ens, y_mean, p_total_obs, sp_std = _evaluate_grid_forward(ens_arr, ch, w_ch)
             cell_means = np.mean(ens_arr, axis=1)
@@ -3455,8 +3879,87 @@ class ASMAEProductionGridCandidateModelExecutor(ASMAESpatialCandidateModelExecut
         def _update_tier4(
             ens_arr: np.ndarray, ch: str, y_obs: float, r_eff: float, rec: Mapping[str, Any]
         ) -> Tuple[np.ndarray, float, float, np.ndarray]:
+            prior_cell_means = np.mean(ens_arr, axis=1)
+            parcel_prior_13 = self.cell_weights @ prior_cell_means
+
+            allowed_mask, has_allowed = _allowed_state_update_mask(ch)
+            if not has_allowed:
+                self._last_step_update_meta = {
+                    "mode": "excluded_forbidden_or_not_assimilated",
+                    "proxy_scalar_only": True,
+                    "excluded_reason": "excluded_forbidden_or_not_assimilated",
+                }
+                return ens_arr, 0.0, 0.0, parcel_prior_13.copy()
+
+            # Route through canonical assimilation.filter.update_step_ht when spatial operator + scene exist
+            rec_map = rec if isinstance(rec, Mapping) else {}
+            obs_id_key = str(
+                rec_map.get("obs_id")
+                or rec_map.get("observation_event_id")
+                or rec_map.get("obs_event_id")
+                or ""
+            ).strip()
+            op = (
+                rec_map.get("operator")
+                or self.spatial_operators.get(obs_id_key)
+                or self.spatial_operators.get(ch)
+            )
+            sc = rec_map.get("scene")
+            if op is not None and sc is not None and getattr(op, "H_matrix", None) is not None:
+                ht_rng = self._make_deterministic_rng(self.seed, pass_tag, "tier4_ht", obs_id_key, ch)
+                updated_ens, reports = update_step_ht(
+                    ens_arr.copy(),
+                    sc,
+                    op,
+                    ht_rng,
+                    node_ids=self.node_ids,
+                )
+                updated_arr = clamp_ensemble(np.asarray(updated_ens, dtype=np.float64))
+                ch_report = next(
+                    (r for r in reports if str(r.get("obs_name") or "").lower() == ch),
+                    None,
+                )
+                if ch_report is not None and not ch_report.get("update_applied", False):
+                    rep_mode = str(ch_report.get("mode") or "")
+                    if rep_mode == "excluded_missing_forward_model":
+                        excl_reason = "excluded_missing_forward_model"
+                    elif rep_mode == "excluded_forbidden_or_not_assimilated":
+                        excl_reason = "excluded_forbidden_or_not_assimilated"
+                    else:
+                        excl_reason = None
+                    if excl_reason is not None:
+                        self._last_step_update_meta = {
+                            "mode": excl_reason,
+                            "proxy_scalar_only": False,
+                            "excluded_reason": excl_reason,
+                        }
+                        return ens_arr, 0.0, 0.0, parcel_prior_13.copy()
+
+                # Defensive enforcement: guarantee forbidden/NOT_ASSIMILATED states are unchanged
+                if not np.all(allowed_mask):
+                    updated_arr[:, :, ~allowed_mask] = ens_arr[:, :, ~allowed_mask]
+                    updated_arr = clamp_ensemble(updated_arr)
+
+                post_cell_means = np.mean(updated_arr, axis=1)
+                parcel_post_13 = self.cell_weights @ post_cell_means
+                delta_l2 = float(np.mean(np.linalg.norm(post_cell_means - prior_cell_means, axis=1)))
+                self._last_step_update_meta = {
+                    "mode": "ht_per_pixel_ensrf",
+                    "proxy_scalar_only": False,
+                    "excluded_reason": None,
+                }
+                return updated_arr, 1.0 if ch_report and ch_report.get("update_applied") else 0.0, delta_l2, parcel_post_13.copy()
+
             w_ch = self._support_weights_for_channel(ch, rec)
             y_ens, y_enkf_mean, p_obs_cur, _ = _evaluate_grid_forward(ens_arr, ch, w_ch)
+            if y_ens is None or y_enkf_mean is None or p_obs_cur is None:
+                self._last_step_update_meta = {
+                    "mode": "excluded_missing_forward_model",
+                    "proxy_scalar_only": True,
+                    "excluded_reason": "excluded_missing_forward_model",
+                }
+                return ens_arr, 0.0, 0.0, parcel_prior_13.copy()
+
             a_y = y_ens - y_enkf_mean
             s_t = max(1e-10, p_obs_cur + r_eff)
             k_obs_gain = p_obs_cur / s_t
@@ -3467,12 +3970,19 @@ class ASMAEProductionGridCandidateModelExecutor(ASMAESpatialCandidateModelExecut
             a_x = ens_arr - x_bar[:, None, :]  # (n_cells, n_ensemble, 13)
             p_xy = np.einsum("nmk,m->nk", a_x, a_y) / float(max(1, self.n_ensemble - 1))  # (n_cells, 13)
             k_mat = p_xy / s_t  # (n_cells, 13)
+            # Strictly zero Kalman updates on forbidden or NOT_ASSIMILATED states (V45-E-03)
+            k_mat[:, ~allowed_mask] = 0.0
             x_post_mean = x_bar + k_mat * innov_enkf  # (n_cells, 13)
             a_x_post = a_x - alpha_ensrf * (a_y[None, :, None] * k_mat[:, None, :])
             new_ens = clamp_ensemble(x_post_mean[:, None, :] + a_x_post)
             post_cell_means = np.mean(new_ens, axis=1)
             parcel_post_13 = self.cell_weights @ post_cell_means
             k_l2 = float(np.mean(np.linalg.norm(k_mat, axis=1)))
+            self._last_step_update_meta = {
+                "mode": "proxy_scalar_only",
+                "proxy_scalar_only": True,
+                "excluded_reason": None,
+            }
             return new_ens, float(k_obs_gain), k_l2, parcel_post_13.copy()
 
         return self._execute_bitemporal_replay_pass(
@@ -3548,6 +4058,16 @@ class ASMAEProductionGridCandidateModelExecutor(ASMAESpatialCandidateModelExecut
             "learning_replay_mode": self.learning_replay_mode,
             "is_causal_forecasting_replay": cand_out["is_causal_forecasting_replay"],
             "bitemporal_knowledge_causality_enforced": cand_out["bitemporal_knowledge_causality_enforced"],
+            "causal_learning_diagnostic_flag": cand_out["causal_learning_diagnostic_flag"],
+            "production_filter_equivalence_preserved": cand_out["production_filter_equivalence_preserved"],
+            "proxy_scalar_only": cand_out["proxy_scalar_only"],
+            "update_provenance_mode": cand_out["update_provenance_mode"],
+            "ht_spatial_updates_count": int(cand_out["ht_spatial_updates_count"]),
+            "proxy_scalar_only_updates_count": int(cand_out["proxy_scalar_only_updates_count"]),
+            "degraded_unprovenanced_excluded_count": int(cand_out["degraded_unprovenanced_excluded_count"]),
+            "degraded_unprovenanced_admitted_count": int(cand_out["degraded_unprovenanced_admitted_count"]),
+            "excluded_missing_forward_model_count": int(cand_out["excluded_missing_forward_model_count"]),
+            "excluded_forbidden_or_not_assimilated_count": int(cand_out["excluded_forbidden_or_not_assimilated_count"]),
             "late_arriving_observations_withheld_from_causal_predictions": int(
                 cand_out["late_arriving_observations_withheld_from_causal_predictions"]
             ),
@@ -3613,6 +4133,8 @@ class ASMAEProductionGridCandidateModelExecutor(ASMAESpatialCandidateModelExecut
             "learning_replay_mode": self.learning_replay_mode,
             "is_causal_forecasting_replay": cand_out["is_causal_forecasting_replay"],
             "bitemporal_knowledge_causality_enforced": cand_out["bitemporal_knowledge_causality_enforced"],
+            "proxy_scalar_only": cand_out["proxy_scalar_only"],
+            "update_provenance_mode": cand_out["update_provenance_mode"],
             "late_arriving_observations_withheld_from_causal_predictions": int(
                 cand_out["late_arriving_observations_withheld_from_causal_predictions"]
             ),
@@ -3659,6 +4181,17 @@ class ASMAEProductionGridCandidateModelExecutor(ASMAESpatialCandidateModelExecut
 
 class ControlledScientificLearner:
     """Bounded, held-out gated scientific learner for ASMAE noise scales, KNKF & BMA weights (V4-E / V4.1-D)."""
+
+    def __init__(
+        self,
+        *,
+        causal_learning_diagnostic_flag: Optional[str] = None,
+    ) -> None:
+        self.causal_learning_diagnostic_flag: Optional[str] = (
+            str(causal_learning_diagnostic_flag).strip()
+            if causal_learning_diagnostic_flag is not None and str(causal_learning_diagnostic_flag).strip()
+            else None
+        )
 
     @staticmethod
     def verify_rollback(
@@ -4044,14 +4577,34 @@ class ControlledScientificLearner:
         candidate_model_executor: Optional[Callable[..., Dict[str, Any]]] = None,
         require_tier3_spatial_qualification: bool = False,
         require_production_grid_qualification: bool = True,
+        causal_learning_diagnostic_flag: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Propose, sequentially held-out validate, and cryptographically seal a controlled parameter update."""
         min_samples = max(4, int(min_verified_samples))
-        max_step = max(0.01, min(0.50, float(max_relative_step)))
-        val_frac = max(0.10, min(0.50, float(heldout_validation_fraction)))
-        cur_q = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, float(current_q_scale)))
-        cur_r = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, float(current_r_scale)))
-        cur_knkf = max(_KNKF_MIN_WEIGHT, min(_KNKF_MAX_WEIGHT, float(knkf_blend_weight)))
+        max_step = max(0.01, min(0.50, _require_finite_float(max_relative_step, "max_relative_step")))
+        val_frac = max(0.10, min(0.50, _require_finite_float(heldout_validation_fraction, "heldout_validation_fraction")))
+        cur_q = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, _require_finite_float(current_q_scale, "current_q_scale")))
+        cur_r = max(_Q_R_MIN_SCALE, min(_Q_R_MAX_SCALE, _require_finite_float(current_r_scale, "current_r_scale")))
+        cur_knkf = max(_KNKF_MIN_WEIGHT, min(_KNKF_MAX_WEIGHT, _require_finite_float(knkf_blend_weight, "knkf_blend_weight")))
+
+        raw_diag_flag = (
+            causal_learning_diagnostic_flag
+            if causal_learning_diagnostic_flag is not None
+            else (
+                getattr(candidate_model_executor, "causal_learning_diagnostic_flag", None)
+                or self.causal_learning_diagnostic_flag
+            )
+        )
+        eff_diag_flag: Optional[str] = (
+            str(raw_diag_flag).strip()
+            if raw_diag_flag is not None and str(raw_diag_flag).strip()
+            else None
+        )
+        if eff_diag_flag is not None and eff_diag_flag != CAUSAL_LEARNING_DIAGNOSTIC_FLAG_V45:
+            raise ValueError(
+                f"invalid_causal_learning_diagnostic_flag:{eff_diag_flag!r}:expected={CAUSAL_LEARNING_DIAGNOSTIC_FLAG_V45!r}"
+            )
+        diag_qr_enabled = (eff_diag_flag == CAUSAL_LEARNING_DIAGNOSTIC_FLAG_V45)
 
         # Resolve effective bitemporal cutoff if supplied (fail-closed on invalid timestamps)
         cutoff_candidates: List[datetime] = []
@@ -4072,14 +4625,23 @@ class ControlledScientificLearner:
         rollback_params = copy.deepcopy(prev_params)
         now_iso = datetime.now(timezone.utc).isoformat()
 
-        # 1. Authoritative Learning Dataset Admission Contract (V4-P1-06)
+        eff_admission_mode = str(
+            getattr(candidate_model_executor, "learning_replay_mode", LEARNING_MODE_CAUSAL_FORECASTING_REPLAY)
+            or LEARNING_MODE_CAUSAL_FORECASTING_REPLAY
+        ).strip().upper()
+        if eff_admission_mode not in VALID_LEARNING_REPLAY_MODES:
+            eff_admission_mode = LEARNING_MODE_CAUSAL_FORECASTING_REPLAY
+
+        # 1. Authoritative Learning Dataset Admission Contract (V4-P1-06 / V45-E-04)
         contract = LearningDatasetAdmissionContract(
-            effective_cutoff_iso=eff_cutoff_dt.isoformat() if eff_cutoff_dt is not None else None
+            effective_cutoff_iso=eff_cutoff_dt.isoformat() if eff_cutoff_dt is not None else None,
+            learning_replay_mode=eff_admission_mode,
         )
         eligible, admission_audit = contract.admit_records(
             prospective_score_receipts=prospective_score_receipts,
             historical_walkforward_residuals=historical_walkforward_residuals,
             effective_cutoff_dt=eff_cutoff_dt,
+            learning_replay_mode=eff_admission_mode,
         )
         ignored_count = int(admission_audit["rejected_count"])
 
@@ -4277,12 +4839,16 @@ class ControlledScientificLearner:
         )
         mean_z2 = float(base_train_replay["train_mean_z2"])
 
-        if mean_z2 > 1.25:
-            q_mult = min(1.0 + max_step, math.sqrt(mean_z2))
-            r_mult = min(1.0 + max_step, 1.0 + 0.5 * (q_mult - 1.0))
-        elif mean_z2 < 0.75:
-            q_mult = max(1.0 - max_step, math.sqrt(max(0.05, mean_z2)))
-            r_mult = max(1.0 - max_step, 1.0 + 0.5 * (q_mult - 1.0))
+        if diag_qr_enabled:
+            if mean_z2 > 1.25:
+                q_mult = min(1.0 + max_step, math.sqrt(mean_z2))
+                r_mult = min(1.0 + max_step, 1.0 + 0.5 * (q_mult - 1.0))
+            elif mean_z2 < 0.75:
+                q_mult = max(1.0 - max_step, math.sqrt(max(0.05, mean_z2)))
+                r_mult = max(1.0 - max_step, 1.0 + 0.5 * (q_mult - 1.0))
+            else:
+                q_mult = 1.0
+                r_mult = 1.0
         else:
             q_mult = 1.0
             r_mult = 1.0
@@ -4522,6 +5088,9 @@ class ControlledScientificLearner:
             "candidate_coverage_2sigma": round(float(cand_eval["coverage_2sigma"]), 4),
         }
 
+        kalman_diag.setdefault("causal_learning_diagnostic_flag", eff_diag_flag)
+        kalman_diag.setdefault("production_filter_equivalence_preserved", not diag_qr_enabled)
+
         train_diagnostics = {
             "mean_z2": round(mean_z2, 6),
             "q_scale_multiplier": round(cand_params["q_scale"] / cur_q, 6),
@@ -4529,6 +5098,9 @@ class ControlledScientificLearner:
             "knkf_blend_weight_delta": round(cand_params["knkf_blend_weight"] - cur_knkf, 6),
             "knkf_residual_r2_train": knkf_train_r2,
             "bma_weights_adjusted": bma_updated,
+            "causal_learning_diagnostic_flag": eff_diag_flag,
+            "diagnostic_qr_adaptation_enabled": diag_qr_enabled,
+            "production_filter_equivalence_preserved": not diag_qr_enabled,
         }
 
         # 7. Mandatory Held-Out Improvement, Calibration & Tier-3 Spatial Qualification Gate
@@ -4788,6 +5360,7 @@ __all__ = [
     "ASMAECandidateModelExecutor",
     "ASMAEProductionGridCandidateModelExecutor",
     "ASMAESpatialCandidateModelExecutor",
+    "CAUSAL_LEARNING_DIAGNOSTIC_FLAG_V45",
     "CONTRACT_VERSION",
     "ControlledModelLearningEngine",
     "ControlledScientificLearner",

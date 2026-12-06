@@ -18,6 +18,7 @@ SAR-specific metadata:
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -34,6 +35,20 @@ from .scene_quality import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _is_valid_transform(transform: Any) -> bool:
+    if not transform or not isinstance(transform, (list, tuple)) or len(transform) != 6:
+        return False
+    try:
+        return all(
+            isinstance(x, (int, float))
+            and not isinstance(x, bool)
+            and math.isfinite(float(x))
+            for x in transform
+        )
+    except Exception:
+        return False
 
 
 def _normalized_backscatter_feature(values: Any, polarization: str, is_db: bool):
@@ -112,7 +127,10 @@ def _process_s1_package(
         except Exception:
             return None
 
-    crs = candidate.crs or "EPSG:4326"
+    raw_crs = getattr(candidate, "crs", None)
+    crs = str(raw_crs).strip() if raw_crs and str(raw_crs).strip() else None
+    raw_transform = getattr(candidate, "transform", None)
+    has_valid_transform = _is_valid_transform(raw_transform)
 
     qa_metrics = candidate.qa_metrics or {}
     data_status = qa_metrics.get("data_status", "observed")
@@ -307,6 +325,13 @@ def _process_s1_package(
     if surface_wetness is not None:
         bands["surface_wetness_proxy"] = surface_wetness
 
+    if target_shape is not None and (not crs or not has_valid_transform):
+        logger.warning(
+            "S1 scene %s: spatial raster missing valid CRS or transform (crs=%s, valid_transform=%s)",
+            scene_id, crs, has_valid_transform,
+        )
+        return None
+
     if target_shape is not None:
         declared_shape = (int(candidate.height or 0), int(candidate.width or 0))
         if all(declared_shape) and declared_shape != tuple(target_shape):
@@ -318,11 +343,7 @@ def _process_s1_package(
     width = int(target_shape[1]) if target_shape is not None else 0
     height = int(target_shape[0]) if target_shape is not None else 0
 
-    transform = candidate.transform or [10.0, 0.0, 0.0, 0.0, -10.0, 0.0]
-    if not isinstance(transform, list) and not isinstance(transform, tuple):
-        transform = [10.0, 0.0, 0.0, 0.0, -10.0, 0.0]
-
-    transform = list(candidate.transform or [])
+    transform = list(raw_transform) if has_valid_transform else []
     runtime = ASMAESceneRuntime(
         scene_id=scene_id,
         sensor="S1",
@@ -387,7 +408,7 @@ def _process_s1_package(
     )
     quality.metadata_completeness = compute_metadata_completeness(
         has_crs=bool(crs),
-        has_transform=True,
+        has_transform=has_valid_transform,
         has_acquisition_time=True,
         has_incidence_angle=False,
     )

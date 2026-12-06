@@ -15,9 +15,16 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Optional, Tuple, Union
 
-from services.agribrain.common.plot_namespace import PlotNamespace, _coerce_namespace
+from services.agribrain.common.plot_namespace import (
+    LeaseLostError,
+    PlotNamespace,
+    _coerce_namespace,
+    compute_domain_scope_hash,
+    is_placeholder_identifier,
+    resolve_and_validate_fencing_generation,
+)
 from services.agribrain.common.surface_hashing import compute_surface_inventory_hash
 from services.agribrain.layer10_sire.surface_contract import (
     SURFACES_SCHEMA_VERSION,
@@ -42,6 +49,139 @@ VALID_PUBLICATION_AUTHORITIES = frozenset({
 })
 
 
+def _collect_authority_containers(
+    frontend_payload: Optional[Dict[str, Any]] = None,
+    scientific_result: Optional[Dict[str, Any]] = None,
+    node: Optional[Dict[str, Any]] = None,
+) -> Tuple[Tuple[str, Dict[str, Any]], ...]:
+    """Collect labeled payload/science/node containers inspected by authority gates."""
+    fe = frontend_payload if isinstance(frontend_payload, dict) else {}
+    fe_asmae = fe.get("asmae") if isinstance(fe.get("asmae"), dict) else {}
+    sci = scientific_result if isinstance(scientific_result, dict) else {}
+    sci_asmae = sci.get("asmae") if isinstance(sci.get("asmae"), dict) else {}
+
+    node_dict = node if isinstance(node, dict) else {}
+    node_fe = node_dict.get("frontend_payload") if isinstance(node_dict.get("frontend_payload"), dict) else {}
+    node_fe_asmae = node_fe.get("asmae") if isinstance(node_fe.get("asmae"), dict) else {}
+    node_sci = node_dict.get("scientific_result") if isinstance(node_dict.get("scientific_result"), dict) else {}
+    node_sci_asmae = node_sci.get("asmae") if isinstance(node_sci.get("asmae"), dict) else {}
+    node_asmae = node_dict.get("asmae") if isinstance(node_dict.get("asmae"), dict) else {}
+
+    return (
+        ("frontend_payload", fe),
+        ("frontend_payload.asmae", fe_asmae),
+        ("scientific_result", sci),
+        ("scientific_result.asmae", sci_asmae),
+        ("node", node_dict),
+        ("node.frontend_payload", node_fe),
+        ("node.frontend_payload.asmae", node_fe_asmae),
+        ("node.scientific_result", node_sci),
+        ("node.scientific_result.asmae", node_sci_asmae),
+        ("node.asmae", node_asmae),
+    )
+
+
+def _detect_numerical_authority_artifact(
+    containers: Tuple[Tuple[str, Dict[str, Any]], ...],
+) -> Optional[str]:
+    """Return a violation reason if any numerical authority artifact/digest is present."""
+    for label, container in containers:
+        if container.get("asmae_numerical_digest"):
+            return f"asmae_numerical_digest present in {label}"
+        if container.get("asmae_posterior_numerical_record"):
+            return f"asmae_posterior_numerical_record present in {label}"
+        if container.get("numerical_vector_hash"):
+            return f"numerical_vector_hash present in {label}"
+        if container.get("state_means"):
+            return f"state_means present in {label}"
+        proof = container.get("asmae_proof")
+        if isinstance(proof, dict) and proof.get("numerical_vector_hash"):
+            return f"asmae_proof.numerical_vector_hash present in {label}"
+        lineage = container.get("scientific_evidence_lineage")
+        if isinstance(lineage, dict) and lineage.get("asmae_posterior_vector_hash"):
+            return f"scientific_evidence_lineage.asmae_posterior_vector_hash present in {label}"
+    return None
+
+
+def _detect_illegal_numerical_authority(
+    frontend_payload: Optional[Dict[str, Any]] = None,
+    scientific_result: Optional[Dict[str, Any]] = None,
+    node: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Return a non-empty violation reason if any numerical authority artifact/field is present."""
+    containers = _collect_authority_containers(
+        frontend_payload=frontend_payload,
+        scientific_result=scientific_result,
+        node=node,
+    )
+
+    for label, container in containers:
+        if container.get("claims_numerical_authority") is True or container.get("numerical_authority_claimed") is True:
+            return f"explicit claims_numerical_authority=True in {label}"
+
+    return _detect_numerical_authority_artifact(containers)
+
+
+def _detect_false_numerical_claim_contradiction(
+    *,
+    publication_authority: Optional[str] = None,
+    frontend_payload: Optional[Dict[str, Any]] = None,
+    scientific_result: Optional[Dict[str, Any]] = None,
+    node: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Detect explicit False numerical claims contradicting CERTIFIED_NUMERICAL or numerical artifacts."""
+    containers = _collect_authority_containers(
+        frontend_payload=frontend_payload,
+        scientific_result=scientific_result,
+        node=node,
+    )
+    false_claim_labels = [
+        label
+        for label, container in containers
+        if container.get("claims_numerical_authority") is False
+        or container.get("numerical_authority_claimed") is False
+    ]
+    if not false_claim_labels:
+        return None
+
+    norm_pub_auth = (
+        str(publication_authority).strip().upper()
+        if isinstance(publication_authority, str) and publication_authority.strip()
+        else None
+    )
+    has_certified_decl = norm_pub_auth == "CERTIFIED_NUMERICAL" or any(
+        isinstance(container.get("publication_authority"), str)
+        and container["publication_authority"].strip().upper() == "CERTIFIED_NUMERICAL"
+        for _, container in containers
+    )
+    if has_certified_decl:
+        return (
+            "Publication authority 'CERTIFIED_NUMERICAL' contradicts explicit "
+            f"claims_numerical_authority=False in {', '.join(false_claim_labels)}"
+        )
+
+    artifact_reason = _detect_numerical_authority_artifact(containers)
+    if artifact_reason is not None:
+        return (
+            f"Explicit claims_numerical_authority=False in {', '.join(false_claim_labels)} "
+            f"contradicts numerical authority artifact ({artifact_reason})"
+        )
+
+    true_claim_labels = [
+        label
+        for label, container in containers
+        if container.get("claims_numerical_authority") is True
+        or container.get("numerical_authority_claimed") is True
+    ]
+    if true_claim_labels:
+        return (
+            f"Explicit claims_numerical_authority=False in {', '.join(false_claim_labels)} "
+            f"contradicts claims_numerical_authority=True in {', '.join(true_claim_labels)}"
+        )
+
+    return None
+
+
 def resolve_publication_authority(
     *,
     publication_authority: Optional[str] = None,
@@ -55,46 +195,106 @@ def resolve_publication_authority(
     - DIAGNOSTIC_ONLY: Bounded diagnostic observations without numerical state certification.
     - CONTAINED_PROPOSAL: Contained experimental proposal for simulation/what-if evaluation.
     """
-    fe = frontend_payload or {}
-    sci = scientific_result or {}
-
-    has_numerical_evidence = bool(
-        sci.get("asmae_numerical_digest")
-        or (sci.get("state_means") and sci.get("state_covariances"))
-        or (fe.get("asmae_posterior_numerical_record") and (fe.get("asmae_proof") or {}).get("numerical_vector_hash"))
-        or sci.get("claims_numerical_authority") is True
-        or fe.get("claims_numerical_authority") is True
+    fe = frontend_payload if isinstance(frontend_payload, dict) else {}
+    fe_asmae = fe.get("asmae") if isinstance(fe.get("asmae"), dict) else {}
+    sci = scientific_result if isinstance(scientific_result, dict) else {}
+    sci_asmae = sci.get("asmae") if isinstance(sci.get("asmae"), dict) else {}
+    auth_containers = (fe, fe_asmae, sci, sci_asmae)
+    has_false_numerical_claim = any(
+        container.get("claims_numerical_authority") is False
+        or container.get("numerical_authority_claimed") is False
+        for container in auth_containers
     )
 
-    explicit_auth: Optional[str] = None
-    if publication_authority and str(publication_authority).strip().upper() in VALID_PUBLICATION_AUTHORITIES:
-        explicit_auth = str(publication_authority).strip().upper()
-    elif fe.get("publication_authority") and str(fe.get("publication_authority")).strip().upper() in VALID_PUBLICATION_AUTHORITIES:
-        explicit_auth = str(fe.get("publication_authority")).strip().upper()
-    elif sci.get("publication_authority") and str(sci.get("publication_authority")).strip().upper() in VALID_PUBLICATION_AUTHORITIES:
-        explicit_auth = str(sci.get("publication_authority")).strip().upper()
+    illegal_numerical_reason = _detect_illegal_numerical_authority(fe, sci)
+    has_numerical_evidence = illegal_numerical_reason is not None
 
+    declared_sources: Dict[str, str] = {}
+    for source_name, raw_val in (
+        ("publication_authority", publication_authority),
+        ("frontend_payload.publication_authority", fe.get("publication_authority")),
+        ("frontend_payload.asmae.publication_authority", fe_asmae.get("publication_authority")),
+        ("scientific_result.publication_authority", sci.get("publication_authority")),
+        ("scientific_result.asmae.publication_authority", sci_asmae.get("publication_authority")),
+    ):
+        if raw_val is None:
+            continue
+        if isinstance(raw_val, (bool, dict, list, tuple, set)):
+            raise ValueError(
+                f"Unknown publication_authority in {source_name}: {raw_val!r}"
+            )
+        norm_val = str(raw_val).strip().upper()
+        if not norm_val or norm_val not in VALID_PUBLICATION_AUTHORITIES:
+            raise ValueError(
+                f"Unknown publication_authority in {source_name}: {raw_val!r}"
+            )
+        declared_sources[source_name] = norm_val
+
+    unique_declared = set(declared_sources.values())
+    if len(unique_declared) > 1 and "CERTIFIED_NUMERICAL" in unique_declared:
+        details = ", ".join(f"{k}={v}" for k, v in declared_sources.items())
+        raise ValueError(
+            f"Contradictory publication_authority declarations: {details}"
+        )
+
+    if unique_declared and "CERTIFIED_NUMERICAL" not in unique_declared:
+        check_auth = (
+            declared_sources.get("publication_authority")
+            or next(iter(unique_declared))
+        )
+        if any(
+            container.get("claims_numerical_authority") is True
+            or container.get("numerical_authority_claimed") is True
+            for container in auth_containers
+        ):
+            raise ValueError(
+                f"Publication authority '{check_auth}' contradicts explicit claims_numerical_authority=True in evidence"
+            )
+        if (
+            sci.get("asmae_numerical_digest")
+            or sci.get("state_means")
+            or sci.get("asmae_posterior_numerical_record")
+            or sci_asmae.get("asmae_numerical_digest")
+            or sci_asmae.get("state_means")
+            or sci_asmae.get("asmae_posterior_numerical_record")
+        ):
+            raise ValueError(
+                f"Publication authority '{check_auth}' contradicts certified numerical posterior in scientific_result"
+            )
+        if (
+            fe.get("asmae_posterior_numerical_record")
+            or (fe.get("asmae_proof") or {}).get("numerical_vector_hash")
+            or (fe.get("scientific_evidence_lineage") or {}).get("asmae_posterior_vector_hash")
+        ):
+            raise ValueError(
+                f"Publication authority '{check_auth}' contradicts numerical posterior record in frontend_payload"
+            )
+        if illegal_numerical_reason is not None:
+            raise ValueError(
+                f"Publication authority '{check_auth}' contradicts numerical authority evidence ({illegal_numerical_reason})"
+            )
+
+    if len(unique_declared) > 1:
+        details = ", ".join(f"{k}={v}" for k, v in declared_sources.items())
+        raise ValueError(
+            f"Contradictory publication_authority declarations: {details}"
+        )
+
+    explicit_auth: Optional[str] = next(iter(unique_declared)) if unique_declared else None
     if explicit_auth:
-        if explicit_auth in ("DIAGNOSTIC_ONLY", "CONTAINED_PROPOSAL"):
-            if sci.get("claims_numerical_authority") is True or fe.get("claims_numerical_authority") is True:
-                raise ValueError(
-                    f"Publication authority '{explicit_auth}' contradicts explicit claims_numerical_authority=True in evidence"
-                )
-            if sci.get("asmae_numerical_digest") or (sci.get("state_means") and sci.get("state_covariances")):
-                raise ValueError(
-                    f"Publication authority '{explicit_auth}' contradicts certified numerical posterior in scientific_result"
-                )
-            if fe.get("asmae_posterior_numerical_record") or (fe.get("asmae_proof") or {}).get("numerical_vector_hash"):
-                raise ValueError(
-                    f"Publication authority '{explicit_auth}' contradicts numerical posterior record in frontend_payload"
-                )
+        if explicit_auth == "CERTIFIED_NUMERICAL" and has_false_numerical_claim:
+            raise ValueError(
+                "Publication authority 'CERTIFIED_NUMERICAL' contradicts explicit claims_numerical_authority=False in evidence"
+            )
         return explicit_auth
 
     # Explicit disclaimers
-    if fe.get("claims_numerical_authority") is False or sci.get("claims_numerical_authority") is False:
-        if sci.get("asmae_numerical_digest") or (sci.get("state_means") and sci.get("state_covariances")) or fe.get("asmae_posterior_numerical_record"):
-            raise ValueError("Contradictory evidence: claims_numerical_authority=False but numerical posterior is present")
-        if fe.get("contained_proposal") is True or sci.get("contained_proposal") is True:
+    if has_false_numerical_claim:
+        if illegal_numerical_reason is not None:
+            raise ValueError(
+                f"Contradictory evidence: claims_numerical_authority=False contradicts numerical posterior evidence ({illegal_numerical_reason})"
+            )
+        if any(container.get("contained_proposal") is True for container in auth_containers):
             return "CONTAINED_PROPOSAL"
         return "DIAGNOSTIC_ONLY"
 
@@ -130,8 +330,196 @@ _ASMAE_FROZEN_LINEAGE_FIELDS = (
     "crop_influence_manifest_hash",
 )
 
-_CANONICAL_SNAPSHOT_CACHE: Dict[Tuple[str, int, int, int, int, int, int, int, int, str, str], Dict[str, Any]] = {}
+_CANONICAL_SNAPSHOT_CACHE: Dict[
+    Tuple[str, str, str, str, int, int, int, int, int, int, int, int, int, int, str, str],
+    Dict[str, Any],
+] = {}
 _SNAPSHOT_CACHE_LOCK = threading.Lock()
+
+
+def _publication_scope_hash(
+    ns: PlotNamespace,
+    geometry_hash: str,
+    worldline_namespace: Optional[str] = None,
+) -> str:
+    g_raw = str(geometry_hash or "").strip()
+    scope_ns = (
+        str(worldline_namespace).strip()
+        if worldline_namespace is not None and str(worldline_namespace).strip()
+        else (ns.farm_id.strip() or "default")
+    )
+    if (
+        not is_placeholder_identifier(ns.tenant_id)
+        and not is_placeholder_identifier(ns.farm_id)
+        and not is_placeholder_identifier(ns.plot_id)
+        and not is_placeholder_identifier(g_raw)
+    ):
+        try:
+            return compute_domain_scope_hash(
+                ns.tenant_id, ns.farm_id, ns.plot_id, g_raw, scope_ns
+            )
+        except ValueError:
+            pass
+    canonical = json.dumps(
+        [ns.tenant_id.strip(), ns.farm_id.strip(), ns.plot_id.strip(), g_raw, scope_ns],
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _parse_utc_iso_opt(value: Any) -> Optional[datetime]:
+    if value is None or isinstance(value, (bool, dict, list, tuple, set)):
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    if hasattr(value, "isoformat") and not isinstance(value, str):
+        value = value.isoformat()
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        if len(raw) == 10 and raw.count("-") == 2:
+            dt = datetime.fromisoformat(raw).replace(
+                hour=23, minute=59, second=59, microsecond=999999, tzinfo=timezone.utc
+            )
+        else:
+            dt = datetime.fromisoformat(raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _is_date_only_str(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    raw = value.strip()
+    return len(raw) == 10 and raw[4:5] == "-" and raw[7:8] == "-"
+
+
+def _point_matches_requested_valid_time(
+    cand_raw: Any,
+    req_raw: Any,
+    req_dt: datetime,
+) -> bool:
+    cand_dt = _parse_utc_iso_opt(cand_raw)
+    if cand_dt is None:
+        return False
+    if _is_date_only_str(cand_raw) and not _is_date_only_str(req_raw):
+        day_start = datetime(cand_dt.year, cand_dt.month, cand_dt.day, tzinfo=timezone.utc)
+        return day_start <= req_dt <= cand_dt
+    if _is_date_only_str(req_raw) and not _is_date_only_str(cand_raw):
+        req_day_start = datetime(req_dt.year, req_dt.month, req_dt.day, tzinfo=timezone.utc)
+        return req_day_start <= cand_dt <= req_dt
+    return cand_dt == req_dt
+
+
+def _extract_window_bounds(obs_win: Any) -> Tuple[Any, Any]:
+    if isinstance(obs_win, dict):
+        return obs_win.get("start"), obs_win.get("end")
+    if isinstance(obs_win, (list, tuple)) and len(obs_win) >= 2:
+        return obs_win[0], obs_win[1]
+    return None, None
+
+
+def _snapshot_matches_valid_time(
+    requested_valid_time: Any,
+    *,
+    head: Optional[Dict[str, Any]] = None,
+    node: Optional[Dict[str, Any]] = None,
+    publication: Optional[Dict[str, Any]] = None,
+    require_observed: bool = True,
+) -> bool:
+    """Validate requested valid_time against snapshot observation_window / as_of / valid_time."""
+    req_raw = (
+        requested_valid_time.isoformat()
+        if hasattr(requested_valid_time, "isoformat") and not isinstance(requested_valid_time, str)
+        else str(requested_valid_time or "").strip()
+    )
+    req_dt = _parse_utc_iso_opt(req_raw)
+    if req_dt is None:
+        return False
+
+    h = head if isinstance(head, dict) else {}
+    n = node if isinstance(node, dict) else {}
+    p = publication if isinstance(publication, dict) else {}
+
+    h_qp = (h.get("bitemporal_replay_receipt") or {}).get("query_parameters") if isinstance(h.get("bitemporal_replay_receipt"), dict) else {}
+    n_qp = (n.get("bitemporal_replay_receipt") or {}).get("query_parameters") if isinstance(n.get("bitemporal_replay_receipt"), dict) else {}
+    p_qp = (p.get("bitemporal_replay_receipt") or {}).get("query_parameters") if isinstance(p.get("bitemporal_replay_receipt"), dict) else {}
+
+    n_asmae = n.get("asmae") if isinstance(n.get("asmae"), dict) else {}
+    n_sci = n.get("scientific_result") if isinstance(n.get("scientific_result"), dict) else {}
+    n_fe = n.get("frontend_payload") if isinstance(n.get("frontend_payload"), dict) else {}
+    p_fe = p.get("frontend_payload") if isinstance(p.get("frontend_payload"), dict) else {}
+
+    point_candidates = [
+        h_qp.get("observation_valid_time") if isinstance(h_qp, dict) else None,
+        n_qp.get("observation_valid_time") if isinstance(n_qp, dict) else None,
+        p_qp.get("observation_valid_time") if isinstance(p_qp, dict) else None,
+        h.get("valid_time"),
+        h.get("as_of"),
+        n.get("valid_time"),
+        n.get("as_of"),
+        n_asmae.get("valid_time"),
+        n_asmae.get("as_of"),
+        (n_asmae.get("plot_state_artifact") or {}).get("valid_time") if isinstance(n_asmae.get("plot_state_artifact"), dict) else None,
+        (n_asmae.get("plot_state_artifact") or {}).get("as_of") if isinstance(n_asmae.get("plot_state_artifact"), dict) else None,
+        n_sci.get("valid_time"),
+        n_sci.get("as_of"),
+        (n_sci.get("plot_state_artifact") or {}).get("valid_time") if isinstance(n_sci.get("plot_state_artifact"), dict) else None,
+        (n_sci.get("plot_state_artifact") or {}).get("as_of") if isinstance(n_sci.get("plot_state_artifact"), dict) else None,
+        n_fe.get("valid_time"),
+        n_fe.get("as_of"),
+        p.get("valid_time"),
+        p.get("as_of"),
+        p_fe.get("valid_time"),
+        p_fe.get("as_of"),
+    ]
+
+    observed_any = False
+    for raw_ts in point_candidates:
+        if raw_ts is None or str(raw_ts).strip() == "":
+            continue
+        observed_any = True
+        if not _point_matches_requested_valid_time(raw_ts, req_raw, req_dt):
+            return False
+
+    obs_windows = [
+        p.get("observation_window"),
+        n.get("observation_window"),
+        h.get("observation_window"),
+        p_fe.get("observation_window"),
+        n_fe.get("observation_window"),
+    ]
+    for win in obs_windows:
+        if not win:
+            continue
+        win_start, win_end = _extract_window_bounds(win)
+        if win_start is None and win_end is None:
+            continue
+        observed_any = True
+        if win_start is not None and str(win_start).strip():
+            if _is_date_only_str(win_start):
+                try:
+                    start_dt = datetime.fromisoformat(str(win_start).strip()).replace(tzinfo=timezone.utc)
+                except ValueError:
+                    return False
+            else:
+                start_dt = _parse_utc_iso_opt(win_start)
+            if start_dt is None or start_dt > req_dt:
+                return False
+        if win_end is not None and str(win_end).strip():
+            if not _point_matches_requested_valid_time(win_end, req_raw, req_dt):
+                return False
+
+    return observed_any if require_observed else True
 
 
 def clear_canonical_snapshot_cache() -> None:
@@ -798,8 +1186,22 @@ def reconcile_publication_ledger_and_head(
     authority_agreement_valid = True
     node_agreement_valid = True
     numerical_valid = True
-    if pub_auth in ("DIAGNOSTIC_ONLY", "CONTAINED_PROPOSAL"):
-        if node_num_hash or num_rec or (node.get("asmae") or {}).get("state_means"):
+    false_claim_reason = _detect_false_numerical_claim_contradiction(
+        publication_authority=pub_auth,
+        frontend_payload=pub_frontend,
+        scientific_result=node.get("scientific_result") if isinstance(node.get("scientific_result"), dict) else None,
+        node=node,
+    )
+    if false_claim_reason is not None:
+        authority_agreement_valid = False
+        node_agreement_valid = False
+        numerical_valid = False
+    elif pub_auth in ("DIAGNOSTIC_ONLY", "CONTAINED_PROPOSAL"):
+        if _detect_illegal_numerical_authority(
+            pub_frontend,
+            node.get("scientific_result") or node.get("asmae") or {},
+            node=node,
+        ) is not None or node_num_hash or num_rec:
             authority_agreement_valid = False
             node_agreement_valid = False
             numerical_valid = False
@@ -896,6 +1298,9 @@ def _immutable_asmae_payload(
     plot_id: str,
     geometry_hash: str,
     snapshot_id: str,
+    tenant_id: Optional[str] = None,
+    farm_id: Optional[str] = None,
+    require_scoped: bool = False,
 ) -> Dict[str, Any]:
     """Bind canonical publication to the immutable ASMAE science node.
 
@@ -904,22 +1309,74 @@ def _immutable_asmae_payload(
     scientific payload. Loading the exact node makes first publication and a
     reintegration retry byte-equivalent instead of order-dependent.
     """
+    clean_tenant = str(tenant_id or "").strip()
+    clean_farm = str(farm_id or "").strip()
+    res_tenant = str(result.get("tenant_id") or "").strip()
+    res_farm = str(result.get("farm_id") or "").strip()
+    if clean_tenant and res_tenant and res_tenant != clean_tenant:
+        raise ValueError("canonical publication tenant_id mismatch")
+    if clean_farm and res_farm and res_farm != clean_farm:
+        raise ValueError("canonical publication farm_id mismatch")
+
     immutable = copy.deepcopy(result)
     snapshot_ref = str(result.get("snapshot_ref") or "").strip()
     if snapshot_ref:
         from .snapshot_store import SnapshotIntegrityError, load_snapshot_exact
 
+        exact: Optional[Dict[str, Any]] = None
         try:
             exact = load_snapshot_exact(
                 plot_id=plot_id,
                 geometry_hash=geometry_hash,
                 snapshot_ref=snapshot_ref,
                 snapshot_id=snapshot_id,
+                tenant_id=clean_tenant or None,
+                farm_id=clean_farm or None,
+                require_scoped=True,
             )
         except SnapshotIntegrityError as exc:
-            raise ValueError(
-                "canonical publication has no valid immutable ASMAE source"
-            ) from exc
+            err_msg = str(exc)
+            is_scope_placeholder_err = (
+                "strict_snapshot_scope_required" in err_msg
+                or "invalid_or_placeholder_scope" in err_msg
+            )
+            if require_scoped or not is_scope_placeholder_err:
+                raise ValueError(
+                    "canonical publication has no valid immutable ASMAE source"
+                ) from exc
+            try:
+                exact = load_snapshot_exact(
+                    plot_id=plot_id,
+                    geometry_hash=geometry_hash,
+                    snapshot_ref=snapshot_ref,
+                    snapshot_id=snapshot_id,
+                    tenant_id=clean_tenant or None,
+                    farm_id=clean_farm or None,
+                    require_scoped=False,
+                )
+            except SnapshotIntegrityError as inner_exc:
+                raise ValueError(
+                    "canonical publication has no valid immutable ASMAE source"
+                ) from inner_exc
+
+        # Legacy unscoped immutable nodes (with empty tenant_id AND empty farm_id)
+        # remain readable only when require_scoped=False; load_snapshot_exact
+        # strictly returns None for any scoped node whose tenant_id/farm_id is non-empty.
+        if exact is None and not require_scoped:
+            try:
+                exact = load_snapshot_exact(
+                    plot_id=plot_id,
+                    geometry_hash=geometry_hash,
+                    snapshot_ref=snapshot_ref,
+                    snapshot_id=snapshot_id,
+                    tenant_id=None,
+                    farm_id=None,
+                    require_scoped=False,
+                )
+            except SnapshotIntegrityError as exc:
+                raise ValueError(
+                    "canonical publication has no valid immutable ASMAE source"
+                ) from exc
         if exact is None:
             raise ValueError(
                 "canonical publication immutable ASMAE source is unavailable"
@@ -959,9 +1416,24 @@ def publish_canonical_plot_snapshot(
     snapshot_kind: str = "asmae",
     allow_overwrite: bool = False,
     publication_authority: Optional[str] = None,
+    worldline_namespace: Optional[str] = None,
+    fencing_guard: Optional[Callable[[], Any]] = None,
+    fencing_generation: Optional[int] = None,
+    require_complete_scope: bool = False,
 ) -> Dict[str, Any]:
     """Write one immutable node, then atomically supersede the plot head."""
-    ns = _coerce_namespace(namespace or plot_id, tenant_id=tenant_id, farm_id=farm_id)
+    ns = _coerce_namespace(
+        namespace or plot_id,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        strict=require_complete_scope,
+    )
+    if require_complete_scope:
+        g_raw = str(geometry_hash or "").strip()
+        g_low = g_raw.lower()
+        g_unprefixed = g_low[7:] if g_low.startswith("sha256:") else g_low
+        if is_placeholder_identifier(g_raw) or g_unprefixed in {"default", "default_geom", "f750290c", "g1", "e1"}:
+            raise ValueError(f"invalid_or_placeholder_scope_geometry_hash:{geometry_hash!r}")
 
     normalized_kind = str(snapshot_kind or "").strip().lower()
     if normalized_kind == "asmae":
@@ -985,6 +1457,9 @@ def publish_canonical_plot_snapshot(
             plot_id=ns.plot_id,
             geometry_hash=str(geometry_hash or ""),
             snapshot_id=snapshot_id,
+            tenant_id=ns.tenant_id,
+            farm_id=ns.farm_id,
+            require_scoped=require_complete_scope,
         )
         if normalized_kind == "asmae"
         else copy.deepcopy(asmae_result)
@@ -1247,6 +1722,92 @@ def publish_canonical_plot_snapshot(
     # cross-process lock, while keeping prior_head captured before locking so
     # competing supersession writers still detect concurrent head races.
     with _plot_publication_lock(directory):
+        wm_path = directory / "fencing_watermark.json"
+        effective_wl_ns = (
+            str(worldline_namespace).strip()
+            if worldline_namespace is not None and str(worldline_namespace).strip()
+            else (ns.farm_id.strip() or "default")
+        )
+        g_raw_str = str(geometry_hash or "").strip()
+        pub_scope_hash = _publication_scope_hash(
+            ns,
+            g_raw_str,
+            worldline_namespace=effective_wl_ns,
+        )
+        g_alt_str = (
+            g_raw_str[7:].strip()
+            if g_raw_str.lower().startswith("sha256:")
+            else (f"sha256:{g_raw_str}" if g_raw_str else "")
+        )
+        alt_scope_hash = (
+            _publication_scope_hash(ns, g_alt_str, worldline_namespace=effective_wl_ns)
+            if g_alt_str and g_alt_str != g_raw_str
+            else pub_scope_hash
+        )
+        wm_scope_hashes = (
+            (pub_scope_hash, alt_scope_hash)
+            if alt_scope_hash != pub_scope_hash
+            else (pub_scope_hash,)
+        )
+        eff_fencing_gen = resolve_and_validate_fencing_generation(
+            fencing_guard=fencing_guard,
+            fencing_generation=fencing_generation,
+            require_generation=False,
+            expected_scope_hash=pub_scope_hash,
+        )
+        wm_data = _read(wm_path) if wm_path.exists() else {}
+        wm_by_scope = (
+            dict(wm_data.get("by_scope") or {})
+            if isinstance(wm_data.get("by_scope"), dict)
+            else {}
+        )
+        scoped_min_gen = max(
+            (
+                int(entry.get("min_generation", 0) or 0)
+                if isinstance((entry := wm_by_scope.get(sh)), dict)
+                else 0
+            )
+            for sh in wm_scope_hashes
+        )
+        if eff_fencing_gen is None and scoped_min_gen > 0:
+            raise LeaseLostError(
+                f"unfenced_write_blocked_at_plot_snapshot_write_boundary:"
+                f"scope={pub_scope_hash[:12]}:min_generation={scoped_min_gen}"
+            )
+        if eff_fencing_gen is not None and eff_fencing_gen < scoped_min_gen:
+            raise LeaseLostError(
+                f"stale_fencing_generation_blocked_at_plot_snapshot_write_boundary:"
+                f"scope={pub_scope_hash[:12]}:generation={eff_fencing_gen}<min_generation={scoped_min_gen}"
+            )
+
+        def _advance_pub_watermark() -> None:
+            if eff_fencing_gen is None or eff_fencing_gen <= scoped_min_gen:
+                return
+            ts_wm = datetime.now(timezone.utc).isoformat()
+            for sh in wm_scope_hashes:
+                wm_by_scope[sh] = {
+                    "tenant_id": ns.tenant_id,
+                    "farm_id": ns.farm_id,
+                    "plot_id": ns.plot_id,
+                    "geometry_hash": g_raw_str if sh == pub_scope_hash else g_alt_str,
+                    "worldline_namespace": effective_wl_ns,
+                    "scope_hash": sh,
+                    "min_generation": eff_fencing_gen,
+                    "previous_min_generation": scoped_min_gen,
+                    "updated_at": ts_wm,
+                }
+            _atomic(
+                wm_path,
+                {
+                    "schema_version": "plot_snapshot_fencing_watermark_v1",
+                    "tenant_id": ns.tenant_id,
+                    "farm_id": ns.farm_id,
+                    "plot_id": ns.plot_id,
+                    "by_scope": wm_by_scope,
+                    "updated_at": ts_wm,
+                },
+            )
+
         publication_timestamp = datetime.now(timezone.utc).isoformat()
         existing_node_for_retry = _read(node_path) if node_path.exists() else None
         if existing_node_for_retry and existing_node_for_retry.get("published_at"):
@@ -1535,6 +2096,7 @@ def publish_canonical_plot_snapshot(
                     None,
                 )
                 if matching_commit or (not has_post_ledger_head and not commits_file.exists()):
+                    _advance_pub_watermark()
                     return current_head_check
                 raise ValueError(
                     "Cannot publish snapshot: snapshot is claimed as head but no matching committed record exists in ledger"
@@ -1597,6 +2159,7 @@ def publish_canonical_plot_snapshot(
         head["commit_seq"] = commit_seq
         head["commit_hash"] = commit_hash
         _atomic(_head_path(ns), head)
+        _advance_pub_watermark()
         with _SNAPSHOT_CACHE_LOCK:
             keys_to_evict = [k for k in _CANONICAL_SNAPSHOT_CACHE if k[0] == ns.stable_key()]
             for k in keys_to_evict:
@@ -1646,18 +2209,38 @@ def evaluate_snapshot_admission(
     invalid_integrity = [k for k in integrity_keys if validation.get(k) is not True]
 
     fe_payload = snapshot.get("frontend_payload") or {}
+    sci_res = snapshot.get("scientific_result") if isinstance(snapshot.get("scientific_result"), dict) else None
+    asmae_res = snapshot.get("asmae") if isinstance(snapshot.get("asmae"), dict) else None
+    effective_sci = sci_res if sci_res is not None else (asmae_res or {})
+
     pub_auth = (
         snapshot.get("publication_authority")
         or (snapshot.get("contract_validation") or {}).get("publication_authority")
         or fe_payload.get("publication_authority")
-        or resolve_publication_authority(
-            frontend_payload=fe_payload,
-            scientific_result=snapshot.get("asmae") or snapshot.get("scientific_result"),
-            snapshot_kind=snapshot.get("snapshot_kind", "asmae"),
-        )
     )
+    if not pub_auth:
+        try:
+            pub_auth = resolve_publication_authority(
+                frontend_payload=fe_payload,
+                scientific_result=effective_sci,
+                snapshot_kind=snapshot.get("snapshot_kind", "asmae"),
+            )
+        except ValueError:
+            pub_auth = None
+            if "authorityAgreementValid" not in invalid_integrity:
+                invalid_integrity.append("authorityAgreementValid")
 
     if validation.get("authorityAgreementValid") is False:
+        if "authorityAgreementValid" not in invalid_integrity:
+            invalid_integrity.append("authorityAgreementValid")
+
+    false_claim_reason = _detect_false_numerical_claim_contradiction(
+        publication_authority=pub_auth,
+        frontend_payload=fe_payload,
+        scientific_result=sci_res,
+        node=snapshot,
+    )
+    if false_claim_reason is not None:
         if "authorityAgreementValid" not in invalid_integrity:
             invalid_integrity.append("authorityAgreementValid")
 
@@ -1681,15 +2264,7 @@ def evaluate_snapshot_admission(
             invalid_integrity.append("numericalBindingValid")
         if validation.get("nodeAgreementValid") is False:
             invalid_integrity.append("nodeAgreementValid")
-        sci_res = snapshot.get("asmae") or snapshot.get("scientific_result") or {}
-        if (
-            sci_res.get("asmae_numerical_digest")
-            or (sci_res.get("state_means") and sci_res.get("state_covariances"))
-            or fe_payload.get("asmae_posterior_numerical_record")
-            or (fe_payload.get("asmae_proof") or {}).get("numerical_vector_hash")
-            or fe_payload.get("claims_numerical_authority") is True
-            or sci_res.get("claims_numerical_authority") is True
-        ):
+        if _detect_illegal_numerical_authority(fe_payload, effective_sci, node=snapshot) is not None:
             if "authorityAgreementValid" not in invalid_integrity:
                 invalid_integrity.append("authorityAgreementValid")
 
@@ -1737,6 +2312,10 @@ def publish_canonical_layer10_snapshot(
     frontend_payload: Dict[str, Any],
     request_run_id: str,
     crop_cycle_id: Optional[str] = None,
+    worldline_namespace: Optional[str] = None,
+    fencing_guard: Optional[Callable[[], Any]] = None,
+    fencing_generation: Optional[int] = None,
+    require_complete_scope: bool = False,
 ) -> Dict[str, Any]:
     """Publish a validated terminal L10 result when no ASMAE head exists yet.
 
@@ -1746,7 +2325,23 @@ def publish_canonical_layer10_snapshot(
     the same immutable node/publication/receipt/head ordering used by ASMAE
     without falsely marking unavailable ASMAE evidence as completed.
     """
-    ns = _coerce_namespace(namespace)
+    ns = _coerce_namespace(namespace, strict=require_complete_scope)
+    if require_complete_scope:
+        g_raw = str(geometry_hash or "").strip()
+        if is_placeholder_identifier(g_raw):
+            raise ValueError(f"invalid_or_placeholder_scope_geometry_hash:{geometry_hash!r}")
+    if fencing_guard is not None or fencing_generation is not None:
+        expected_scope_hash = _publication_scope_hash(
+            ns,
+            str(geometry_hash or ""),
+            worldline_namespace=worldline_namespace,
+        )
+        resolve_and_validate_fencing_generation(
+            fencing_guard=fencing_guard,
+            fencing_generation=fencing_generation,
+            require_generation=False,
+            expected_scope_hash=expected_scope_hash,
+        )
     payload = copy.deepcopy(frontend_payload)
     snapshot_id = str(payload.get("intelligence_snapshot_id") or "")
     if snapshot_id.startswith("ASMAE-SNAPSHOT-"):
@@ -1989,7 +2584,168 @@ def publish_canonical_layer10_snapshot(
             "crop_cycle_id": resolved_crop_cycle_id,
         },
         snapshot_kind="layer10_terminal",
+        worldline_namespace=worldline_namespace,
+        fencing_guard=fencing_guard,
+        fencing_generation=fencing_generation,
+        require_complete_scope=require_complete_scope,
     )
+
+
+def _evaluate_reader_authority_and_numerical_binding(
+    *,
+    publication: Dict[str, Any],
+    node: Dict[str, Any],
+    receipt: Dict[str, Any],
+    publication_frontend: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Evaluate reader-time authority containment and numerical binding across node/publication/receipt."""
+    num_rec = (
+        publication_frontend.get("asmae_posterior_numerical_record")
+        or (node.get("frontend_payload") or {}).get("asmae_posterior_numerical_record")
+        or (node.get("scientific_result") or {}).get("asmae_posterior_numerical_record")
+        or (node.get("asmae") or {}).get("asmae_posterior_numerical_record")
+    )
+    node_num_hash = (
+        (node.get("scientific_result") or {}).get("asmae_numerical_digest")
+        or ((node.get("frontend_payload") or {}).get("asmae_posterior_numerical_record") or {}).get("numerical_vector_hash")
+        or (node.get("asmae") or {}).get("asmae_numerical_digest")
+    )
+    declared_auths = {
+        str(auth).strip().upper()
+        for auth in (
+            publication.get("publication_authority"),
+            node.get("publication_authority"),
+            receipt.get("publication_authority"),
+            publication_frontend.get("publication_authority"),
+            (publication_frontend.get("asmae") or {}).get("publication_authority")
+            if isinstance(publication_frontend.get("asmae"), dict)
+            else None,
+            (node.get("scientific_result") or {}).get("publication_authority")
+            if isinstance(node.get("scientific_result"), dict)
+            else None,
+            (node.get("asmae") or {}).get("publication_authority")
+            if isinstance(node.get("asmae"), dict)
+            else None,
+        )
+        if isinstance(auth, str) and auth.strip()
+    }
+    raw_fe_pub_auth = (
+        publication.get("publication_authority")
+        or node.get("publication_authority")
+        or receipt.get("publication_authority")
+        or publication_frontend.get("publication_authority")
+        or (next(iter(declared_auths)) if len(declared_auths) == 1 else None)
+    )
+    fe_pub_auth = (
+        str(raw_fe_pub_auth).strip().upper()
+        if isinstance(raw_fe_pub_auth, str) and raw_fe_pub_auth.strip()
+        else None
+    )
+
+    sci_res = node.get("scientific_result") or node.get("asmae") or {}
+    false_claim_reason = _detect_false_numerical_claim_contradiction(
+        publication_authority=fe_pub_auth,
+        frontend_payload=publication_frontend,
+        scientific_result=node.get("scientific_result") if isinstance(node.get("scientific_result"), dict) else None,
+        node=node,
+    )
+
+    numerical_binding_valid: Optional[bool] = None
+    authority_agreement_valid = True
+    node_agreement_valid = True
+    authority_failure_reason: Optional[str] = None
+
+    if len(declared_auths) > 1:
+        authority_agreement_valid = False
+        node_agreement_valid = False
+        numerical_binding_valid = False
+        claims_numerical_authority = False
+        authority_failure_reason = f"Contradictory publication_authority declarations: {sorted(declared_auths)}"
+    elif false_claim_reason is not None:
+        authority_agreement_valid = False
+        node_agreement_valid = False
+        numerical_binding_valid = False
+        claims_numerical_authority = False
+        authority_failure_reason = false_claim_reason
+    elif fe_pub_auth in ("DIAGNOSTIC_ONLY", "CONTAINED_PROPOSAL"):
+        claims_numerical_authority = False
+        illegal_reason = _detect_illegal_numerical_authority(
+            publication_frontend,
+            sci_res,
+            node=node,
+        )
+        if node_num_hash or num_rec or illegal_reason is not None:
+            authority_agreement_valid = False
+            node_agreement_valid = False
+            numerical_binding_valid = False
+            authority_failure_reason = illegal_reason or "Numerical authority artifact present under non-numerical publication authority"
+    elif fe_pub_auth == "CERTIFIED_NUMERICAL":
+        claims_numerical_authority = True
+    else:
+        claims_numerical_authority = bool(
+            publication_frontend.get("claims_numerical_authority") is True
+            or publication_frontend.get("numerical_authority_claimed") is True
+            or publication_frontend.get("numerical_vector_hash")
+            or (publication_frontend.get("asmae") or {}).get("numerical_vector_hash")
+            or (publication_frontend.get("asmae_proof") or {}).get("numerical_vector_hash")
+            or (publication_frontend.get("scientific_evidence_lineage") or {}).get("asmae_posterior_vector_hash")
+            or node_num_hash
+            or node.get("numerical_vector_hash")
+            or (node.get("asmae") or {}).get("numerical_vector_hash")
+            or (node.get("scientific_result") or {}).get("numerical_vector_hash")
+            or (node.get("snapshot_kind") == "asmae" and (node.get("asmae") or {}).get("state_means"))
+        )
+
+    if authority_agreement_valid:
+        if claims_numerical_authority or fe_pub_auth == "CERTIFIED_NUMERICAL":
+            try:
+                validate_certified_numerical_publication(
+                    num_rec=num_rec,
+                    frontend_payload=publication_frontend,
+                    scientific_result=sci_res,
+                    node=node,
+                )
+                numerical_binding_valid = True
+            except ValueError:
+                numerical_binding_valid = False
+                node_agreement_valid = False
+        elif num_rec is not None:
+            try:
+                validate_certified_numerical_publication(
+                    num_rec=num_rec,
+                    frontend_payload=publication_frontend,
+                    scientific_result=sci_res,
+                    node=node,
+                )
+                numerical_binding_valid = True
+            except ValueError:
+                numerical_binding_valid = False
+                node_agreement_valid = False
+
+    return {
+        "num_rec": num_rec,
+        "node_num_hash": node_num_hash,
+        "fe_pub_auth": fe_pub_auth,
+        "claims_numerical_authority": claims_numerical_authority,
+        "authority_agreement_valid": authority_agreement_valid,
+        "node_agreement_valid": node_agreement_valid,
+        "numerical_binding_valid": numerical_binding_valid,
+        "authority_failure_reason": authority_failure_reason,
+    }
+
+
+def _derive_effective_publication_status(
+    *,
+    derived_publication_status: str,
+    numerical_binding_valid: Optional[bool],
+    node_agreement_valid: bool,
+    authority_agreement_valid: bool,
+) -> str:
+    if numerical_binding_valid is not False and node_agreement_valid and authority_agreement_valid:
+        return derived_publication_status
+    if not authority_agreement_valid:
+        return "INVALID_AUTHORITY_CONTAINMENT"
+    return "INVALID_NUMERICAL_BINDING"
 
 
 def load_latest_plot_snapshot(
@@ -1998,6 +2754,8 @@ def load_latest_plot_snapshot(
     tenant_id: str = "",
     farm_id: str = "",
     force_verify: bool = False,
+    valid_time: Optional[Any] = None,
+    knowledge_cutoff_time: Optional[Any] = None,
 ) -> Optional[Dict[str, Any]]:
     """Load latest canonical plot snapshot.
 
@@ -2134,8 +2892,68 @@ def load_latest_plot_snapshot(
         commits_mtime = 0
         commits_size = 0
 
+    head_replay_qp = (
+        (head.get("bitemporal_replay_receipt") or {}).get("query_parameters")
+        if isinstance(head.get("bitemporal_replay_receipt"), dict)
+        else {}
+    )
+    head_replay_qp = head_replay_qp if isinstance(head_replay_qp, dict) else {}
+    req_valid_time_str = (
+        valid_time.isoformat()
+        if hasattr(valid_time, "isoformat") and not isinstance(valid_time, str)
+        else str(valid_time or "").strip()
+    )
+    if valid_time is not None:
+        if not _snapshot_matches_valid_time(
+            valid_time, head=head, require_observed=False
+        ):
+            return None
+    req_cutoff_str = (
+        knowledge_cutoff_time.isoformat()
+        if hasattr(knowledge_cutoff_time, "isoformat") and not isinstance(knowledge_cutoff_time, str)
+        else str(knowledge_cutoff_time or "").strip()
+    )
+    if knowledge_cutoff_time is not None:
+        req_k_dt = _parse_utc_iso_opt(knowledge_cutoff_time)
+        if req_k_dt is None:
+            return None
+        head_cutoff_candidates = [
+            head.get("evidence_cutoff_at"),
+            head_replay_qp.get("knowledge_cutoff_time"),
+            head.get("published_at"),
+        ]
+        head_has_ts = False
+        for raw_ts in head_cutoff_candidates:
+            if not raw_ts:
+                continue
+            ts_dt = _parse_utc_iso_opt(raw_ts)
+            if ts_dt is None:
+                return None
+            head_has_ts = True
+            if ts_dt > req_k_dt:
+                return None
+        if not head_has_ts:
+            return None
+
+    cache_geom_key = str(geometry_hash or head.get("geometry_hash") or "")
+    cache_valid_time_key = str(
+        req_valid_time_str
+        or head_replay_qp.get("observation_valid_time")
+        or head.get("observation_window")
+        or ""
+    )
+    cache_knowledge_cutoff_key = str(
+        req_cutoff_str
+        or head_replay_qp.get("knowledge_cutoff_time")
+        or head.get("evidence_cutoff_at")
+        or ""
+    )
+
     cache_key = (
         ns.stable_key(),
+        cache_geom_key,
+        cache_valid_time_key,
+        cache_knowledge_cutoff_key,
         head_mtime,
         head_size,
         commits_mtime,
@@ -2154,6 +2972,10 @@ def load_latest_plot_snapshot(
             cached = _CANONICAL_SNAPSHOT_CACHE.get(cache_key)
             if cached is not None:
                 if geometry_hash and cached.get("geometry_hash") != geometry_hash:
+                    return None
+                if valid_time is not None and not _snapshot_matches_valid_time(
+                    valid_time, head=head, node=cached, require_observed=True
+                ):
                     return None
                 return copy.deepcopy(cached)
 
@@ -2188,6 +3010,10 @@ def load_latest_plot_snapshot(
     if geometry_hash and (
         publication.get("geometry_hash") != geometry_hash
         or receipt.get("geometry_hash") != geometry_hash
+    ):
+        return None
+    if valid_time is not None and not _snapshot_matches_valid_time(
+        valid_time, head=head, node=node, publication=publication, require_observed=True
     ):
         return None
 
@@ -2269,72 +3095,21 @@ def load_latest_plot_snapshot(
         and head.get("observation_window") == authoritative_observation_window
     )
 
-    # Cryptographic ASMAE numerical binding validation (R12-06 production reader, Gate C parity)
-    num_rec = (
-        publication_frontend.get("asmae_posterior_numerical_record")
-        or (node.get("frontend_payload") or {}).get("asmae_posterior_numerical_record")
-        or (node.get("scientific_result") or {}).get("asmae_posterior_numerical_record")
-        or (node.get("asmae") or {}).get("asmae_posterior_numerical_record")
+    # Cryptographic ASMAE numerical binding & authority containment validation (R12-06, Gate C parity)
+    auth_eval = _evaluate_reader_authority_and_numerical_binding(
+        publication=publication,
+        node=node,
+        receipt=receipt,
+        publication_frontend=publication_frontend,
     )
-    numerical_binding_valid: Optional[bool] = None
-
-    # Check cross-artifact agreement between immutable node and published frontend
-    node_num_hash = (
-        (node.get("scientific_result") or {}).get("asmae_numerical_digest")
-        or ((node.get("frontend_payload") or {}).get("asmae_posterior_numerical_record") or {}).get("numerical_vector_hash")
-        or (node.get("asmae") or {}).get("asmae_numerical_digest")
-    )
-    fe_pub_auth = (
-        publication.get("publication_authority")
-        or node.get("publication_authority")
-        or publication_frontend.get("publication_authority")
-    )
-    authority_agreement_valid = True
-    if fe_pub_auth in ("DIAGNOSTIC_ONLY", "CONTAINED_PROPOSAL"):
-        claims_numerical_authority = False
-        if node_num_hash or num_rec or (node.get("asmae") or {}).get("state_means"):
-            authority_agreement_valid = False
-            node_agreement_valid = False
-            numerical_binding_valid = False
-    elif fe_pub_auth == "CERTIFIED_NUMERICAL":
-        claims_numerical_authority = True
-    else:
-        claims_numerical_authority = bool(
-            publication_frontend.get("claims_numerical_authority") is True
-            or publication_frontend.get("numerical_authority_claimed") is True
-            or (publication_frontend.get("asmae_proof") or {}).get("numerical_vector_hash")
-            or (publication_frontend.get("scientific_evidence_lineage") or {}).get("asmae_posterior_vector_hash")
-            or node_num_hash
-            or (node.get("snapshot_kind") == "asmae" and (node.get("asmae") or {}).get("state_means"))
-        )
-
-    node_agreement_valid = True
-    if claims_numerical_authority or fe_pub_auth == "CERTIFIED_NUMERICAL":
-        try:
-            sci_res = node.get("scientific_result") or node.get("asmae") or {}
-            validate_certified_numerical_publication(
-                num_rec=num_rec,
-                frontend_payload=publication_frontend,
-                scientific_result=sci_res,
-                node=node,
-            )
-            numerical_binding_valid = True
-        except ValueError:
-            numerical_binding_valid = False
-            node_agreement_valid = False
-    elif num_rec is not None:
-        try:
-            sci_res = node.get("scientific_result") or node.get("asmae") or {}
-            validate_certified_numerical_publication(
-                num_rec=num_rec,
-                frontend_payload=publication_frontend,
-                scientific_result=sci_res,
-                node=node,
-            )
-            numerical_binding_valid = True
-        except ValueError:
-            numerical_binding_valid = False
-            node_agreement_valid = False
+    num_rec = auth_eval["num_rec"]
+    node_num_hash = auth_eval["node_num_hash"]
+    fe_pub_auth = auth_eval["fe_pub_auth"]
+    claims_numerical_authority = auth_eval["claims_numerical_authority"]
+    authority_agreement_valid = auth_eval["authority_agreement_valid"]
+    node_agreement_valid = auth_eval["node_agreement_valid"]
+    numerical_binding_valid = auth_eval["numerical_binding_valid"]
+    authority_failure_reason = auth_eval["authority_failure_reason"]
 
     replay_receipt_valid = True
     if node.get("bitemporal_replay_receipt"):
@@ -2376,6 +3151,7 @@ def load_latest_plot_snapshot(
             and temporal_binding_valid
             and (numerical_binding_valid is not False)
             and node_agreement_valid
+            and authority_agreement_valid
             and replay_receipt_valid
             and (node.get("node_hash") == computed_node_hash)
         ),
@@ -2403,15 +3179,25 @@ def load_latest_plot_snapshot(
         # flags are deliberately separate so callers can refresh a stale head
         # without misreporting it as cryptographic corruption.
         "schemaValid": published_schema_version == SURFACES_SCHEMA_VERSION,
-        "contractValid": derived_publication_status in VALID_PUBLICATION_STATUSES and (numerical_binding_valid is not False) and node_agreement_valid,
+        "contractValid": derived_publication_status in VALID_PUBLICATION_STATUSES and (numerical_binding_valid is not False) and node_agreement_valid and authority_agreement_valid,
         "publicationStatusValid": declared_status_valid,
     }
-    effective_publication_status = (
-        derived_publication_status
-        if (numerical_binding_valid is not False and node_agreement_valid)
-        else "INVALID_NUMERICAL_BINDING"
+    effective_publication_status = _derive_effective_publication_status(
+        derived_publication_status=derived_publication_status,
+        numerical_binding_valid=numerical_binding_valid,
+        node_agreement_valid=node_agreement_valid,
+        authority_agreement_valid=authority_agreement_valid,
     )
-    if not node_agreement_valid:
+    if not authority_agreement_valid:
+        effective_contract_reason = (
+            authority_failure_reason
+            or (
+                "Publication numerical record contradicts stored immutable node"
+                if (node_num_hash and num_rec is not None)
+                else "Authority containment or numerical claim contradiction detected"
+            )
+        )
+    elif not node_agreement_valid:
         effective_contract_reason = (
             "Publication numerical record contradicts stored immutable node"
             if (node_num_hash and num_rec is not None)
@@ -2435,7 +3221,7 @@ def load_latest_plot_snapshot(
         "authority_agreement_valid": bool(authority_agreement_valid),
         "publication_authority": node["publication_authority"],
     }
-    if numerical_binding_valid is False or not node_agreement_valid:
+    if numerical_binding_valid is False or not node_agreement_valid or not authority_agreement_valid:
         node["scientific_authority_certified"] = False
         node["scientific_publication_authorized"] = False
     node["refresh_required"] = bool(
@@ -2833,69 +3619,18 @@ def load_and_validate_plot_snapshot_by_id(
         if r_rr and r_rr.get("evidence_set_digest") != expected_digest:
             replay_receipt_valid = False
 
-    # Numerical binding verification (Gate C parity)
-    num_rec = (
-        publication_frontend.get("asmae_posterior_numerical_record")
-        or (node.get("frontend_payload") or {}).get("asmae_posterior_numerical_record")
-        or (node.get("scientific_result") or {}).get("asmae_posterior_numerical_record")
-        or (node.get("asmae") or {}).get("asmae_posterior_numerical_record")
+    # Numerical binding & authority containment verification (Gate C parity)
+    auth_eval = _evaluate_reader_authority_and_numerical_binding(
+        publication=publication,
+        node=node,
+        receipt=receipt,
+        publication_frontend=publication_frontend,
     )
-    node_num_hash = (
-        (node.get("scientific_result") or {}).get("asmae_numerical_digest")
-        or ((node.get("frontend_payload") or {}).get("asmae_posterior_numerical_record") or {}).get("numerical_vector_hash")
-        or (node.get("asmae") or {}).get("asmae_numerical_digest")
-    )
-    fe_pub_auth = (
-        publication.get("publication_authority")
-        or node.get("publication_authority")
-        or publication_frontend.get("publication_authority")
-    )
-    authority_agreement_valid = True
-    if fe_pub_auth in ("DIAGNOSTIC_ONLY", "CONTAINED_PROPOSAL"):
-        claims_numerical_authority = False
-        if node_num_hash or num_rec or (node.get("asmae") or {}).get("state_means"):
-            authority_agreement_valid = False
-            node_agreement_valid = False
-            numerical_binding_valid = False
-    elif fe_pub_auth == "CERTIFIED_NUMERICAL":
-        claims_numerical_authority = True
-    else:
-        claims_numerical_authority = bool(
-            publication_frontend.get("claims_numerical_authority") is True
-            or publication_frontend.get("numerical_authority_claimed") is True
-            or (publication_frontend.get("asmae_proof") or {}).get("numerical_vector_hash")
-            or (publication_frontend.get("scientific_evidence_lineage") or {}).get("asmae_posterior_vector_hash")
-            or node_num_hash
-            or (node.get("snapshot_kind") == "asmae" and (node.get("asmae") or {}).get("state_means"))
-        )
-    numerical_binding_valid: Optional[bool] = None
-    node_agreement_valid = True
-    if claims_numerical_authority or fe_pub_auth == "CERTIFIED_NUMERICAL":
-        try:
-            sci_res = node.get("scientific_result") or node.get("asmae") or {}
-            validate_certified_numerical_publication(
-                num_rec=num_rec,
-                frontend_payload=publication_frontend,
-                scientific_result=sci_res,
-                node=node,
-            )
-            numerical_binding_valid = True
-        except ValueError:
-            numerical_binding_valid = False
-            node_agreement_valid = False
-    elif num_rec is not None:
-        try:
-            sci_res = node.get("scientific_result") or node.get("asmae") or {}
-            validate_certified_numerical_publication(
-                num_rec=num_rec,
-                frontend_payload=publication_frontend,
-                scientific_result=sci_res,
-                node=node,
-            )
-            numerical_binding_valid = True
-        except ValueError:
-            numerical_binding_valid = False
-            node_agreement_valid = False
+    fe_pub_auth = auth_eval["fe_pub_auth"]
+    claims_numerical_authority = auth_eval["claims_numerical_authority"]
+    authority_agreement_valid = auth_eval["authority_agreement_valid"]
+    node_agreement_valid = auth_eval["node_agreement_valid"]
+    numerical_binding_valid = auth_eval["numerical_binding_valid"]
 
     derived_publication_status, contract_reason = classify_surface_publication(publication_frontend)
     declared_status_valid, _, declared_status_reason = validate_declared_publication_status(publication_frontend)
@@ -2926,6 +3661,7 @@ def load_and_validate_plot_snapshot_by_id(
             and temporal_binding_valid
             and (numerical_binding_valid is not False)
             and node_agreement_valid
+            and authority_agreement_valid
             and replay_receipt_valid
         ),
         "lineageValid": bool(
@@ -2943,7 +3679,12 @@ def load_and_validate_plot_snapshot_by_id(
             )
         ),
         "schemaValid": bool(published_schema_version == SURFACES_SCHEMA_VERSION),
-        "contractValid": bool(derived_publication_status in VALID_PUBLICATION_STATUSES),
+        "contractValid": bool(
+            derived_publication_status in VALID_PUBLICATION_STATUSES
+            and (numerical_binding_valid is not False)
+            and node_agreement_valid
+            and authority_agreement_valid
+        ),
         "publicationStatusValid": bool(declared_status_valid),
     }
 
@@ -2968,6 +3709,12 @@ def load_and_validate_plot_snapshot_by_id(
     node["published_at"] = authoritative_published_at
     node["evidence_cutoff_at"] = authoritative_evidence_cutoff
     node["observation_window"] = authoritative_observation_window
+    effective_publication_status = _derive_effective_publication_status(
+        derived_publication_status=derived_publication_status,
+        numerical_binding_valid=numerical_binding_valid,
+        node_agreement_valid=node_agreement_valid,
+        authority_agreement_valid=authority_agreement_valid,
+    )
     node["validation"] = validation_flags
     node["publication_authority"] = fe_pub_auth or ("CERTIFIED_NUMERICAL" if claims_numerical_authority else "DIAGNOSTIC_ONLY")
     node["contract_validation"] = {
@@ -2975,12 +3722,16 @@ def load_and_validate_plot_snapshot_by_id(
         "contract_valid": validation_flags["contractValid"],
         "publication_status_valid": validation_flags["publicationStatusValid"],
         "published_schema_version": published_schema_version,
-        "derived_publication_status": derived_publication_status,
+        "derived_publication_status": effective_publication_status,
+        "numerical_binding_valid": numerical_binding_valid,
         "numerical_authority_verified": bool(numerical_binding_valid is True and node_agreement_valid and authority_agreement_valid),
         "authority_agreement_valid": bool(authority_agreement_valid),
         "temporal_binding_verified": bool(temporal_binding_valid),
         "publication_authority": node["publication_authority"],
     }
+    if numerical_binding_valid is False or not node_agreement_valid or not authority_agreement_valid:
+        node["scientific_authority_certified"] = False
+        node["scientific_publication_authorized"] = False
     if commit_record:
         node["commit_seq"] = commit_record.get("commit_seq")
         node["commit_hash"] = commit_record.get("commit_hash")

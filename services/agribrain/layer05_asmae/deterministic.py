@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import random
 from typing import Any, Dict, List, Optional
 
@@ -61,29 +62,64 @@ def make_rng(
     return random.Random(seed)
 
 
+def _normalize_grid_value(val: Any, *, key: str) -> Any:
+    """Recursively normalize grid values while preserving None sentinels and failing closed on NaN/Inf."""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    if hasattr(val, "mask") and hasattr(val, "data"):
+        # Masked array support: masked positions become None, unmasked are validated
+        data_list = val.data.tolist()
+        mask_list = val.mask.tolist()
+        if isinstance(mask_list, bool):
+            if mask_list:
+                return None if not isinstance(data_list, list) else [None for _ in data_list]
+            return _normalize_grid_value(data_list, key=key)
+        return _normalize_masked_pair(data_list, mask_list, key=key)
+    if hasattr(val, "tolist") and not isinstance(val, (list, tuple, dict, str, bytes)):
+        return _normalize_grid_value(val.tolist(), key=key)
+    if isinstance(val, (int, float)):
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"Non-finite value in grid {key!r}: {val!r}")
+        rval = round(fval, 6)
+        return 0.0 if rval == 0.0 else rval
+    if isinstance(val, (list, tuple)):
+        return [_normalize_grid_value(item, key=key) for item in val]
+    if isinstance(val, dict):
+        return {
+            str(k): _normalize_grid_value(v, key=f"{key}.{k}")
+            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+        }
+    return str(val)
+
+
+def _normalize_masked_pair(data: Any, mask: Any, *, key: str) -> Any:
+    if isinstance(data, list) and isinstance(mask, list):
+        return [_normalize_masked_pair(d, m, key=key) for d, m in zip(data, mask)]
+    if bool(mask):
+        return None
+    return _normalize_grid_value(data, key=key)
+
+
 def hash_grid_dict(grid_dict: Dict[str, Any]) -> str:
     """Deterministic hash of a {name: 2D_grid} dict.
 
     Used for content-based output hashing (P0-9).
-    Handles both {state_name: [[vals]]} and {mz_id: [vals]} formats.
+    Handles both {state_name: [[vals]]} and {mz_id: [vals]} formats,
+    preserving None sentinel positions and failing closed on NaN/Inf.
     """
     if not grid_dict:
         return hashlib.sha256(b"empty").hexdigest()[:16]
 
-    # Sort keys for determinism
-    parts = []
-    for key in sorted(grid_dict.keys()):
-        val = grid_dict[key]
-        if isinstance(val, list):
-            # Flatten and round for stability
-            flat = _flatten_to_floats(val)
-            # Round to 6 decimals to avoid floating-point noise
-            rounded = [round(v, 6) for v in flat]
-            parts.append(f"{key}:{rounded}")
-        else:
-            parts.append(f"{key}:{val}")
-
-    raw = "|".join(parts).encode("utf-8")
+    normalized = {
+        str(key): _normalize_grid_value(grid_dict[key], key=str(key))
+        for key in sorted(grid_dict.keys(), key=str)
+    }
+    raw = json.dumps(
+        normalized, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
@@ -95,20 +131,31 @@ def hash_weak_labels(labels: List[dict]) -> str:
     # Hash the training weights and estimates (the scientific content)
     parts = []
     for label in sorted(labels, key=lambda l: (l.get("microzone_id", ""), l.get("state_name", ""))):
+        est = float(label.get("estimate", 0))
+        wt = float(label.get("training_weight", 0))
+        if not (math.isfinite(est) and math.isfinite(wt)):
+            raise ValueError(
+                f"Non-finite weak label value for {label.get('microzone_id')}:{label.get('state_name')}"
+            )
         parts.append(
             f"{label.get('microzone_id')}:{label.get('state_name')}:"
-            f"{label.get('estimate', 0):.6f}:{label.get('training_weight', 0):.4f}"
+            f"{est:.6f}:{wt:.4f}"
         )
 
     raw = "|".join(parts).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
-def _flatten_to_floats(val: Any) -> List[float]:
-    """Recursively flatten nested lists to a flat list of floats."""
-    result: List[float] = []
-    if isinstance(val, (int, float)):
-        result.append(float(val))
+def _flatten_to_floats(val: Any) -> List[Optional[float]]:
+    """Recursively flatten nested lists while preserving None sentinels and rejecting NaN/Inf."""
+    result: List[Optional[float]] = []
+    if val is None:
+        result.append(None)
+    elif isinstance(val, (int, float)) and not isinstance(val, bool):
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"Non-finite value in grid: {val!r}")
+        result.append(fval)
     elif isinstance(val, (list, tuple)):
         for item in val:
             result.extend(_flatten_to_floats(item))

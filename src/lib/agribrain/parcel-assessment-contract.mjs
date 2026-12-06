@@ -156,6 +156,43 @@ function isValidIsoDate(str) {
   return !isNaN(d.getTime());
 }
 
+export const PLACEHOLDER_GEOMETRY_HASHES = new Set([
+  "",
+  "empty_geometry",
+  "empty_geom_hash",
+  "f750290c",
+  "g1",
+  "e1",
+  "unknown_geo",
+  "missing",
+  "default_geom",
+  "default",
+]);
+
+export function isPlaceholderGeometryHash(value) {
+  if (typeof value !== "string") return true;
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed) return true;
+  const unprefixed = trimmed.replace(/^sha256:/, "");
+  return PLACEHOLDER_GEOMETRY_HASHES.has(trimmed) || PLACEHOLDER_GEOMETRY_HASHES.has(unprefixed);
+}
+
+export const PLACEHOLDER_SCOPE_IDS = new Set([
+  "",
+  "default_tenant",
+  "default_farm",
+  "default",
+  "unknown",
+  "none",
+  "null",
+  "missing",
+]);
+
+export function isPlaceholderScopeId(value) {
+  if (typeof value !== "string") return true;
+  return PLACEHOLDER_SCOPE_IDS.has(value.trim().toLowerCase());
+}
+
 export function validateAssessmentIdentity(identity) {
   const errors = [];
   if (!identity || typeof identity !== "object") {
@@ -164,13 +201,13 @@ export function validateAssessmentIdentity(identity) {
 
   const id = identity;
 
-  if (!id.tenantId || typeof id.tenantId !== "string" || !id.tenantId.trim()) errors.push("tenantId_required");
-  if (!id.farmId || typeof id.farmId !== "string" || !id.farmId.trim()) errors.push("farmId_required");
+  if (isPlaceholderScopeId(id.tenantId)) errors.push("tenantId_required");
+  if (isPlaceholderScopeId(id.farmId)) errors.push("farmId_required");
   if (!id.plotId || typeof id.plotId !== "string" || !id.plotId.trim()) errors.push("plotId_required");
   if (!id.publicationId || typeof id.publicationId !== "string" || !id.publicationId.trim()) errors.push("publicationId_required");
   if (!id.runId || typeof id.runId !== "string" || !id.runId.trim()) errors.push("runId_required");
   if (!id.snapshotId || typeof id.snapshotId !== "string" || !id.snapshotId.trim()) errors.push("snapshotId_required");
-  if (!id.geometryHash || typeof id.geometryHash !== "string" || !id.geometryHash.trim() || id.geometryHash === "empty_geometry") {
+  if (isPlaceholderGeometryHash(id.geometryHash)) {
     errors.push("geometryHash_required");
   }
 
@@ -292,6 +329,9 @@ export function isLateArrivingEvidence(identity, evidence) {
 
 export function isAssessmentStaleForGeometry(identity, currentGeometry) {
   const currentHash = computeGeometryHash(currentGeometry);
+  if (isPlaceholderGeometryHash(currentHash) || isPlaceholderGeometryHash(identity?.geometryHash)) {
+    return true;
+  }
   const normCurrent = currentHash.replace(/^sha256:/, "");
   const normIdentity = (identity.geometryHash || "").replace(/^sha256:/, "");
   return normCurrent !== normIdentity;
@@ -347,15 +387,29 @@ export function canonicalPublicationToAssessment(cacheJson, plotId, options = {}
     || cacheJson.geometryHash
     || "";
 
-  const tenantId = cacheJson.tenant_id
-    || cacheJson.tenantId
-    || options?.tenantId
-    || "";
+  const tenantId = String(cacheJson.tenant_id || cacheJson.tenantId || "").trim();
+  const farmId = String(cacheJson.farm_id || cacheJson.farmId || "").trim();
 
-  const farmId = cacheJson.farm_id
-    || cacheJson.farmId
-    || options?.farmId
-    || "";
+  if (options?.tenantId && tenantId && options.tenantId !== tenantId) {
+    throw new Error(`tenant_scope_mismatch: expected ${options.tenantId}, got ${tenantId}`);
+  }
+  if (options?.farmId && farmId && options.farmId !== farmId) {
+    throw new Error(`farm_scope_mismatch: expected ${options.farmId}, got ${farmId}`);
+  }
+
+  const requestedPlotId = typeof plotId === "string" ? plotId.trim() : String(plotId || "").trim();
+  const snakePlotId = cacheJson.plot_id != null ? String(cacheJson.plot_id).trim() : "";
+  const camelPlotId = cacheJson.plotId != null ? String(cacheJson.plotId).trim() : "";
+
+  if (snakePlotId && camelPlotId && snakePlotId !== camelPlotId) {
+    throw new Error(`plot_scope_mismatch: expected ${snakePlotId}, got ${camelPlotId}`);
+  }
+  if (snakePlotId && requestedPlotId && snakePlotId !== requestedPlotId) {
+    throw new Error(`plot_scope_mismatch: expected ${requestedPlotId}, got ${snakePlotId}`);
+  }
+  if (camelPlotId && requestedPlotId && camelPlotId !== requestedPlotId) {
+    throw new Error(`plot_scope_mismatch: expected ${requestedPlotId}, got ${camelPlotId}`);
+  }
 
   // Published crop cycle: what AgriBrain actually assessed.
   // Current workspace cropCycleId must never substitute for published identity.
@@ -364,7 +418,7 @@ export function canonicalPublicationToAssessment(cacheJson, plotId, options = {}
   const identity = {
     tenantId,
     farmId,
-    plotId: String(plotId || cacheJson.plot_id || cacheJson.plotId || ""),
+    plotId: requestedPlotId || snakePlotId || camelPlotId,
     cropCycleId,
     publicationId: String(cacheJson.publication_id || cacheJson.publicationId || ""),
     runId: String(cacheJson.publication_run_id || cacheJson.agribrain_run_id || cacheJson.run_id || cacheJson.runId || ""),

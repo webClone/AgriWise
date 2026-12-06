@@ -1631,6 +1631,12 @@ def test_v44b_cdse_process_band_downloader_dedup_binding_and_admission_compat(tm
 def test_v44_persisted_manifest_consumption_and_main_wiring(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """V43-P1-01: Adapter uses persisted manifest without bounded STAC call; _build_external_acquisition_adapter wires downloader."""
     from services.agribrain.app.main import _build_external_acquisition_adapter
+    from services.agribrain.layer05_asmae.history.archive_completeness import (
+        DEFAULT_CDSE_COLLECTIONS,
+        MANIFEST_KIND_FROZEN_BACKFILL,
+        compute_catalogue_request_identity,
+        extract_geojson_bbox,
+    )
     from services.agribrain.layer05_asmae.history.acquisition_queue import (
         CDSEProcessBandDownloader,
         PersistentAcquisitionQueue,
@@ -1641,6 +1647,7 @@ def test_v44_persisted_manifest_consumption_and_main_wiring(tmp_path: Path, monk
 
     plot_id = "old"
     gh = "gh_persisted_manifest"
+    poly = _test_polygon()
     store = _DummySceneStore(tmp_path / "real_scenes" / plot_id)
     obs_store = ContentAddressedObservationStore(
         tmp_path / "obs_store",
@@ -1649,10 +1656,26 @@ def test_v44_persisted_manifest_consumption_and_main_wiring(tmp_path: Path, monk
     )
     queue = PersistentAcquisitionQueue(tmp_path / "acquisition_queue.sqlite3")
     manifest_path = tmp_path / "manifests" / f"{plot_id}_cdse_2015_manifest.json"
+    req_id = compute_catalogue_request_identity(
+        provider="copernicus_cdse_stac",
+        collections=list(DEFAULT_CDSE_COLLECTIONS),
+        polygon_geojson=poly,
+        tenant_id="t_v44",
+        plot_id=plot_id,
+        geometry_hash=gh,
+    )
     manifest = {
+        "manifest_kind": MANIFEST_KIND_FROZEN_BACKFILL,
         "queried": True,
         "query_succeeded": True,
         "provider": "copernicus_cdse_stac",
+        "collections": list(DEFAULT_CDSE_COLLECTIONS),
+        "bbox": extract_geojson_bbox(poly),
+        "tenant_id": "t_v44",
+        "plot_id": plot_id,
+        "geometry_hash": gh,
+        "request_identity": req_id,
+        "discovered_at": datetime.now(timezone.utc).isoformat(),
         "start_date": "2015-06-23",
         "end_date": "2016-12-31",
         "truncated_by_max_pages": False,
@@ -1704,14 +1727,16 @@ def test_v44_persisted_manifest_consumption_and_main_wiring(tmp_path: Path, monk
     )
     adapter = SatelliteCatalogueAcquisitionAdapter(
         catalogue_client=CopernicusCDSECatalogueClient(http_post_fn=_fail_if_called_stac),
-        default_polygon_geojson=_test_polygon(),
+        default_polygon_geojson=poly,
         query_external_catalog=True,
         download_fn=downloader.download_item,
+        end_date="2016-12-31",
         default_refresh_weather=False,
         manifest_path=manifest_path,
         acquisition_queue=queue,
         observation_store=obs_store,
         max_downloads_per_cycle=2,
+        tenant_id="t_v44",
     )
 
     out = adapter.acquire_uncommitted_scenes(

@@ -110,6 +110,7 @@ class ASMAEEvidenceClassification:
     scientific_surface_allowed: bool = False
     prescription_driver_allowed: bool = False
     state_update_allowed: bool = False
+    test_override_metadata: Dict[str, Any] = field(default_factory=dict)
 
 
 def classify_asmae_evidence(
@@ -132,7 +133,8 @@ def classify_asmae_evidence(
       4. plot_level_observation_evidence: Local sensors/weather packets only
       5. unavailable: No data at all
     """
-    test_override = os.environ.get("ASMAE_TEST_OVERRIDE", "false").lower() == "true"
+    env_test_override = os.environ.get("ASMAE_TEST_OVERRIDE", "false").lower() == "true"
+    test_override = env_test_override
     
     # Count real Sentinel scenes that are validly loaded
     s2_real_count = 0
@@ -149,14 +151,14 @@ def classify_asmae_evidence(
         if isinstance(s_item, dict):
             s = s_item.get("runtime") or s_item
             reality = s_item.get("source_reality") or getattr(s, "source_reality", "unknown")
-            is_test = s_item.get("test_override", getattr(s, "test_override", False))
+            is_test = bool(s_item.get("test_override", getattr(s, "test_override", False)))
             is_prod_usable = bool(s_item.get("production_usable", getattr(s, "production_usable", False)))
             is_real_prov = bool(s_item.get("real_provider_product", getattr(s, "real_provider_product", False)))
             is_diag_only = bool(s_item.get("diagnostic_only", getattr(s, "diagnostic_only", False)))
         else:
             s = s_item
             reality = getattr(s, "source_reality", "unknown")
-            is_test = getattr(s, "test_override", False)
+            is_test = bool(getattr(s, "test_override", False))
             is_prod_usable = bool(getattr(s, "production_usable", False))
             is_real_prov = bool(getattr(s, "real_provider_product", False))
             is_diag_only = bool(getattr(s, "diagnostic_only", False))
@@ -194,11 +196,11 @@ def classify_asmae_evidence(
                 s2_real_count += 1
                 if is_test:
                     has_test_override = True
-                if getattr(s, "real_provider_product", False):
+                if is_real_prov and not is_test:
                     has_real_provider_product = True
-                if is_prod_usable:
+                if is_prod_usable and not is_test:
                     has_production_usable = True
-                if getattr(s, "diagnostic_only", False):
+                if is_diag_only or is_test:
                     has_diagnostic_only = True
             else:
                 if "B04" not in bands:
@@ -213,11 +215,11 @@ def classify_asmae_evidence(
                 s1_real_count += 1
                 if is_test:
                     has_test_override = True
-                if getattr(s, "real_provider_product", False):
+                if is_real_prov and not is_test:
                     has_real_provider_product = True
-                if is_prod_usable:
+                if is_prod_usable and not is_test:
                     has_production_usable = True
-                if getattr(s, "diagnostic_only", False):
+                if is_diag_only or is_test:
                     has_diagnostic_only = True
             else:
                 missing_bands.extend(["VV", "VH"])
@@ -283,13 +285,15 @@ def classify_asmae_evidence(
         s1_reason = layer0_source_packages.get("s1_telemetry_reason")
     telemetry_reason = s2_reason or s1_reason or None
  
+    any_test_override = env_test_override or has_test_override
+
     # Resolve State
     if (s2_real_count >= 1 or s1_real_count >= 1) and not is_pseudo:
-        if has_production_usable and not has_test_override and is_stack_valid:
+        if has_production_usable and not any_test_override and is_stack_valid:
             state = "full_scene_stack"
         else:
             state = "diagnostic_scene_stack"
-    elif is_stack_valid and not is_pseudo:
+    elif is_stack_valid and not is_pseudo and not any_test_override:
         state = "full_scene_stack"
     elif archive_ok and not is_pseudo:
         state = "archive_backed_asmae"
@@ -305,7 +309,7 @@ def classify_asmae_evidence(
     composite_fusion_allowed = False
     authority = "none"
 
-    has_certification_proof = any(_is_valid_proof(s) for s in scenes)
+    has_certification_proof = (not any_test_override) and any(_is_valid_proof(s) for s in scenes)
 
     if state == "full_scene_stack":
         real_asmae_evidence = True
@@ -396,7 +400,7 @@ def classify_asmae_evidence(
         blocked_outputs = ["ASMAE_VISUAL_FUSION_CANOPY", "ASMAE_1M_ADVISORY_MASK"]
         reason = telemetry_reason or "no_scene_and_no_composite_evidence"
  
-    res_test_override = False
+    res_test_override = any_test_override
     res_real_provider_product = False
     res_production_usable = False
     res_diagnostic_only = True
@@ -409,13 +413,20 @@ def classify_asmae_evidence(
     current_1m_approval_allowed_val = False
 
     if state == "full_scene_stack":
-        res_test_override = has_test_override
         res_real_provider_product = has_real_provider_product
-        if has_test_override:
+        if any_test_override:
             res_production_usable = False
             res_diagnostic_only = True
             res_real_provider_product = False
-            
+            authority = "diagnostic_test_override"
+            reason = "test_override_blocks_production_and_1m_authority"
+            allowed_outputs = [
+                out for out in allowed_outputs
+                if out not in ("ASMAE_1M_ADVISORY_MASK", "ASMAE_VISUAL_FUSION_CANOPY")
+            ]
+            blocked_outputs = sorted(
+                set(blocked_outputs) | {"ASMAE_1M_ADVISORY_MASK", "ASMAE_VISUAL_FUSION_CANOPY"}
+            )
             state_update_allowed = False
             visualization_allowed = True
             composite_advisory_allowed = True
@@ -437,10 +448,12 @@ def classify_asmae_evidence(
                 authority = "advisory_only"
                 reason = "1m_approval_unavailable_certification_proof_missing"
     elif state == "diagnostic_scene_stack":
-        res_test_override = has_test_override
-        res_real_provider_product = has_real_provider_product
+        res_real_provider_product = False if any_test_override else has_real_provider_product
         res_production_usable = False
         res_diagnostic_only = True
+        if any_test_override:
+            authority = "diagnostic_test_override"
+            reason = "diagnostic_spatial_assimilation_test_override"
         state_update_allowed = False
         visualization_allowed = True
         composite_advisory_allowed = True
@@ -448,7 +461,7 @@ def classify_asmae_evidence(
         prescription_driver_allowed = False
         current_1m_approval_allowed_val = False
     elif state == "archive_backed_asmae":
-        res_real_provider_product = has_real_provider_product
+        res_real_provider_product = False if any_test_override else has_real_provider_product
         res_production_usable = False
         res_diagnostic_only = True
         state_update_allowed = False
@@ -478,6 +491,13 @@ def classify_asmae_evidence(
         prescription_driver_allowed = False
         current_1m_approval_allowed_val = False
 
+    test_override_metadata = {
+        "test_override_active": any_test_override,
+        "env_test_override": env_test_override,
+        "scene_test_override": has_test_override,
+        "authoritative_promotion_blocked": any_test_override,
+    }
+
     return ASMAEEvidenceClassification(
         state=state,
         real_asmae_evidence=real_asmae_evidence,
@@ -504,5 +524,6 @@ def classify_asmae_evidence(
         composite_advisory_allowed=composite_advisory_allowed,
         scientific_surface_allowed=scientific_surface_allowed,
         prescription_driver_allowed=prescription_driver_allowed,
-        state_update_allowed=state_update_allowed
+        state_update_allowed=state_update_allowed,
+        test_override_metadata=test_override_metadata,
     )

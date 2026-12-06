@@ -294,9 +294,17 @@ def test_failure_lineage_is_secondary_and_never_raises(monkeypatch, status):
     monkeypatch.setattr(PlotWorldlineService, "commit_event", fail_commit)
     monkeypatch.setattr(CanonicalWorldlineService, "commit_event", fail_commit)
     outcome, event_id = background_jobs._commit_job_failure_event(
-        {"status": status, "reason": "PRIMARY_SCIENTIFIC_FAILURE"},
-        {"job_id": "a" * 24, "plot_id": "plot-a", "run_id": "run-a"},
-        {"context": {}},
+        {"status": status, "reason": "PRIMARY_SCIENTIFIC_FAILURE", "as_of": "2026-07-27T00:00:00Z"},
+        {
+            "job_id": "a" * 24,
+            "tenant_id": "tenant-a",
+            "farm_id": "farm-a",
+            "plot_id": "plot-a",
+            "geometry_hash": "geom-a",
+            "worldline_namespace": "farm-a",
+            "run_id": "run-a",
+        },
+        {"context": {"as_of": "2026-07-27T00:00:00Z"}},
     )
     assert outcome == "lineage_commit_failed"
     assert event_id is None

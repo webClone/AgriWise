@@ -97,7 +97,7 @@ STATE_BOUNDS = {
     "lai":                     (0.0, 8.0),
     "chlorophyll":             (0.0, 80.0),   # μg/cm²
     "canopy_water":            (0.0, 1.0),
-    "root_zone_water":         (0.0, 1.0),    # volumetric fraction
+    "root_zone_water":         (0.0, 0.65),   # volumetric fraction (soil porosity <= 0.65)
     "surface_wetness_event":   (0.0, 1.0),
     "structure":               (0.0, 1.0),
     "bare_soil_fraction":      (0.0, 1.0),

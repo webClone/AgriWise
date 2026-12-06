@@ -43,6 +43,27 @@ class EventRetrovalidationResult:
         }
 
 
+def extract_vv_db_scalar(bands: Optional[Dict[str, Any]]) -> Optional[float]:
+    """Extract scalar Sentinel-1 VV backscatter in dB, preferring raw 'VV' over normalized [0, 1] 'vv'."""
+    if not isinstance(bands, dict):
+        return None
+    raw_vv = bands.get("VV")
+    if raw_vv is not None:
+        val = EventRetrovalidator._extract_scalar(raw_vv)
+        if val is None:
+            return None
+        return float(10.0 * np.log10(val)) if val > 0.0 else float(val)
+    raw_vv_db = bands.get("vv_db")
+    if raw_vv_db is not None:
+        return EventRetrovalidator._extract_scalar(raw_vv_db)
+    norm_vv = bands.get("vv")
+    if norm_vv is not None:
+        val = EventRetrovalidator._extract_scalar(norm_vv)
+        if val is not None and val < 0.0:
+            return float(val)
+    return None
+
+
 class EventRetrovalidator:
     def __init__(self, error_threshold_rmse: float = 0.08, min_r2_threshold: float = 0.50):
         self.error_threshold_rmse = error_threshold_rmse
@@ -166,7 +187,7 @@ class EventRetrovalidator:
             elif sensor in ("S1", "SENTINEL1"):
                 model_fn = get_observation_model("vv")
                 pred_val, _, _ = model_fn(state_vals)
-                obs_val = self._extract_scalar(val_runtime.bands.get("vv"))
+                obs_val = extract_vv_db_scalar(val_runtime.bands)
 
                 if obs_val is not None:
                     y_true.append(float(obs_val))

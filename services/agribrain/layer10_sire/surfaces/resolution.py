@@ -60,6 +60,34 @@ RESOLUTION_CLASS_LEGEND = {
 CANDIDATE_MASK_CONTRACT_VERSION = "asmae_candidate_mask_v1"
 
 
+def _cell_center_project_indices(source_size: int, target_size: int) -> np.ndarray:
+    """Project target cell centers onto source grid indices."""
+    return np.clip(
+        np.floor((np.arange(target_size) + 0.5) * source_size / target_size).astype(int),
+        0,
+        source_size - 1,
+    )
+
+
+def _resize_boolean_mask(
+    base_mask: np.ndarray,
+    target_height: int,
+    target_width: int,
+) -> np.ndarray:
+    """Project a base-grid mask onto a surface grid by cell-center ownership."""
+    source_mask = np.asarray(base_mask, dtype=bool)
+    if source_mask.ndim != 2 or not source_mask.size:
+        raise ValueError("source mask must be a non-empty two-dimensional array")
+    if target_height <= 0 or target_width <= 0:
+        raise ValueError("target mask dimensions must be positive")
+    source_height, source_width = source_mask.shape
+    if (target_height, target_width) == (source_height, source_width):
+        return source_mask
+    rows = _cell_center_project_indices(source_height, target_height)
+    columns = _cell_center_project_indices(source_width, target_width)
+    return source_mask[np.ix_(rows, columns)]
+
+
 def _value_from_object(obj: Any, key: str, default: Any = None) -> Any:
     if obj is None:
         return default
@@ -509,9 +537,7 @@ def generate_resolution_surfaces(
 
     if observed_mask is not None:
         if observed_mask.shape != (H, W):
-            row_idx = np.linspace(0, observed_mask.shape[0] - 1, H).astype(int)
-            col_idx = np.linspace(0, observed_mask.shape[1] - 1, W).astype(int)
-            observed_mask = observed_mask[np.ix_(row_idx, col_idx)]
+            observed_mask = _resize_boolean_mask(observed_mask, H, W)
         
         permissive_observed_mask = observed_mask.copy()
         
@@ -953,10 +979,10 @@ def _build_from_best_val_res_map(best_map: Any, H: int, W: int) -> list:
         else:
             arr = arr[:H * W].reshape(H, W) if total >= H * W else np.full((H, W), 10.0)
 
-    # Handle shape mismatch with nearest-neighbor resize
+    # Handle shape mismatch with nearest-neighbor cell-center projection
     if arr.shape[0] != H or arr.shape[1] != W:
-        row_idx = np.linspace(0, arr.shape[0] - 1, H).astype(int)
-        col_idx = np.linspace(0, arr.shape[1] - 1, W).astype(int)
+        row_idx = _cell_center_project_indices(arr.shape[0], H)
+        col_idx = _cell_center_project_indices(arr.shape[1], W)
         arr = arr[np.ix_(row_idx, col_idx)]
 
     return arr.tolist()

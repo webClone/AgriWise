@@ -2062,15 +2062,65 @@ export function Layer10Provider({
 
   // 4. ASMAE evidence state (needed by resolver)
   const asmae_evidence_state = useMemo(() => {
-    const rawState = data?.asmae_evidence_state ?? null;
+    const rawState =
+      data?.asmae_evidence_state ??
+      data?.source_policy_display_state?.asmaeEvidenceState ??
+      null;
     if (rawState && rawState.test_override === true && !isTestFixtureActive) {
+      const demoteNested = (obj: Record<string, any>): Record<string, any> => {
+        const out: Record<string, any> = { ...obj };
+        for (const key of Object.keys(out)) {
+          const val = out[key];
+          if (val && typeof val === "object" && !Array.isArray(val)) {
+            out[key] = demoteNested(val);
+          }
+        }
+        if ("state" in out) out.state = "unavailable";
+        if ("state_availability" in out) out.state_availability = "UNAVAILABLE";
+        if ("authority_level" in out) out.authority_level = "DIAGNOSTIC_ONLY";
+        if ("posterior_available" in out) out.posterior_available = false;
+        if ("state_update_allowed" in out) out.state_update_allowed = false;
+        if ("prescription_driver_allowed" in out) out.prescription_driver_allowed = false;
+        if ("scientific_surface_allowed" in out) out.scientific_surface_allowed = false;
+        if ("visualization_allowed" in out) out.visualization_allowed = false;
+        if ("composite_advisory_allowed" in out) out.composite_advisory_allowed = false;
+        if ("composite_fusion_allowed" in out) out.composite_fusion_allowed = false;
+        if ("experimental_visual_allowed" in out) out.experimental_visual_allowed = false;
+        if ("asmae_advisory_evidence" in out) out.asmae_advisory_evidence = false;
+        if ("real_asmae_evidence" in out) out.real_asmae_evidence = false;
+        if ("realAsmaeEvidence" in out) out.realAsmaeEvidence = false;
+        if ("spatial_posterior_available" in out) out.spatial_posterior_available = false;
+        if ("spatialPosteriorAvailable" in out) out.spatialPosteriorAvailable = false;
+        if ("visual_fusion_allowed" in out) out.visual_fusion_allowed = false;
+        if ("current_1m_approval_allowed" in out) out.current_1m_approval_allowed = false;
+        if ("diagnostic_only" in out) out.diagnostic_only = true;
+        if ("production_usable" in out) out.production_usable = false;
+        if ("reason" in out) out.reason = "test_override_blocked_in_production";
+        return out;
+      };
       return {
-        ...rawState,
+        ...demoteNested(rawState),
         state: "unavailable",
+        state_availability: "UNAVAILABLE",
+        authority_level: "DIAGNOSTIC_ONLY",
+        posterior_available: false,
+        state_update_allowed: false,
+        prescription_driver_allowed: false,
+        scientific_surface_allowed: false,
+        visualization_allowed: false,
+        composite_advisory_allowed: false,
+        composite_fusion_allowed: false,
+        experimental_visual_allowed: false,
+        asmae_advisory_evidence: false,
         real_asmae_evidence: false,
+        realAsmaeEvidence: false,
+        spatial_posterior_available: false,
+        spatialPosteriorAvailable: false,
         visual_fusion_allowed: false,
         current_1m_approval_allowed: false,
-        reason: "test_override_blocked_in_production"
+        diagnostic_only: true,
+        production_usable: false,
+        reason: "test_override_blocked_in_production",
       };
     }
     return rawState;

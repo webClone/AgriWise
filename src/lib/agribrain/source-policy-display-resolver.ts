@@ -314,7 +314,9 @@ export function getPriorityList(
   normalizedMode: string,
   requestedPolicy: string,
   realAsmae: boolean,
-  showExperimental1m: boolean
+  showExperimental1m: boolean,
+  compositeAllowed: boolean = true,
+  visualFusionAllowed: boolean = realAsmae,
 ): string[] {
   // Lock 3: If satellite policy is active, never allow experimental or ASMAE bases.
   const isSatellite = requestedPolicy === "satellite";
@@ -331,11 +333,16 @@ export function getPriorityList(
     } else if (isExpPolicy) {
       return ["NDVI_CLEAN_EXPERIMENTAL_FINE_DETAIL", "NDVI_CLEAN"];
     } else if (isAsmaeDiag) {
-      return ["CANOPY_ASMAE_VIGOR", "ASMAE_VISUAL_FUSION_CANOPY", "COMPOSITE_ADVISORY_CANOPY", "NDVI_CLEAN"];
+      return [
+        ...(realAsmae ? ["CANOPY_ASMAE_VIGOR"] : []),
+        ...(visualFusionAllowed ? ["ASMAE_VISUAL_FUSION_CANOPY"] : []),
+        ...(compositeAllowed ? ["COMPOSITE_ADVISORY_CANOPY"] : []),
+        "NDVI_CLEAN",
+      ];
     } else if (isHybrid) {
       return [
-        "ASMAE_VISUAL_FUSION_CANOPY",
-        "COMPOSITE_ADVISORY_CANOPY",
+        ...(visualFusionAllowed ? ["ASMAE_VISUAL_FUSION_CANOPY"] : []),
+        ...(compositeAllowed ? ["COMPOSITE_ADVISORY_CANOPY"] : []),
         "NDVI_CLEAN_EXPERIMENTAL_FINE_DETAIL",
         "NDVI_CLEAN"
       ];
@@ -349,7 +356,7 @@ export function getPriorityList(
       if (realAsmae) {
         list.push("WATER_ASMAE_CANOPY_WATER", "WATER_ASMAE_ROOT_ZONE_WATER");
       }
-      list.push("COMPOSITE_WATER_SUPPORT");
+      if (compositeAllowed) list.push("COMPOSITE_WATER_SUPPORT");
     }
     if (allowExp) {
       list.push("WATER_STRESS_PROB_EXPERIMENTAL_FINE_DETAIL");
@@ -360,7 +367,7 @@ export function getPriorityList(
       if (realAsmae) {
         list.push("NUTRIENT_ASMAE_CHLOROPHYLL_PROXY");
       }
-      list.push("COMPOSITE_NUTRIENT_SUPPORT");
+      if (compositeAllowed) list.push("COMPOSITE_NUTRIENT_SUPPORT");
     }
     if (allowExp) {
       list.push("NUTRIENT_STRESS_PROB_EXPERIMENTAL_FINE_DETAIL");
@@ -371,7 +378,7 @@ export function getPriorityList(
       if (realAsmae) {
         list.push("SALINITY_ASMAE_STRESS");
       }
-      list.push("COMPOSITE_SALINITY_STRESS");
+      if (compositeAllowed) list.push("COMPOSITE_SALINITY_STRESS");
     }
     if (allowExp) {
       list.push("SALINITY_STRESS_EXPERIMENTAL_FINE_DETAIL");
@@ -382,7 +389,7 @@ export function getPriorityList(
       if (realAsmae) {
         list.push("RISK_ASMAE_DIAGNOSTIC");
       }
-      list.push("COMPOSITE_RISK_DIAGNOSTIC");
+      if (compositeAllowed) list.push("COMPOSITE_RISK_DIAGNOSTIC");
     }
     if (allowExp) {
       list.push("COMPOSITE_RISK_EXPERIMENTAL_FINE_DETAIL");
@@ -400,7 +407,7 @@ export function getPriorityList(
           "ASMAE_VIGOR"
         );
       }
-      list.push("COMPOSITE_VEG_ATTENTION");
+      if (compositeAllowed) list.push("COMPOSITE_VEG_ATTENTION");
     }
     if (allowExp) {
       list.push("NDVI_DEVIATION_EXPERIMENTAL_FINE_DETAIL");
@@ -411,7 +418,7 @@ export function getPriorityList(
       if (realAsmae) {
         list.push("ASMAE_POSTERIOR_CONCENTRATION");
       }
-      list.push("COMPOSITE_CONFIDENCE");
+      if (compositeAllowed) list.push("COMPOSITE_CONFIDENCE");
     }
     if (allowExp) {
       list.push("DATA_RELIABILITY_EXPERIMENTAL_FINE_DETAIL");
@@ -422,7 +429,7 @@ export function getPriorityList(
       if (realAsmae) {
         list.push("RESOLUTION_ASMAE_EFFECTIVE");
       }
-      list.push("COMPOSITE_EFFECTIVE_RESOLUTION");
+      if (compositeAllowed) list.push("COMPOSITE_EFFECTIVE_RESOLUTION");
     }
     if (allowExp) {
       list.push("RESOLUTION_COVERAGE_EXPERIMENTAL_FINE_DETAIL");
@@ -440,7 +447,7 @@ function hasAsmaeSupportForMode(
   requestedPolicy?: string,
 ): boolean {
   if (!spatialPosteriorAvailable) return false;
-  if (requestedPolicy === "asmae_diagnostic") return true;
+  // explicit evidence/authority checks required (no policy-name short-circuit)
   const ledger = proof?.state_support_ledger || {};
   const supported = (state: string) =>
     Number(ledger?.[state]?.accepted_update_count || 0) > 0;
@@ -456,7 +463,15 @@ function hasAsmaeSupportForMode(
     return proof?.authority_proof?.field_approval_allowed === true
       && !proof?.resolution_proof?.missing_local_maps?.length;
   }
-  if (mode === "uncertainty") return true;
+  if (mode === "uncertainty") {
+    return proof?.bma_proof?.production_bma_valid === true
+      || supported("vigor")
+      || supported("canopy_water")
+      || supported("root_zone_water")
+      || supported("chlorophyll")
+      || supported("salinity_stress")
+      || supported("stress_memory");
+  }
   if (mode === "veg_attention") {
     return supported("vigor") || supported("stress_memory");
   }
@@ -492,18 +507,117 @@ export function resolveSourcePolicyDisplay(input: SourcePolicyDisplayResolverInp
   const normalized = normalizeMode(activeMode);
 
   // Multidimensional ASMAE state evaluation
-  const spatialPosteriorAvailable =
-    asmaeEvidenceState?.spatial_posterior_available === true ||
-    asmaeEvidenceState?.spatialPosteriorAvailable === true ||
+  const hasExplicitTestOverrideBlock =
+    asmaeEvidenceState?.reason === "test_override_blocked_in_production" ||
+    (asmaeEvidenceState?.test_override === true &&
+      asmaeEvidenceState?.real_asmae_evidence !== true &&
+      asmaeEvidenceState?.realAsmaeEvidence !== true);
+  const hasRealAsmaeFlag =
     asmaeEvidenceState?.real_asmae_evidence === true ||
-    asmaeEvidenceState?.realAsmaeEvidence === true ||
-    surfaces.some(s => s?.provenance?.real_asmae_evidence === true || s?.provenance?.realAsmaeEvidence === true || s?.provenance?.spatial_posterior_available === true);
+    asmaeEvidenceState?.realAsmaeEvidence === true;
+  const explicitlyNoRealAsmae =
+    asmaeEvidenceState?.real_asmae_evidence === false ||
+    asmaeEvidenceState?.realAsmaeEvidence === false;
+  const explicitlyNoSpatialPosterior =
+    asmaeEvidenceState?.spatial_posterior_available === false ||
+    asmaeEvidenceState?.spatialPosteriorAvailable === false;
+  const spatialPosteriorFlag =
+    asmaeEvidenceState?.spatial_posterior_available === true ||
+    asmaeEvidenceState?.spatialPosteriorAvailable === true;
+
+  const explicitlyDenied =
+    asmaeEvidenceState?.state === "unavailable" ||
+    hasExplicitTestOverrideBlock ||
+    asmaeEvidenceState?.visualization_allowed === false ||
+    asmaeEvidenceState?.visualizationAllowed === false;
+
+  const compositeAllowed =
+    !explicitlyDenied &&
+    (asmaeEvidenceState?.composite_advisory_allowed === true ||
+      (!explicitlyNoRealAsmae &&
+        !explicitlyNoSpatialPosterior &&
+        asmaeEvidenceState?.composite_advisory_allowed !== false));
+
+  const hasEvidenceStateObj =
+    asmaeEvidenceState != null &&
+    typeof asmaeEvidenceState === "object" &&
+    !Array.isArray(asmaeEvidenceState);
+
+  // Authoritative real ASMAE evidence must never be satisfied by spatial_posterior_available alone
+  // or by unverified surface.provenance when asmaeEvidenceState is missing.
+  const hasRealAsmaeEvidence =
+    hasEvidenceStateObj &&
+    !explicitlyDenied &&
+    !explicitlyNoRealAsmae &&
+    !explicitlyNoSpatialPosterior &&
+    hasRealAsmaeFlag;
+
+  const hasSpatialPosterior =
+    hasEvidenceStateObj &&
+    !explicitlyDenied &&
+    !explicitlyNoSpatialPosterior &&
+    (spatialPosteriorFlag || hasRealAsmaeFlag);
+
+  const spatialPosteriorAvailable = hasRealAsmaeEvidence && hasSpatialPosterior;
 
   const realAsmae = hasAsmaeSupportForMode(
-    normalized, spatialPosteriorAvailable, input.asmae_proof, requestedPolicy,
+    normalized, spatialPosteriorAvailable, input.asmae_proof,
   );
 
-  const priorities = getPriorityList(normalized, requestedPolicy, realAsmae, showExperimental1m);
+  const explicitVisualFusionFlag =
+    asmaeEvidenceState?.visual_fusion_allowed === true ||
+    asmaeEvidenceState?.visualFusionAllowed === true;
+  const explicitVisualFusionDenied =
+    asmaeEvidenceState?.visual_fusion_allowed === false ||
+    asmaeEvidenceState?.visualFusionAllowed === false;
+  const isDiagnosticOnlyEvidence =
+    asmaeEvidenceState?.diagnostic_only === true ||
+    asmaeEvidenceState?.diagnosticOnly === true;
+  const diagnosticGateValid =
+    (isDiagnosticOnlyEvidence ||
+      asmaeEvidenceState?.diagnostic_proxy_allowed === true ||
+      asmaeEvidenceState?.diagnosticProxyAllowed === true) &&
+    asmaeEvidenceState?.production_usable !== true &&
+    asmaeEvidenceState?.state_update_allowed !== true &&
+    asmaeEvidenceState?.prescription_driver_allowed !== true;
+  const computeVisualFusionFlags = (modeRealAsmae: boolean) => {
+    const modeDiagnosticVisualFusionProxyAllowed =
+      !explicitlyDenied &&
+      hasSpatialPosterior &&
+      !modeRealAsmae &&
+      explicitVisualFusionFlag &&
+      diagnosticGateValid;
+    return {
+      diagnosticVisualFusionProxyAllowed: modeDiagnosticVisualFusionProxyAllowed,
+      visualFusionAllowed:
+        (modeRealAsmae && !explicitVisualFusionDenied) ||
+        modeDiagnosticVisualFusionProxyAllowed,
+    };
+  };
+  const { visualFusionAllowed } = computeVisualFusionFlags(realAsmae);
+
+  const isDiagnosticVisualFusionSurface = (
+    surfaceType: string | null | undefined,
+    modeRealAsmae: boolean,
+    surface?: any,
+  ): boolean => {
+    const normalizedType = String(surfaceType || "").toUpperCase();
+    return normalizedType.startsWith("ASMAE_VISUAL_FUSION") && (
+      !hasRealAsmaeEvidence ||
+      !modeRealAsmae ||
+      isDiagnosticOnlyEvidence ||
+      surface?.provenance?.diagnostic_only === true
+    );
+  };
+
+  const priorities = getPriorityList(
+    normalized,
+    requestedPolicy,
+    realAsmae,
+    showExperimental1m,
+    compositeAllowed,
+    visualFusionAllowed,
+  );
 
   const activeResolution = resolveAuthorizedSurfaceForMode({
     surfaces,
@@ -525,8 +639,11 @@ export function resolveSourcePolicyDisplay(input: SourcePolicyDisplayResolverInp
     renderKind = activeAuth?.renderKind || "none";
     const gc = activeSurface.grounding_class || "UNIFORM";
     const stype = String(activeSurfaceType || "").toUpperCase();
+    const isDiagVisualFusionProxy = isDiagnosticVisualFusionSurface(stype, realAsmae, activeSurface);
     if (gc === "RASTER_GROUNDED" || gc === "PARTIAL_RASTER_GROUNDED" || gc === "MODEL_ASSISTED_RASTER") {
-      displayLevel = (isAsmaeSurfaceType(stype) || isCompositeAdvisorySurface(stype))
+      displayLevel = isDiagVisualFusionProxy
+        ? "proxy"
+        : (isAsmaeSurfaceType(stype) || isCompositeAdvisorySurface(stype))
         ? "asmae_diagnostic"
         : "raster";
     } else if (gc === "PROXY_SPATIAL") {
@@ -542,6 +659,7 @@ export function resolveSourcePolicyDisplay(input: SourcePolicyDisplayResolverInp
   }
 
   const stype = String(activeSurfaceType || blockedCandidateSurfaceType || "").toUpperCase();
+  const isDiagnosticVisualFusionProxy = isDiagnosticVisualFusionSurface(stype, realAsmae, activeSurface);
   const isCompositeSurface = isCompositeAdvisorySurface(stype);
   const compositeEpistemicClass = String(
     activeSurface?.provenance?.epistemic_class || ""
@@ -575,6 +693,8 @@ export function resolveSourcePolicyDisplay(input: SourcePolicyDisplayResolverInp
     activeAuthorityLabel = "Composite scouting raster";
   } else if (isExperimentalSurfaceType(stype)) {
     activeAuthorityLabel = "Experimental fine-detail model";
+  } else if (isDiagnosticVisualFusionProxy) {
+    activeAuthorityLabel = "ASMAE diagnostic visual fusion proxy";
   } else if (isAsmaeSurfaceType(stype)) {
     activeAuthorityLabel = "ASMAE state posterior";
   } else {
@@ -631,6 +751,8 @@ export function resolveSourcePolicyDisplay(input: SourcePolicyDisplayResolverInp
     } else {
       groundingDetail = "";
     }
+  } else if (isDiagnosticVisualFusionProxy) {
+    groundingDetail = "(Diagnostic Proxy)";
   } else if (shouldShowPlotLevel) {
     groundingDetail = "(Plot-Level)";
   } else if (isCompositeSurface) {
@@ -686,13 +808,18 @@ export function resolveSourcePolicyDisplay(input: SourcePolicyDisplayResolverInp
   const standardModes = ["canopy", "water", "nutrients", "salinity", "risk", "veg_attention", "uncertainty", "resolution_coverage"];
   for (const m of standardModes) {
     const normMode = normalizeMode(m);
+    const modeRealAsmae = hasAsmaeSupportForMode(
+      normMode, spatialPosteriorAvailable, input.asmae_proof,
+    );
+    const { visualFusionAllowed: modeVisualFusionAllowed } =
+      computeVisualFusionFlags(modeRealAsmae);
     const modePriorities = getPriorityList(
       normMode,
       requestedPolicy,
-      hasAsmaeSupportForMode(
-        normMode, spatialPosteriorAvailable, input.asmae_proof,
-      ),
+      modeRealAsmae,
       showExperimental1m,
+      compositeAllowed,
+      modeVisualFusionAllowed,
     );
     const modeResolution = resolveAuthorizedSurfaceForMode({
       surfaces,
@@ -706,6 +833,7 @@ export function resolveSourcePolicyDisplay(input: SourcePolicyDisplayResolverInp
     
     if (foundSurf && authObj) {
       const st = foundSurf.semantic_type || foundSurf.type;
+      const isModeDiagVisualFusionProxy = isDiagnosticVisualFusionSurface(st, modeRealAsmae, foundSurf);
       const experimentalSurfaceMaterialized = !isExperimentalSurfaceType(st)
         || hasRenderedExperimentalOverlay(input.experimentalMaterialization, st, normMode);
       if (authObj.authorized && authObj.renderKind === "full_raster" && experimentalSurfaceMaterialized) {
@@ -714,7 +842,9 @@ export function resolveSourcePolicyDisplay(input: SourcePolicyDisplayResolverInp
           status: "available_raster",
           levelLabel: isCompositeAdvisorySurface(st)
             ? "composite scouting diagnostic available"
-            : isAsmaeSurfaceType(st) ? "ASMAE diagnostic available" : "raster"
+            : isModeDiagVisualFusionProxy
+              ? "diagnostic visual fusion proxy"
+              : isAsmaeSurfaceType(st) ? "ASMAE diagnostic available" : "raster"
         };
       } else if (
         authObj.authorized

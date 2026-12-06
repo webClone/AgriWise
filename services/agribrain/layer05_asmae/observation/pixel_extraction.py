@@ -34,8 +34,9 @@ def _canonical_band_mapping(scene: Any) -> Dict[str, Any]:
             logger.warning('Circular input band %s rejected from ASMAE pipeline', key)
             continue
         mapping[key] = value
-        mapping.setdefault(upper, value)
-        mapping.setdefault(key.lower(), value)
+        if upper not in ('VV', 'VH'):
+            mapping.setdefault(upper, value)
+            mapping.setdefault(key.lower(), value)
     return mapping
 
 

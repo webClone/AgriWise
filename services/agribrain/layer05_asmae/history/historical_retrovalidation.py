@@ -122,9 +122,20 @@ class HistoricalRetrovalidator:
                 "status": "insufficient_observations",
                 "summary": {"n_evaluated_points": 0},
                 "baselines": {},
-                "bma": {"weights": {}, "archive_bma_status": "diagnostic", "can_promote_to_production": False},
+                "expert_mode": "causal_channel_emulator",
+                "bma": {
+                    "weights": {},
+                    "archive_bma_status": "diagnostic",
+                    "can_promote_to_production": False,
+                    "expert_mode": "causal_channel_emulator",
+                },
                 "seasonal_scorecard": [],
-                "multi_horizon": {"status": "insufficient_observations", "by_horizon": {}, "heldout_years": []},
+                "multi_horizon": {
+                    "status": "insufficient_observations",
+                    "by_horizon": {},
+                    "heldout_years": [],
+                    "spatial_aggregation_mode": "not_evaluated",
+                },
                 "qualification": {"passed": False, "block_reasons": ["insufficient_observations"]},
             }
 
@@ -132,11 +143,13 @@ class HistoricalRetrovalidator:
         channel_history: Dict[str, List[Tuple[datetime, float]]] = {}
         channel_bias_ema: Dict[str, float] = {}
         channel_bias_count: Dict[str, int] = {}
+        # Distinctly namespaced causal channel-level emulators (never masquerade as
+        # state-space production bma/physics_experts.py experts).
         expert_names = (
-            "optical_physiology",
-            "sar_structure",
-            "water_balance",
-            "phenology_memory",
+            "causal_channel_emulator_optical_physiology",
+            "causal_channel_emulator_sar_structure",
+            "causal_channel_emulator_water_balance",
+            "causal_channel_emulator_phenology_memory",
             "asmae_causal_calibrated",
         )
 
@@ -180,7 +193,8 @@ class HistoricalRetrovalidator:
                     lo_b, hi_b = (-1.0, 1.0) if p_rec.get("sensor") == "S2" else (0.0, 1.0)
                     y_trend = float(max(lo_b, min(hi_b, raw_extrap)))
 
-                # 4. Physics Expert Predictions (strictly pre-update from propagated state / weather / climatology)
+                # 4. Causal Channel-Level Emulator Predictions (strictly pre-update;
+                # explicitly namespaced distinct from production bma/physics_experts.py)
                 rzw = float(prior_state.get("root_zone_water", 0.25))
                 vigor = float(prior_state.get("vigor", 0.5))
                 w_today = daily_weather.get(dt.strftime("%Y-%m-%d")) or {}
@@ -191,13 +205,21 @@ class HistoricalRetrovalidator:
                 y_raw_plus_ema = float(max(lo_b, min(hi_b, y_asmae_raw + bias_offset)))
 
                 expert_preds: Dict[str, float] = {
-                    "optical_physiology": y_asmae_cal if p_rec.get("sensor") == "S2" else 0.5 * y_asmae_cal + 0.5 * max(0.0, min(1.0, 0.35 + 0.4 * vigor)),
-                    "sar_structure": y_asmae_cal if p_rec.get("sensor") == "S1" else 0.7 * y_asmae_cal + 0.3 * (y_pers if y_pers is not None else y_asmae_cal),
-                    "water_balance": max(
+                    "causal_channel_emulator_optical_physiology": (
+                        y_asmae_cal
+                        if p_rec.get("sensor") == "S2"
+                        else 0.5 * y_asmae_cal + 0.5 * max(0.0, min(1.0, 0.35 + 0.4 * vigor))
+                    ),
+                    "causal_channel_emulator_sar_structure": (
+                        y_asmae_cal
+                        if p_rec.get("sensor") == "S1"
+                        else 0.7 * y_asmae_cal + 0.3 * (y_pers if y_pers is not None else y_asmae_cal)
+                    ),
+                    "causal_channel_emulator_water_balance": max(
                         lo_b,
                         min(hi_b, 0.8 * y_asmae_cal + 0.2 * max(0.0, min(1.0, rzw + (0.05 if w_rain > 3.0 else -0.02)))),
                     ),
-                    "phenology_memory": (
+                    "causal_channel_emulator_phenology_memory": (
                         0.55 * y_clim + 0.45 * y_asmae_cal if y_clim is not None
                         else (0.55 * (y_pers if y_pers is not None else y_asmae_cal) + 0.45 * y_asmae_cal)
                     ),
@@ -242,6 +264,7 @@ class HistoricalRetrovalidator:
                         "pit": _norm_cdf(z_cal),
                         "crps": _gaussian_crps(y_obs, y_asmae_cal, sigma_cal),
                         "crps_raw": _gaussian_crps(y_obs, y_asmae_raw, sigma_raw),
+                        "expert_mode": "causal_channel_emulator",
                         "expert_preds": expert_preds,
                         "rzw": round(rzw, 6),
                         "vigor": round(vigor, 6),
@@ -265,9 +288,20 @@ class HistoricalRetrovalidator:
                 "status": "insufficient_out_of_sample_pairs",
                 "summary": {"n_evaluated_points": 0},
                 "baselines": {},
-                "bma": {"weights": {}, "archive_bma_status": "diagnostic", "can_promote_to_production": False},
+                "expert_mode": "causal_channel_emulator",
+                "bma": {
+                    "weights": {},
+                    "archive_bma_status": "diagnostic",
+                    "can_promote_to_production": False,
+                    "expert_mode": "causal_channel_emulator",
+                },
                 "seasonal_scorecard": [],
-                "multi_horizon": {"status": "insufficient_out_of_sample_pairs", "by_horizon": {}, "heldout_years": []},
+                "multi_horizon": {
+                    "status": "insufficient_out_of_sample_pairs",
+                    "by_horizon": {},
+                    "heldout_years": [],
+                    "spatial_aggregation_mode": "not_evaluated",
+                },
                 "qualification": {"passed": False, "block_reasons": ["insufficient_out_of_sample_pairs"]},
             }
 
@@ -284,6 +318,7 @@ class HistoricalRetrovalidator:
             for exp in expert_names
         }
         bma_summary = self.expert_scorer.compute_bma_weights(expert_rmses, temperature=self.bma_temperature)
+        bma_summary["expert_mode"] = "causal_channel_emulator"
         bma_summary["expert_rmses"] = expert_rmses
         bma_summary["bma_consensus_rmse"] = summary.get("bma_rmse")
 
@@ -324,7 +359,12 @@ class HistoricalRetrovalidator:
                 all_years=sorted(by_year.keys()),
             )
             if evaluate_multi_horizon
-            else {"status": "skipped_for_fast_causal_slice", "by_horizon": {}, "heldout_years": []}
+            else {
+                "status": "skipped_for_fast_causal_slice",
+                "by_horizon": {},
+                "heldout_years": [],
+                "spatial_aggregation_mode": "not_evaluated",
+            }
         )
 
         # Strict Epistemic Qualification Gate (P1-B): NEVER promote ARCHIVE_POSTERIOR_VALIDATED on negative
@@ -437,6 +477,7 @@ class HistoricalRetrovalidator:
             "raw_uncalibrated_summary": raw_uncalibrated_summary,
             "baselines": baselines,
             "by_channel": by_channel,
+            "expert_mode": "causal_channel_emulator",
             "bma": bma_summary,
             "seasonal_scorecard": seasonal_scorecard,
             "multi_horizon": multi_horizon,
@@ -458,7 +499,12 @@ class HistoricalRetrovalidator:
     ) -> Dict[str, Any]:
         """Predeclared prospective evaluation across untouched held-out seasons & lead horizons."""
         if not all_years or len(sorted_traj) < 6:
-            return {"status": "insufficient_history", "by_horizon": {}, "heldout_years": []}
+            return {
+                "status": "insufficient_history",
+                "by_horizon": {},
+                "heldout_years": [],
+                "spatial_aggregation_mode": "not_evaluated",
+            }
 
         # Predeclare last <= 3 years (at least 1, keeping >= 1 burn-in year when multi-year) as untouched held-out seasons
         if len(all_years) >= 5:
@@ -514,11 +560,15 @@ class HistoricalRetrovalidator:
         hindcast_bin_rows: Dict[str, List[Dict[str, Any]]] = {b[0]: [] for b in bins}
         diag_archive_bin_rows: Dict[str, List[Dict[str, Any]]] = {b[0]: [] for b in bins}
         as_issued_rebuilt_count = 0
+        rollout_modes_used: List[str] = []
+        rollout_node_counts: List[int] = []
 
         for idx in issue_indices:
             t_issue, step_i = parsed_steps[idx]
             issued_obs_points = all_obs_points
             using_strict_issued = False
+            post_m_by_zone: Dict[str, Any] = {}
+            post_s_by_zone: Dict[str, Any] = {}
             if use_as_issued_k:
                 issued_state = as_issued_query_fn(t_issue)
                 if isinstance(issued_state, dict) and issued_state.get("available"):
@@ -526,6 +576,18 @@ class HistoricalRetrovalidator:
                     as_issued_rebuilt_count += 1
                     post_m = issued_state.get("state_means") or {}
                     post_s = issued_state.get("state_stds") or {}
+                    post_m_by_zone = (
+                        issued_state.get("post_m_by_zone")
+                        or issued_state.get("state_means_by_zone")
+                        or issued_state.get("posterior_state_means_by_zone")
+                        or {}
+                    )
+                    post_s_by_zone = (
+                        issued_state.get("post_s_by_zone")
+                        or issued_state.get("state_stds_by_zone")
+                        or issued_state.get("posterior_state_stds_by_zone")
+                        or {}
+                    )
                     cal_snap = issued_state.get("channel_calibration") or {}
                     step_priors = issued_state.get("cross_layer_pre_priors") or {}
                     issued_obs_points = [
@@ -538,15 +600,39 @@ class HistoricalRetrovalidator:
                     # Worldline was batch-backfilled AFTER t_issue: run strictly quarantined diagnostic reference ONLY!
                     post_m = step_i.get("posterior_state_means") or {}
                     post_s = step_i.get("posterior_state_stds") or {}
+                    post_m_by_zone = (
+                        step_i.get("post_m_by_zone")
+                        or step_i.get("posterior_state_means_by_zone")
+                        or step_i.get("state_means_by_zone")
+                        or {}
+                    )
+                    post_s_by_zone = (
+                        step_i.get("post_s_by_zone")
+                        or step_i.get("posterior_state_stds_by_zone")
+                        or step_i.get("state_stds_by_zone")
+                        or {}
+                    )
                     cal_snap = step_i.get("channel_calibration_snapshot") or {}
                     step_priors = step_i.get("cross_layer_priors") or {}
             else:
                 using_strict_issued = False
                 post_m = step_i.get("posterior_state_means") or {}
                 post_s = step_i.get("posterior_state_stds") or {}
+                post_m_by_zone = (
+                    step_i.get("post_m_by_zone")
+                    or step_i.get("posterior_state_means_by_zone")
+                    or step_i.get("state_means_by_zone")
+                    or {}
+                )
+                post_s_by_zone = (
+                    step_i.get("post_s_by_zone")
+                    or step_i.get("posterior_state_stds_by_zone")
+                    or step_i.get("state_stds_by_zone")
+                    or {}
+                )
                 cal_snap = step_i.get("channel_calibration_snapshot") or {}
                 step_priors = step_i.get("cross_layer_priors") or {}
-            if not post_m:
+            if not post_m and not (isinstance(post_m_by_zone, Mapping) and len(post_m_by_zone) > 0):
                 continue
 
             # Find all target observations landing in (0.5d, 35.0d] strictly after t_issue
@@ -573,20 +659,47 @@ class HistoricalRetrovalidator:
 
             def _run_horizon_rollout(weather_map: Dict[str, Dict[str, Any]], out_bins: Dict[str, List[Dict[str, Any]]], record_years: bool) -> None:
                 from services.agribrain.layer05_asmae.history.historical_crop_fusion import crop_context_as_of
-                vec_mean = [float(post_m.get(n, 0.25)) for n in STATE_NAMES]
-                vec_std = [max(1e-4, float(post_s.get(n, 0.05))) for n in STATE_NAMES]
                 rng = make_rng(
                     "mh_eval",
                     str(ctx.get("plot_id") or "plot"),
                     str(ctx.get("geometry_hash") or "geom"),
                     extra=t_issue.isoformat(),
                 )
-                ens_fc: Dict[str, List[List[float]]] = {
-                    "mz_000": [
-                        [float(vec_mean[k] + (0.5 * vec_std[k] * ((m - 3.5) / 3.5))) for k in range(len(STATE_NAMES))]
-                        for m in range(8)
+                valid_zone_ids = (
+                    [
+                        str(zid)
+                        for zid in sorted(post_m_by_zone.keys())
+                        if isinstance(post_m_by_zone.get(zid), Mapping)
                     ]
-                }
+                    if isinstance(post_m_by_zone, Mapping)
+                    else []
+                )
+                if len(valid_zone_ids) > 1:
+                    ens_fc: Dict[str, List[List[float]]] = {}
+                    for zid in valid_zone_ids:
+                        zm = post_m_by_zone[zid]
+                        zs = post_s_by_zone.get(zid) if isinstance(post_s_by_zone, Mapping) else None
+                        zs_map = zs if isinstance(zs, Mapping) else post_s
+                        z_vec_m = [float(zm.get(n, post_m.get(n, 0.25))) for n in STATE_NAMES]
+                        z_vec_s = [max(1e-4, float(zs_map.get(n, post_s.get(n, 0.05)))) for n in STATE_NAMES]
+                        ens_fc[zid] = [
+                            [float(z_vec_m[k] + (0.5 * z_vec_s[k] * ((m - 3.5) / 3.5))) for k in range(len(STATE_NAMES))]
+                            for m in range(8)
+                        ]
+                    step_agg_mode = "multi_zone_ensemble_rollout"
+                else:
+                    vec_mean = [float(post_m.get(n, 0.25)) for n in STATE_NAMES]
+                    vec_std = [max(1e-4, float(post_s.get(n, 0.05))) for n in STATE_NAMES]
+                    ens_fc = {
+                        "mz_000": [
+                            [float(vec_mean[k] + (0.5 * vec_std[k] * ((m - 3.5) / 3.5))) for k in range(len(STATE_NAMES))]
+                            for m in range(8)
+                        ]
+                    }
+                    step_agg_mode = "parcel_scalar_centroid_rollout"
+                if record_years:
+                    rollout_modes_used.append(step_agg_mode)
+                    rollout_node_counts.append(len(ens_fc))
                 cur_dt = t_issue
                 for _, t_tgt, step_j in targets:
                     lead = (t_tgt - t_issue).total_seconds() / 86400.0
@@ -628,10 +741,11 @@ class HistoricalRetrovalidator:
                             continue
                         y_obs = float(pr_tgt["y_obs"])
                         m_hats = []
-                        for member in ens_fc["mz_000"]:
-                            yh = predict_sar_observation(ch, member) if mapping.sensor == "S1" else predict_observation(ch, member)
-                            if yh is not None and math.isfinite(float(yh)):
-                                m_hats.append(float(yh))
+                        for zid in sorted(ens_fc.keys()):
+                            for member in ens_fc[zid]:
+                                yh = predict_sar_observation(ch, member) if mapping.sensor == "S1" else predict_observation(ch, member)
+                                if yh is not None and math.isfinite(float(yh)):
+                                    m_hats.append(float(yh))
                         if not m_hats:
                             continue
                         y_raw = float(np.mean(m_hats))
@@ -727,6 +841,13 @@ class HistoricalRetrovalidator:
             }
 
         strict_ok = (not use_as_issued_k) or (as_issued_rebuilt_count > 0)
+        distinct_modes = set(rollout_modes_used)
+        if distinct_modes == {"multi_zone_ensemble_rollout"}:
+            spatial_agg_mode = "multi_zone_ensemble_rollout"
+        elif "multi_zone_ensemble_rollout" in distinct_modes:
+            spatial_agg_mode = "mixed_zone_and_scalar_rollout"
+        else:
+            spatial_agg_mode = "parcel_scalar_centroid_rollout"
         return {
             "status": (
                 "evaluated"
@@ -742,6 +863,8 @@ class HistoricalRetrovalidator:
                     else "prospective_weather_only_archive_state_diagnostic"
                 )
             ),
+            "spatial_aggregation_mode": spatial_agg_mode,
+            "spatial_rollout_nodes_count": max(rollout_node_counts) if rollout_node_counts else 1,
             "uses_issuance_time_knowledge_cutoff_K": bool(use_as_issued_k and as_issued_rebuilt_count > 0),
             "as_issued_state_rebuilt_with_k_eq_t_issue": bool(use_as_issued_k and as_issued_rebuilt_count > 0),
             "as_issued_issue_points_evaluated": as_issued_rebuilt_count,

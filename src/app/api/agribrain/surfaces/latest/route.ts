@@ -20,15 +20,41 @@ function buildDefaultAsmaeProof() {
   };
 }
 
+function normalizeGeoHash(value: unknown): string {
+  return String(value ?? "").trim().toLowerCase().replace(/^sha256:/, "");
+}
+
+function encodeSignedQueryParams(params: Record<string, string>): string {
+  const entries = Object.entries(params)
+    .filter(([, v]) => Boolean(v))
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  if (entries.length === 0) return "";
+  const rfc3986 = (s: string) =>
+    encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return entries.map(([k, v]) => `${rfc3986(k)}=${rfc3986(v)}`).join("&");
+}
+
 async function handleSurfacesRequest(request: NextRequest, plotIdParam?: string) {
   let plotId = plotIdParam || request.nextUrl.searchParams.get("plotId") || undefined;
   let snapshotId = request.nextUrl.searchParams.has("snapshotId")
     ? (request.nextUrl.searchParams.get("snapshotId") ?? "") : undefined;
+  let requestedTenantId = request.nextUrl.searchParams.get("tenantId") || undefined;
+  let requestedFarmId = request.nextUrl.searchParams.get("farmId") || undefined;
+  let requestedGeometryHash = request.nextUrl.searchParams.get("geometryHash") || undefined;
+  let requestedCropCycleId = request.nextUrl.searchParams.get("cropCycleId") || undefined;
+  let requestedValidTime = request.nextUrl.searchParams.get("validTime") || undefined;
+  let requestedKnowledgeCutoffTime = request.nextUrl.searchParams.get("knowledgeCutoffTime") || undefined;
   if (request.method === "POST") {
     try {
       const body = await request.json();
       plotId = plotId || (typeof body?.plotId === "string" ? body.plotId : undefined);
       snapshotId = snapshotId || (typeof body?.snapshotId === "string" ? body.snapshotId : undefined);
+      requestedTenantId = requestedTenantId || (typeof body?.tenantId === "string" ? body.tenantId : undefined);
+      requestedFarmId = requestedFarmId || (typeof body?.farmId === "string" ? body.farmId : undefined);
+      requestedGeometryHash = requestedGeometryHash || (typeof body?.geometryHash === "string" ? body.geometryHash : undefined);
+      requestedCropCycleId = requestedCropCycleId || (typeof body?.cropCycleId === "string" ? body.cropCycleId : undefined);
+      requestedValidTime = requestedValidTime || (typeof body?.validTime === "string" ? body.validTime : undefined);
+      requestedKnowledgeCutoffTime = requestedKnowledgeCutoffTime || (typeof body?.knowledgeCutoffTime === "string" ? body.knowledgeCutoffTime : undefined);
     } catch {
       // Retain query parameters if the request has no JSON body.
     }
@@ -53,6 +79,19 @@ async function handleSurfacesRequest(request: NextRequest, plotIdParam?: string)
   const authorizedPlot = access.plot;
   const tenantId = authorizedPlot.farm.userId || access.userId!;
 
+  if (requestedTenantId && requestedTenantId !== tenantId) {
+    return NextResponse.json(
+      { available: false, reason: "tenant_scope_mismatch", error: "Tenant scope mismatch" },
+      { status: 403 }
+    );
+  }
+  if (requestedFarmId && requestedFarmId !== authorizedPlot.farmId) {
+    return NextResponse.json(
+      { available: false, reason: "farm_scope_mismatch", error: "Farm scope mismatch" },
+      { status: 403 }
+    );
+  }
+
   const apiUrl = process.env.AGRIBRAIN_API_URL || "http://127.0.0.1:8000";
 
   // 1. Primary path: fetch validated canonical plot snapshot head from Python
@@ -60,17 +99,43 @@ async function handleSurfacesRequest(request: NextRequest, plotIdParam?: string)
     const pathname = snapshotId
       ? `/v2/snapshots/${encodeURIComponent(snapshotId)}`
       : `/v2/plots/${encodeURIComponent(plotId)}/snapshot`;
-    const signedHeaders = buildSignedInternalHeaders(
-      "GET",
-      pathname,
-      {
-        tenantId,
-        farmId: authorizedPlot.farmId,
-        plotId,
+    const queryParamsObj: Record<string, string> = {};
+    if (!snapshotId) {
+      if (requestedGeometryHash && requestedGeometryHash !== "empty_geometry") {
+        queryParamsObj.geometry_hash = requestedGeometryHash;
       }
-    );
+      if (requestedValidTime) {
+        queryParamsObj.valid_time = requestedValidTime;
+      }
+      if (requestedKnowledgeCutoffTime) {
+        queryParamsObj.knowledge_cutoff_time = requestedKnowledgeCutoffTime;
+      }
+    }
+    const queryString = encodeSignedQueryParams(queryParamsObj);
+    const signedHeaders = queryString
+      ? buildSignedInternalHeaders(
+          "GET",
+          pathname,
+          {
+            tenantId,
+            farmId: authorizedPlot.farmId,
+            plotId,
+          },
+          "",
+          queryString
+        )
+      : buildSignedInternalHeaders(
+          "GET",
+          pathname,
+          {
+            tenantId,
+            farmId: authorizedPlot.farmId,
+            plotId,
+          }
+        );
 
-    const snapRes = await fetch(`${apiUrl}${pathname}`, {
+    const targetUrl = queryString ? `${apiUrl}${pathname}?${queryString}` : `${apiUrl}${pathname}`;
+    const snapRes = await fetch(targetUrl, {
       headers: {
         ...signedHeaders,
         "Cache-Control": "no-cache",
@@ -91,6 +156,34 @@ async function handleSurfacesRequest(request: NextRequest, plotIdParam?: string)
     if (snapRes.ok) {
       const snapJson = await snapRes.json();
       if (snapshotId) {
+        if (snapJson?.tenant_id !== tenantId) {
+          return NextResponse.json({
+            available: false,
+            reason: "requested_snapshot_tenant_mismatch",
+            status: "quarantined",
+            snapshotId,
+          }, { status: 403 });
+        }
+        if (snapJson?.farm_id !== authorizedPlot.farmId) {
+          return NextResponse.json({
+            available: false,
+            reason: "requested_snapshot_farm_mismatch",
+            status: "quarantined",
+            snapshotId,
+          }, { status: 403 });
+        }
+        if (
+          requestedGeometryHash
+          && requestedGeometryHash !== "empty_geometry"
+          && (!snapJson?.geometry_hash || normalizeGeoHash(snapJson.geometry_hash) !== normalizeGeoHash(requestedGeometryHash))
+        ) {
+          return NextResponse.json({
+            available: false,
+            reason: "requested_snapshot_geometry_mismatch",
+            status: "quarantined",
+            snapshotId,
+          }, { status: 409 });
+        }
         const exactMatch = String(snapJson?.snapshot_id || "") === snapshotId;
         const plotMatch = String(snapJson?.plot_id || "") === plotId;
         if (!exactMatch || !plotMatch || snapJson?.available === false) {
@@ -99,6 +192,40 @@ async function handleSurfacesRequest(request: NextRequest, plotIdParam?: string)
             reason: "requested_snapshot_identity_mismatch",
             status: "quarantined",
             snapshotId,
+          }, { status: 409 });
+        }
+      } else {
+        if (snapJson?.tenant_id != null && snapJson.tenant_id !== "" && snapJson.tenant_id !== tenantId) {
+          return NextResponse.json({
+            available: false,
+            reason: "canonical_head_tenant_mismatch",
+            status: "quarantined",
+          }, { status: 403 });
+        }
+        if (snapJson?.farm_id != null && snapJson.farm_id !== "" && snapJson.farm_id !== authorizedPlot.farmId) {
+          return NextResponse.json({
+            available: false,
+            reason: "canonical_head_farm_mismatch",
+            status: "quarantined",
+          }, { status: 403 });
+        }
+        if (snapJson?.plot_id != null && snapJson.plot_id !== "" && snapJson.plot_id !== plotId) {
+          return NextResponse.json({
+            available: false,
+            reason: "canonical_head_plot_mismatch",
+            status: "quarantined",
+          }, { status: 409 });
+        }
+        if (
+          requestedGeometryHash
+          && requestedGeometryHash !== "empty_geometry"
+          && snapJson?.geometry_hash
+          && normalizeGeoHash(snapJson.geometry_hash) !== normalizeGeoHash(requestedGeometryHash)
+        ) {
+          return NextResponse.json({
+            available: false,
+            reason: "canonical_head_geometry_mismatch",
+            status: "quarantined",
           }, { status: 409 });
         }
       }
@@ -136,6 +263,24 @@ async function handleSurfacesRequest(request: NextRequest, plotIdParam?: string)
             available: false, reason: "requested_snapshot_plot_mismatch", snapshotId,
           }, { status: 409 });
         }
+        if (
+          snapJson.frontend_payload?.tenant_id != null
+          && snapJson.frontend_payload.tenant_id !== ""
+          && snapJson.frontend_payload.tenant_id !== tenantId
+        ) {
+          return NextResponse.json({
+            available: false, reason: "canonical_payload_tenant_mismatch", status: "quarantined",
+          }, { status: 403 });
+        }
+        if (
+          snapJson.frontend_payload?.farm_id != null
+          && snapJson.frontend_payload.farm_id !== ""
+          && snapJson.frontend_payload.farm_id !== authorizedPlot.farmId
+        ) {
+          return NextResponse.json({
+            available: false, reason: "canonical_payload_farm_mismatch", status: "quarantined",
+          }, { status: 403 });
+        }
         const validation = snapJson.validation || {};
         const validationState = classifyCanonicalHeadValidation(validation);
         if (validationState === "corrupt") {
@@ -164,10 +309,10 @@ async function handleSurfacesRequest(request: NextRequest, plotIdParam?: string)
 
         const payload = snapJson.frontend_payload || {};
 
-        // 1. Authoritative identity from trusted backend publication snapshot envelope
-        const tenant_id = snapJson.tenant_id || tenantId;
-        const farm_id = snapJson.farm_id || authorizedPlot.farmId;
-        const plot_id = snapJson.plot_id || plotId;
+        // 1. Authoritative identity from trusted backend publication snapshot envelope (never fabricated from caller)
+        const tenant_id = snapJson.tenant_id ?? null;
+        const farm_id = snapJson.farm_id ?? null;
+        const plot_id = snapJson.plot_id ?? null;
         const geometry_hash = snapJson.geometry_hash || "";
         const intelligence_snapshot_id = snapJson.snapshot_id || payload.intelligence_snapshot_id || "";
         const canonical_publication_receipt_hash = snapJson.publication_receipt_hash || payload.canonical_publication_receipt_hash || "";

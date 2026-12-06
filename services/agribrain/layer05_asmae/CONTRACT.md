@@ -60,21 +60,32 @@ Layer 0 (sources)
 ### Required
 | Field | Type | Description |
 |-------|------|-------------|
-| `data_health` | `dict` | Overall data quality metrics |
-| `trust_scores` | `dict` | Per-source trust scores |
-| `raster_composites_baseline` | `dict` | Baseline composites |
-| `temporal_coverage` | `dict` | Date ranges covered |
+| `plot_id` | `str` | Plot identifier |
+| `run_id` | `str` | Execution run identifier |
+| `time_window` | `dict` | Temporal coverage window |
+| `spatial_index` | `dict` | Spatial index / grid metadata |
+| `fused_features` | `dict` | Coarse fused observation features |
+| `state_summary` | `dict` | Coarse summary state metrics |
+| `source_health` | `dict` | Per-source health and trust metrics |
+| `provenance` | `dict` | Layer 1 provenance metadata |
+| `diagnostics` | `dict` | Layer 1 diagnostics |
+
+### Optional
+`conflicts`, `gaps`, `evidence_items`, `layer2_input`, `layer10_payload`
 
 ### Invariants
-- Layer 1 composites are **observations**, not state truth
-- Trust scores must be per-source
+- Layer 1 composites are **observations**, NOT state truth
+- Trust scores must be per-source, not aggregated
+- Temporal coverage must include date ranges
 
 ---
 
 ## Contract: Layers 2–8 → ASMAE (Coarse Priors)
 
+Each layer mapping requires envelope proof fields `status` (`"available"` | `"partial"` | `"unavailable"`), `source_layer`, `source_timestamp`, and `evidence`.
+
 ### Layer 2 (Vegetation)
-`phenology_stage`, `growth_curve`, `crop_identity_probability`, `vegetation_trend`, `stress_anomaly_envelope`, `stage_specific_reliability`
+`ndvi_trajectory_phase`, `ndvi_trajectory_position`, `vigor`, `phenology_stage`, `growth_curve`, `crop_identity_probability`, `vegetation_trend`, `stress_anomaly_envelope`, `stage_specific_reliability`
 
 ### Layer 3 (Water)
 `et0`, `soil_moisture`, `water_stress`, `irrigation_requirement`, `water_balance`
@@ -93,13 +104,15 @@ Layer 0 (sources)
 
 ### Layer 8 (Constraints ONLY)
 
-> **⚠️ Layer 8 must NEVER become ASMAE truth.**
+> **⚠️ Layer 8 outputs are constraints only — NEVER ASMAE truth.**
 
-`do_not_prescribe_zones`, `action_feasibility`, `spray_drift_constraints`, `salinity_leaching_constraints`, `phenology_dosing_windows`
+`do_not_prescribe_zones`, `action_feasibility`, `spray_drift_constraints`, `salinity_leaching_constraints`, `phenology_dosing_windows` (`contains_recommendations` must not be `True`)
 
 ### Invariants
+- Layer 8 outputs are constraints only — NEVER ASMAE truth
+- NDVI trajectory descriptors do not confer canonical phenology authority
 - All priors versioned with `run_id`
-- No future holdout leakage
+- No future holdout leakage allowed
 - Low-confidence ASMAE never triggers irreversible Layer 8 action
 
 ---
@@ -125,6 +138,14 @@ Layer 0 (sources)
 
 ## Contract: ASMAE → Layer 10 (Visual Surfaces)
 
+### Provided
+| Field | Type | Description |
+|-------|------|-------------|
+| `layer10_surfaces` | `dict` | Pre-formatted Layer 10 surface summary |
+| `resolution_decision` | `dict` | Resolution evaluation and selection |
+| `confidence_maps` | `dict[str, 2D]` | Per-state / support confidence grids |
+| `retrovalidation_maps` | `dict[str, 2D]` | Retrovalidation quality indicator grids |
+
 ### Invariants
 - Visual surfaces respect resolution decision
 - Low-confidence zones fall back to 10m baseline
@@ -143,7 +164,7 @@ NDVI is an **observation**, not a state variable.
 | 1 | lai | [0, 8] | m²/m² |
 | 2 | chlorophyll | [0, 80] | μg/cm² |
 | 3 | canopy_water | [0, 1] | — |
-| 4 | root_zone_water | [0, 1] | vol. fraction |
+| 4 | root_zone_water | [0, 0.65] | vol. fraction |
 | 5 | surface_wetness_event | [0, 1] | — |
 | 6 | structure | [0, 1] | — |
 | 7 | bare_soil_fraction | [0, 1] | — |
@@ -172,6 +193,7 @@ NDVI is an **observation**, not a state variable.
 
 ---
 
-## Feature Flag
+## Feature Flag & Authority Semantics
 
-ASMAE must not run in production without `ASMAE_ENABLED=true`.
+- Diagnostic computation is allowed by default for any valid `plot_id` unless `ASMAE_EMERGENCY_KILL_SWITCH=true` or `ASMAE_ENABLED=false` (see `config.py` and `runner.py`).
+- Production authority (`production_authority_allowed`, `state_update_allowed`, `layer1_export_allowed`, `prescription_driver_allowed`, `training_export_allowed`) is **fail-closed**: it requires rollout registry authorization (`should_run_asmae_authority(plot_id)`) AND all scientific gates passing (`production_usable=True`, `diagnostic_only=False`).

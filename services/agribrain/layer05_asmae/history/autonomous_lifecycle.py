@@ -36,6 +36,17 @@ from services.agribrain.world_model.canonical_worldline import (
     _parse_utc_iso,
 )
 
+try:
+    from services.agribrain.common.plot_namespace import (
+        LeaseLostError as SharedLeaseLostError,
+        resolve_and_validate_fencing_generation,
+    )
+except ImportError:  # pragma: no cover - short PYTHONPATH fallback
+    from common.plot_namespace import (  # type: ignore[no-redef]
+        LeaseLostError as SharedLeaseLostError,
+        resolve_and_validate_fencing_generation,
+    )
+
 from .controlled_learning import (
     ASMAECandidateModelExecutor,
     ASMAEProductionGridCandidateModelExecutor,
@@ -97,6 +108,31 @@ def _supports_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
     return False
 
 
+def _compute_expected_scope_hash(
+    *,
+    tenant_id: str,
+    farm_id: Optional[str],
+    plot_id: str,
+    geometry_hash: Optional[str],
+    namespace: str,
+) -> Optional[str]:
+    t_id = str(tenant_id or "").strip()
+    f_id = str(farm_id or "").strip()
+    p_id = str(plot_id or "").strip()
+    g_hash = str(geometry_hash or "").strip()
+    ns = str(namespace or "default").strip() or "default"
+    if not (t_id and f_id and p_id and g_hash):
+        return None
+    canonical = json.dumps(
+        [t_id, f_id, p_id, g_hash, ns],
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _advance_component_fencing_watermark(
     component: Any,
     *,
@@ -115,12 +151,13 @@ def _advance_component_fencing_watermark(
     if not callable(fn):
         return
     gen_int = int(fencing_generation)
+    ns_clean = str(namespace or "default").strip() or "default"
     default_kwargs: Dict[str, Any] = {
         "plot_id": plot_id,
         "tenant_id": tenant_id,
         "farm_id": farm_id,
         "geometry_hash": geometry_hash,
-        "namespace": namespace,
+        "namespace": ns_clean,
         "fencing_generation": gen_int,
     }
     if fencing_guard is not None:
@@ -130,26 +167,24 @@ def _advance_component_fencing_watermark(
         "generation": gen_int,
         "watermark": gen_int,
     }
+    sig: Optional[inspect.Signature] = None
     try:
         sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        sig = None
+
+    if sig is not None:
         has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
         if has_var_kw:
-            call_kwargs = {
-                k: v for k, v in default_kwargs.items()
-            }
+            call_kwargs = dict(default_kwargs)
             for alias in ("generation", "watermark"):
                 if alias in sig.parameters:
                     call_kwargs[alias] = candidate_kwargs[alias]
         else:
             call_kwargs = {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
         fn(**call_kwargs)
-    except (TypeError, ValueError):
-        fn(
-            plot_id=plot_id,
-            tenant_id=tenant_id,
-            geometry_hash=geometry_hash,
-            fencing_generation=gen_int,
-        )
+    else:
+        fn(**default_kwargs)
 
 
 def _resolve_plot_scene_dir(scene_store: Any, plot_id: str) -> Optional[Path]:
@@ -191,8 +226,11 @@ class ObservationAcquisitionAdapter(Protocol):
         tenant_id: str,
         geometry_hash: str,
         namespace: str = "default",
+        farm_id: Optional[str] = None,
         scene_store: Any = None,
         committed_keys: Optional[Set[Tuple[str, str]]] = None,
+        fencing_guard: Optional[Callable[[], Any]] = None,
+        fencing_generation: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Discover or acquire candidate physical scenes not yet committed for (scene_id, geometry_hash)."""
         ...
@@ -211,9 +249,24 @@ class LocalSceneStoreDiscoveryAdapter:
         tenant_id: str,
         geometry_hash: str,
         namespace: str = "default",
+        farm_id: Optional[str] = None,
         scene_store: Any = None,
         committed_keys: Optional[Set[Tuple[str, str]]] = None,
+        fencing_guard: Optional[Callable[[], Any]] = None,
+        fencing_generation: Optional[int] = None,
     ) -> Dict[str, Any]:
+        if fencing_guard is not None or fencing_generation is not None:
+            resolve_and_validate_fencing_generation(
+                fencing_guard=fencing_guard,
+                fencing_generation=fencing_generation,
+                expected_scope_hash=_compute_expected_scope_hash(
+                    tenant_id=tenant_id,
+                    farm_id=farm_id,
+                    plot_id=plot_id,
+                    geometry_hash=geometry_hash,
+                    namespace=namespace,
+                ),
+            )
         plot_dir = _resolve_plot_scene_dir(scene_store, plot_id)
         if plot_dir is None or not plot_dir.is_dir():
             return {
@@ -303,6 +356,7 @@ class AutonomousLifecycleReceipt:
     execution_authority_mode: str = "LIVE_PROSPECTIVE_QUALIFYING"
     learning_projection_count: int = 0
     learning_execution_mode: str = "WITHHELD_NOT_EXECUTED"
+    fencing_generation: Optional[int] = None
 
     def body_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -333,6 +387,7 @@ class AutonomousWorldModelLifecycle:
         intervention_evaluator: Optional[CausalInterventionEvaluator] = None,
         scientific_learner: Optional[ControlledScientificLearner] = None,
         acquisition_adapter: Optional[ObservationAcquisitionAdapter] = None,
+        acquisition_queue: Optional[Any] = None,
     ) -> None:
         if worldline is None:
             raise ValueError("worldline is required for AutonomousWorldModelLifecycle")
@@ -361,6 +416,11 @@ class AutonomousWorldModelLifecycle:
         self.acquisition_adapter: ObservationAcquisitionAdapter = (
             acquisition_adapter if acquisition_adapter is not None else LocalSceneStoreDiscoveryAdapter()
         )
+        self.acquisition_queue: Optional[Any] = (
+            acquisition_queue
+            if acquisition_queue is not None
+            else getattr(self.acquisition_adapter, "acquisition_queue", None)
+        )
 
     # ------------------------------------------------------------------
     # Stage 1: Discover
@@ -371,13 +431,21 @@ class AutonomousWorldModelLifecycle:
         plot_id: str,
         tenant_id: str,
         namespace: str = "default",
+        farm_id: Optional[str] = None,
+        geometry_hash: Optional[str] = None,
     ) -> Set[Tuple[str, str]]:
-        existing_events = self.worldline.load_all_events(
-            plot_id=plot_id,
-            tenant_id=tenant_id,
-            namespace=namespace,
-            fail_on_corrupt=True,
-        )
+        load_fn = self.worldline.load_all_events
+        load_kwargs: Dict[str, Any] = {
+            "plot_id": plot_id,
+            "tenant_id": tenant_id,
+            "namespace": namespace,
+            "fail_on_corrupt": True,
+        }
+        if farm_id is not None and _supports_kwarg(load_fn, "farm_id"):
+            load_kwargs["farm_id"] = farm_id
+        if geometry_hash is not None and _supports_kwarg(load_fn, "geometry_hash"):
+            load_kwargs["geometry_hash"] = geometry_hash
+        existing_events = load_fn(**load_kwargs)
         committed_keys: Set[Tuple[str, str]] = set()
         for ev in existing_events:
             if str(ev.get("event_type") or "") != "OBSERVATION_QUALIFIED":
@@ -396,8 +464,11 @@ class AutonomousWorldModelLifecycle:
         tenant_id: str,
         geometry_hash: str,
         namespace: str = "default",
+        farm_id: Optional[str] = None,
         scene_store: Any = None,
         acquisition_adapter: Optional[ObservationAcquisitionAdapter] = None,
+        fencing_guard: Optional[Callable[[], Any]] = None,
+        fencing_generation: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """Scan or query the configured ObservationAcquisitionAdapter for scenes not yet in CanonicalWorldlineService."""
         eff_store = scene_store if scene_store is not None else self.scene_store
@@ -406,15 +477,39 @@ class AutonomousWorldModelLifecycle:
             plot_id=plot_id,
             tenant_id=tenant_id,
             namespace=namespace,
-        )
-        acq_res = eff_adapter.acquire_uncommitted_scenes(
-            plot_id=plot_id,
-            tenant_id=tenant_id,
+            farm_id=farm_id,
             geometry_hash=geometry_hash,
-            namespace=namespace,
-            scene_store=eff_store,
-            committed_keys=committed_keys,
         )
+        acq_fn = eff_adapter.acquire_uncommitted_scenes
+        acq_kwargs: Dict[str, Any] = {
+            "plot_id": plot_id,
+            "tenant_id": tenant_id,
+            "geometry_hash": geometry_hash,
+            "namespace": namespace,
+            "scene_store": eff_store,
+            "committed_keys": committed_keys,
+        }
+        if farm_id is not None and _supports_kwarg(acq_fn, "farm_id"):
+            acq_kwargs["farm_id"] = farm_id
+        if fencing_guard is not None and _supports_kwarg(acq_fn, "fencing_guard"):
+            acq_kwargs["fencing_guard"] = fencing_guard
+        if fencing_generation is not None and _supports_kwarg(acq_fn, "fencing_generation"):
+            acq_kwargs["fencing_generation"] = fencing_generation
+        if (fencing_guard is not None and "fencing_guard" not in acq_kwargs) or (
+            fencing_generation is not None and "fencing_generation" not in acq_kwargs
+        ):
+            resolve_and_validate_fencing_generation(
+                fencing_guard=fencing_guard,
+                fencing_generation=fencing_generation,
+                expected_scope_hash=_compute_expected_scope_hash(
+                    tenant_id=tenant_id,
+                    farm_id=farm_id,
+                    plot_id=plot_id,
+                    geometry_hash=geometry_hash,
+                    namespace=namespace,
+                ),
+            )
+        acq_res = acq_fn(**acq_kwargs)
         return list(acq_res.get("scenes") or [])
 
     # ------------------------------------------------------------------
@@ -429,8 +524,10 @@ class AutonomousWorldModelLifecycle:
         discovered_scenes: Sequence[Mapping[str, Any]],
         polygon_geojson: Optional[Dict[str, Any]] = None,
         namespace: str = "default",
+        farm_id: Optional[str] = None,
         scene_store: Any = None,
         fencing_guard: Optional[Callable[[], Any]] = None,
+        fencing_generation: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Validate on-disk scenes & commit OBSERVATION_QUALIFIED events via the single canonical admission pipeline."""
         eff_store = scene_store if scene_store is not None else self.scene_store
@@ -439,14 +536,24 @@ class AutonomousWorldModelLifecycle:
 
         p_id = str(plot_id or "").strip()
         t_id = str(tenant_id or "").strip()
+        f_id = str(farm_id or "").strip() or None
         g_hash = str(geometry_hash or "").strip()
+        expected_scope_hash = _compute_expected_scope_hash(
+            tenant_id=t_id,
+            farm_id=f_id,
+            plot_id=p_id,
+            geometry_hash=g_hash,
+            namespace=namespace,
+        )
 
         admitted_events: List[Dict[str, Any]] = []
         already_committed: List[Dict[str, Any]] = []
         rejected_scenes: List[Dict[str, Any]] = []
 
         admit_fn = self.scoring_pipeline.admit_verified_scene_to_worldline
+        admit_accepts_farm = _supports_kwarg(admit_fn, "farm_id")
         admit_accepts_fence = _supports_kwarg(admit_fn, "fencing_guard")
+        admit_accepts_gen = _supports_kwarg(admit_fn, "fencing_generation")
 
         for item in discovered_scenes or ():
             scene_id = str(item.get("scene_id") or "").strip()
@@ -473,11 +580,20 @@ class AutonomousWorldModelLifecycle:
                     "namespace": namespace,
                     "scene_store": eff_store,
                 }
-                if fencing_guard is not None:
-                    if admit_accepts_fence:
-                        admit_kwargs["fencing_guard"] = fencing_guard
-                    else:
-                        fencing_guard()
+                if f_id is not None and admit_accepts_farm:
+                    admit_kwargs["farm_id"] = f_id
+                if fencing_guard is not None and admit_accepts_fence:
+                    admit_kwargs["fencing_guard"] = fencing_guard
+                if fencing_generation is not None and admit_accepts_gen:
+                    admit_kwargs["fencing_generation"] = fencing_generation
+                if (fencing_guard is not None and not admit_accepts_fence) or (
+                    fencing_generation is not None and not admit_accepts_gen
+                ):
+                    resolve_and_validate_fencing_generation(
+                        fencing_guard=fencing_guard,
+                        fencing_generation=fencing_generation,
+                        expected_scope_hash=expected_scope_hash,
+                    )
 
                 res = admit_fn(**admit_kwargs)
                 if res["already_committed"]:
@@ -497,7 +613,10 @@ class AutonomousWorldModelLifecycle:
                         "extracted_channels": res["extracted_channels"],
                     })
             except Exception as exc:
-                if exc.__class__.__name__ == "LeaseLostError":
+                if isinstance(exc, SharedLeaseLostError) or exc.__class__.__name__ in (
+                    "LeaseLostError",
+                    "StaleFencingGenerationError",
+                ):
                     raise
                 rejected_scenes.append({
                     "scene_id": scene_id or scene_dir.name,
@@ -512,6 +631,7 @@ class AutonomousWorldModelLifecycle:
             "admitted_events": admitted_events,
             "already_committed": already_committed,
             "rejected_scenes": rejected_scenes,
+            "fencing_generation": fencing_generation,
         }
 
     # ------------------------------------------------------------------
@@ -524,12 +644,15 @@ class AutonomousWorldModelLifecycle:
         tenant_id: str,
         namespace: str,
         geometry_hash: Optional[str] = None,
+        farm_id: Optional[str] = None,
     ) -> Optional[str]:
         idx_fn = self.reconstructor.load_checkpoint_index
+        idx_kwargs: Dict[str, Any] = {}
         if geometry_hash and _supports_kwarg(idx_fn, "geometry_hash"):
-            idx = idx_fn(plot_id, tenant_id, namespace, geometry_hash=geometry_hash)
-        else:
-            idx = idx_fn(plot_id, tenant_id, namespace)
+            idx_kwargs["geometry_hash"] = geometry_hash
+        if farm_id is not None and _supports_kwarg(idx_fn, "farm_id"):
+            idx_kwargs["farm_id"] = farm_id
+        idx = idx_fn(plot_id, tenant_id, namespace, **idx_kwargs)
         chain = list(idx.get("active_chain") or [])
         return str(chain[-1]) if chain else None
 
@@ -699,6 +822,7 @@ class AutonomousWorldModelLifecycle:
         plot_id: str,
         tenant_id: str,
         namespace: str,
+        farm_id: Optional[str] = None,
         geometry_hash: Optional[str] = None,
         polygon_geojson: Optional[Dict[str, Any]],
         recon_out: Mapping[str, Any],
@@ -723,19 +847,23 @@ class AutonomousWorldModelLifecycle:
         if hasattr(self.reconstructor, "load_checkpoint_index") and hasattr(self.reconstructor, "load_checkpoint"):
             idx_fn = self.reconstructor.load_checkpoint_index
             cp_fn = self.reconstructor.load_checkpoint
+            idx_kwargs: Dict[str, Any] = {}
+            if eff_geom and _supports_kwarg(idx_fn, "geometry_hash"):
+                idx_kwargs["geometry_hash"] = eff_geom
+            if farm_id is not None and _supports_kwarg(idx_fn, "farm_id"):
+                idx_kwargs["farm_id"] = farm_id
             try:
-                if eff_geom and _supports_kwarg(idx_fn, "geometry_hash"):
-                    cp_idx = idx_fn(plot_id, tenant_id, namespace, geometry_hash=eff_geom)
-                else:
-                    cp_idx = idx_fn(plot_id, tenant_id, namespace)
+                cp_idx = idx_fn(plot_id, tenant_id, namespace, **idx_kwargs)
             except Exception:
                 cp_idx = {}
+            cp_kwargs: Dict[str, Any] = {}
+            if eff_geom and _supports_kwarg(cp_fn, "geometry_hash"):
+                cp_kwargs["geometry_hash"] = eff_geom
+            if farm_id is not None and _supports_kwarg(cp_fn, "farm_id"):
+                cp_kwargs["farm_id"] = farm_id
             for cp_id in list((cp_idx or {}).get("active_chain") or ()):
                 try:
-                    if eff_geom and _supports_kwarg(cp_fn, "geometry_hash"):
-                        cp = cp_fn(plot_id, str(cp_id), tenant_id, namespace, geometry_hash=eff_geom)
-                    else:
-                        cp = cp_fn(plot_id, str(cp_id), tenant_id, namespace)
+                    cp = cp_fn(plot_id, str(cp_id), tenant_id, namespace, **cp_kwargs)
                 except Exception:
                     cp = None
                 if cp is None:
@@ -777,7 +905,11 @@ class AutonomousWorldModelLifecycle:
                 }
                 if hasattr(self.reconstructor, "_load_spatial_arrays"):
                     try:
-                        sp_arrs = self.reconstructor._load_spatial_arrays(cp)
+                        sp_fn = self.reconstructor._load_spatial_arrays
+                        if farm_id is not None and _supports_kwarg(sp_fn, "farm_id"):
+                            sp_arrs = sp_fn(cp, farm_id=farm_id)
+                        else:
+                            sp_arrs = sp_fn(cp)
                     except Exception:
                         sp_arrs = None
                     if isinstance(sp_arrs, Mapping):
@@ -861,24 +993,50 @@ class AutonomousWorldModelLifecycle:
 
         eff_store = scene_store if scene_store is not None else self.scene_store
         eff_adapter = acquisition_adapter if acquisition_adapter is not None else self.acquisition_adapter
+        eff_ns = str(namespace or "default").strip() or "default"
         eff_daily_weather: Optional[Dict[str, Dict[str, Any]]] = (
             dict(daily_weather) if isinstance(daily_weather, Mapping) else daily_weather
         )
         executed_dt = datetime.now(timezone.utc)
         executed_iso = executed_dt.isoformat()
 
-        if fencing_generation is not None:
-            if fencing_guard is not None:
-                fencing_guard()
-            for comp in (self.worldline, self.reconstructor, self.ledger):
+        expected_scope_hash = _compute_expected_scope_hash(
+            tenant_id=t_id,
+            farm_id=f_id,
+            plot_id=p_id,
+            geometry_hash=g_hash,
+            namespace=eff_ns,
+        )
+        eff_fencing_generation = fencing_generation
+        if fencing_guard is not None or fencing_generation is not None:
+            eff_fencing_generation = resolve_and_validate_fencing_generation(
+                fencing_guard=fencing_guard,
+                fencing_generation=fencing_generation,
+                expected_scope_hash=expected_scope_hash,
+            )
+
+        if eff_fencing_generation is not None:
+            seen_comp_ids: Set[int] = set()
+            for comp in (
+                self.worldline,
+                self.reconstructor,
+                self.ledger,
+                getattr(self, "acquisition_queue", None),
+                eff_adapter,
+                getattr(eff_adapter, "acquisition_queue", None),
+                getattr(self, "scoring_pipeline", None),
+            ):
+                if comp is None or id(comp) in seen_comp_ids:
+                    continue
+                seen_comp_ids.add(id(comp))
                 _advance_component_fencing_watermark(
                     comp,
                     plot_id=p_id,
                     tenant_id=t_id,
                     farm_id=f_id,
                     geometry_hash=g_hash,
-                    namespace=namespace,
-                    fencing_generation=fencing_generation,
+                    namespace=eff_ns,
+                    fencing_generation=eff_fencing_generation,
                     fencing_guard=fencing_guard,
                 )
 
@@ -891,17 +1049,33 @@ class AutonomousWorldModelLifecycle:
             committed_keys = self._load_committed_scene_keys(
                 plot_id=p_id,
                 tenant_id=t_id,
-                namespace=namespace,
+                namespace=eff_ns,
+                farm_id=f_id,
+                geometry_hash=g_hash,
             )
             acq_fn = eff_adapter.acquire_uncommitted_scenes
             acq_kwargs: Dict[str, Any] = {
                 "plot_id": p_id,
                 "tenant_id": t_id,
                 "geometry_hash": g_hash,
-                "namespace": namespace,
+                "namespace": eff_ns,
                 "scene_store": eff_store,
                 "committed_keys": committed_keys,
             }
+            if _supports_kwarg(acq_fn, "farm_id"):
+                acq_kwargs["farm_id"] = f_id
+            if fencing_guard is not None and _supports_kwarg(acq_fn, "fencing_guard"):
+                acq_kwargs["fencing_guard"] = fencing_guard
+            if eff_fencing_generation is not None and _supports_kwarg(acq_fn, "fencing_generation"):
+                acq_kwargs["fencing_generation"] = eff_fencing_generation
+            if (fencing_guard is not None and "fencing_guard" not in acq_kwargs) or (
+                eff_fencing_generation is not None and "fencing_generation" not in acq_kwargs
+            ):
+                resolve_and_validate_fencing_generation(
+                    fencing_guard=fencing_guard,
+                    fencing_generation=eff_fencing_generation,
+                    expected_scope_hash=expected_scope_hash,
+                )
             if polygon_geojson is not None and _supports_kwarg(acq_fn, "polygon_geojson"):
                 acq_kwargs["polygon_geojson"] = polygon_geojson
             if refresh_weather is not None and _supports_kwarg(acq_fn, "refresh_weather"):
@@ -952,6 +1126,7 @@ class AutonomousWorldModelLifecycle:
             "acquisition_mode": acquisition_mode,
             "external_satellite_download_performed": external_download_performed,
             "weather_refreshed": weather_refreshed,
+            "fencing_generation": eff_fencing_generation,
         }
         if stage_callback is not None:
             stage_callback("discover", dict(stage1_discover))
@@ -964,9 +1139,11 @@ class AutonomousWorldModelLifecycle:
                 geometry_hash=g_hash,
                 discovered_scenes=discovered,
                 polygon_geojson=polygon_geojson,
-                namespace=namespace,
+                namespace=eff_ns,
+                farm_id=f_id,
                 scene_store=eff_store,
                 fencing_guard=fencing_guard,
+                fencing_generation=eff_fencing_generation,
             )
         else:
             admit_out = {
@@ -976,6 +1153,7 @@ class AutonomousWorldModelLifecycle:
                 "admitted_events": [],
                 "already_committed": [],
                 "rejected_scenes": [],
+                "fencing_generation": eff_fencing_generation,
             }
         if stage_callback is not None:
             stage_callback("admit", dict(admit_out))
@@ -997,7 +1175,7 @@ class AutonomousWorldModelLifecycle:
         # CRITICAL CAUSAL INVARIANT: Capture checkpoint ID and score pending forecasts
         # STRICTLY BEFORE reconstruct() assimilates the newly admitted observation(s)!
         pre_assimilation_checkpoint_id = self._current_tail_checkpoint_id(
-            plot_id=p_id, tenant_id=t_id, namespace=namespace, geometry_hash=g_hash
+            plot_id=p_id, tenant_id=t_id, namespace=eff_ns, geometry_hash=g_hash, farm_id=f_id
         )
 
         reconcile_fn = self.ledger.reconcile_with_worldline
@@ -1007,23 +1185,30 @@ class AutonomousWorldModelLifecycle:
             "farm_id": f_id,
             "geometry_hash": g_hash,
             "worldline": self.worldline,
-            "namespace": namespace,
+            "namespace": eff_ns,
             "scene_store": eff_store,
             "polygon_geojson": polygon_geojson,
             "as_of_time": eff_as_of_iso,
             "prediction_source": prediction_source,
         }
-        if fencing_guard is not None:
-            if _supports_kwarg(reconcile_fn, "fencing_guard"):
-                reconcile_kwargs["fencing_guard"] = fencing_guard
-            else:
-                fencing_guard()
-        if fencing_generation is not None and _supports_kwarg(reconcile_fn, "fencing_generation"):
-            reconcile_kwargs["fencing_generation"] = fencing_generation
+        reconcile_accepts_guard = _supports_kwarg(reconcile_fn, "fencing_guard")
+        reconcile_accepts_gen = _supports_kwarg(reconcile_fn, "fencing_generation")
+        if fencing_guard is not None and reconcile_accepts_guard:
+            reconcile_kwargs["fencing_guard"] = fencing_guard
+        if eff_fencing_generation is not None and reconcile_accepts_gen:
+            reconcile_kwargs["fencing_generation"] = eff_fencing_generation
+        if (fencing_guard is not None and not reconcile_accepts_guard) or (
+            eff_fencing_generation is not None and not reconcile_accepts_gen
+        ):
+            resolve_and_validate_fencing_generation(
+                fencing_guard=fencing_guard,
+                fencing_generation=eff_fencing_generation,
+                expected_scope_hash=expected_scope_hash,
+            )
         rec_out = reconcile_fn(**reconcile_kwargs)
 
         post_score_checkpoint_id = self._current_tail_checkpoint_id(
-            plot_id=p_id, tenant_id=t_id, namespace=namespace, geometry_hash=g_hash
+            plot_id=p_id, tenant_id=t_id, namespace=eff_ns, geometry_hash=g_hash, farm_id=f_id
         )
         checkpoint_unchanged_during_scoring = (
             post_score_checkpoint_id == pre_assimilation_checkpoint_id
@@ -1068,6 +1253,7 @@ class AutonomousWorldModelLifecycle:
             "scored_receipts": list(rec_out.get("scored_receipts") or []),
             "window_dispositions": dict(rec_out.get("window_dispositions") or {}),
             "reconciled_at": rec_out.get("reconciled_at"),
+            "fencing_generation": eff_fencing_generation,
         }
         if stage_callback is not None:
             stage_callback("pre_assimilation_scoring", dict(stage3_scoring))
@@ -1078,7 +1264,7 @@ class AutonomousWorldModelLifecycle:
             "plot_id": p_id,
             "geometry_hash": g_hash,
             "tenant_id": t_id,
-            "namespace": namespace,
+            "namespace": eff_ns,
             "valid_time_T": eff_as_of_iso,
             "knowledge_cutoff_K": eff_as_of_iso,
             "daily_weather": eff_daily_weather,
@@ -1092,19 +1278,28 @@ class AutonomousWorldModelLifecycle:
             "enforce_weather_publication_lag": enforce_weather_publication_lag,
             "strict_weather_availability": strict_weather_availability,
         }
-        if fencing_guard is not None:
-            if _supports_kwarg(recon_fn, "fencing_guard"):
-                recon_kwargs["fencing_guard"] = fencing_guard
-            else:
-                fencing_guard()
-        if fencing_generation is not None and _supports_kwarg(recon_fn, "fencing_generation"):
-            recon_kwargs["fencing_generation"] = fencing_generation
+        if _supports_kwarg(recon_fn, "farm_id"):
+            recon_kwargs["farm_id"] = f_id
+        recon_accepts_guard = _supports_kwarg(recon_fn, "fencing_guard")
+        recon_accepts_gen = _supports_kwarg(recon_fn, "fencing_generation")
+        if fencing_guard is not None and recon_accepts_guard:
+            recon_kwargs["fencing_guard"] = fencing_guard
+        if eff_fencing_generation is not None and recon_accepts_gen:
+            recon_kwargs["fencing_generation"] = eff_fencing_generation
+        if (fencing_guard is not None and not recon_accepts_guard) or (
+            eff_fencing_generation is not None and not recon_accepts_gen
+        ):
+            resolve_and_validate_fencing_generation(
+                fencing_guard=fencing_guard,
+                fencing_generation=eff_fencing_generation,
+                expected_scope_hash=expected_scope_hash,
+            )
         recon_out = recon_fn(**recon_kwargs)
         post_assimilation_checkpoint_id = (
             str(recon_out.get("tail_checkpoint_id"))
             if recon_out.get("tail_checkpoint_id")
             else self._current_tail_checkpoint_id(
-                plot_id=p_id, tenant_id=t_id, namespace=namespace, geometry_hash=g_hash
+                plot_id=p_id, tenant_id=t_id, namespace=eff_ns, geometry_hash=g_hash, farm_id=f_id
             )
         )
         stage4_assimilation = {
@@ -1119,7 +1314,7 @@ class AutonomousWorldModelLifecycle:
                 and post_assimilation_checkpoint_id != pre_assimilation_checkpoint_id
             ),
             "strict_weather_availability": bool(strict_weather_availability),
-            "fencing_generation": fencing_generation,
+            "fencing_generation": eff_fencing_generation,
             "state_means": dict(recon_out.get("state_means") or {}),
             "state_stds": dict(recon_out.get("state_stds") or {}),
         }
@@ -1144,7 +1339,7 @@ class AutonomousWorldModelLifecycle:
                     "farm_id": f_id,
                     "plot_id": p_id,
                     "geometry_hash": g_hash,
-                    "namespace": namespace,
+                    "namespace": eff_ns,
                     "forecast_horizons_days": forecast_horizons_days,
                     "polygon_geojson": polygon_geojson,
                     "daily_weather": eff_daily_weather,
@@ -1159,11 +1354,20 @@ class AutonomousWorldModelLifecycle:
                     "forecast_id_prefix": "auto",
                     "skip_reconstruct_if_fresh": True,
                 }
-                if fencing_guard is not None:
-                    if _supports_kwarg(issue_fn, "fencing_guard"):
-                        issue_kwargs["fencing_guard"] = fencing_guard
-                    else:
-                        fencing_guard()
+                issue_accepts_guard = _supports_kwarg(issue_fn, "fencing_guard")
+                issue_accepts_gen = _supports_kwarg(issue_fn, "fencing_generation")
+                if fencing_guard is not None and issue_accepts_guard:
+                    issue_kwargs["fencing_guard"] = fencing_guard
+                if eff_fencing_generation is not None and issue_accepts_gen:
+                    issue_kwargs["fencing_generation"] = eff_fencing_generation
+                if (fencing_guard is not None and not issue_accepts_guard) or (
+                    eff_fencing_generation is not None and not issue_accepts_gen
+                ):
+                    resolve_and_validate_fencing_generation(
+                        fencing_guard=fencing_guard,
+                        fencing_generation=eff_fencing_generation,
+                        expected_scope_hash=expected_scope_hash,
+                    )
                 issue_out = issue_fn(**issue_kwargs)
                 next_cycle_issued_at = issue_out.get("issued_at")
                 next_cycle_cycle_id = issue_out.get("issuance_cycle_id")
@@ -1186,6 +1390,7 @@ class AutonomousWorldModelLifecycle:
             "strict_weather_availability": bool(strict_weather_availability),
             "skipped_reason": issuance_skipped_reason,
             "legacy_pre_v3_preserved": True,
+            "fencing_generation": eff_fencing_generation,
         }
         if stage_callback is not None:
             stage_callback("next_cycle_issuance", dict(stage5_issuance))
@@ -1234,7 +1439,8 @@ class AutonomousWorldModelLifecycle:
             eff_canonical_grid, frozen_checkpoints = self._load_production_grid_and_frozen_checkpoints(
                 plot_id=p_id,
                 tenant_id=t_id,
-                namespace=namespace,
+                namespace=eff_ns,
+                farm_id=f_id,
                 geometry_hash=g_hash,
                 polygon_geojson=polygon_geojson,
                 recon_out=recon_out,
@@ -1295,10 +1501,16 @@ class AutonomousWorldModelLifecycle:
             "learning_tier": int(learning_proposal.get("learning_tier") or 0),
             "learning_projection_count": learning_projection_count,
             "execution_authority_mode": eff_authority_mode,
-            "fencing_generation": fencing_generation,
+            "fencing_generation": eff_fencing_generation,
             "qualification_status": qualification.get("qualification_status"),
             "qualification_passed": bool(qualification.get("qualification_passed")),
         }
+        if fencing_guard is not None or eff_fencing_generation is not None:
+            resolve_and_validate_fencing_generation(
+                fencing_guard=fencing_guard,
+                fencing_generation=eff_fencing_generation,
+                expected_scope_hash=expected_scope_hash,
+            )
         if stage_callback is not None:
             stage_callback("intelligence_and_learning", dict(stage6_intel))
 
@@ -1331,10 +1543,11 @@ class AutonomousWorldModelLifecycle:
             "farm_id": f_id,
             "plot_id": p_id,
             "geometry_hash": g_hash,
-            "namespace": namespace,
+            "namespace": eff_ns,
             "execution_authority_mode": eff_authority_mode,
             "learning_projection_count": learning_projection_count,
             "learning_execution_mode": learning_execution_mode,
+            "fencing_generation": eff_fencing_generation,
             "scored_before_assimilation": scored_before_assimilation,
             "pre_assimilation_checkpoint_id": pre_assimilation_checkpoint_id,
             "post_assimilation_checkpoint_id": post_assimilation_checkpoint_id,

@@ -20,8 +20,9 @@ Checks:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from .config import (
     CANDIDATE_RESOLUTIONS_M,
@@ -81,29 +82,117 @@ def enforce_asmae_invariants(output) -> List[ASMAEInvariantViolation]:
     return violations
 
 
+# ── 1-3 Helpers: Mask & Finite-Float Validation ─────────────────────────────
+
+def _get_valid_mask(output: Any) -> Any:
+    """Resolve optional 2D parcel/valid mask from output or metadata."""
+    mask = getattr(output, "valid_mask", None)
+    if mask is not None:
+        return mask
+    for container_name in ("grid_spec", "diagnostics"):
+        container = getattr(output, container_name, None)
+        if isinstance(container, dict):
+            mask = (
+                container.get("valid_mask")
+                or container.get("parcel_mask")
+                or container.get("polygon_mask")
+            )
+            if mask is not None:
+                return mask
+    return None
+
+
+def _is_masked_outside(valid_mask: Any, r: int, c: int) -> bool:
+    """Return True only when an explicit mask marks (r, c) outside the parcel."""
+    if valid_mask is None:
+        return False
+    try:
+        return not bool(valid_mask[r][c])
+    except (IndexError, KeyError, TypeError):
+        return False
+
+
+def _coerce_finite_float(val: Any) -> Tuple[bool, Optional[float]]:
+    """Convert numeric scalar to finite float; reject bool, NaN, Inf, non-numeric."""
+    if isinstance(val, bool):
+        return False, None
+    try:
+        fval = float(val)
+    except (TypeError, ValueError):
+        return False, None
+    if not math.isfinite(fval):
+        return False, fval
+    return True, fval
+
+
+def _validate_cell_numeric(
+    val: Any,
+    *,
+    check_name: str,
+    label: str,
+    r: int,
+    c: int,
+    valid_mask: Any,
+    violations: List[ASMAEInvariantViolation],
+) -> Optional[float]:
+    """Validate a grid cell is either explicitly masked None or a finite float."""
+    if val is None:
+        if _is_masked_outside(valid_mask, r, c):
+            return None
+        violations.append(ASMAEInvariantViolation(
+            check_name,
+            "error",
+            f"{label}[{r},{c}] is None outside an explicit masked/outside-parcel position",
+            auto_fixed=False,
+        ))
+        return None
+    is_finite, fval = _coerce_finite_float(val)
+    if not is_finite or fval is None:
+        violations.append(ASMAEInvariantViolation(
+            check_name,
+            "error",
+            f"{label}[{r},{c}]={val!r} is non-finite or non-numeric",
+            auto_fixed=False,
+        ))
+        return None
+    return fval
+
+
 # ── 1. State bounds ─────────────────────────────────────────────────────────
 
 def _check_state_bounds(output) -> List[ASMAEInvariantViolation]:
-    """Clamp raster map values to physical bounds."""
-    violations = []
+    """Clamp raster map values to physical bounds; fail closed on None/NaN/Inf."""
+    violations: List[ASMAEInvariantViolation] = []
+    valid_mask = _get_valid_mask(output)
     for state_name, grid in (output.raster_maps or {}).items():
         if state_name not in STATE_BOUNDS:
             continue
         lo, hi = STATE_BOUNDS[state_name]
         for r, row in enumerate(grid):
             for c, val in enumerate(row):
-                if val < lo:
+                fval = _validate_cell_numeric(
+                    val,
+                    check_name="state_bounds",
+                    label=state_name,
+                    r=r,
+                    c=c,
+                    valid_mask=valid_mask,
+                    violations=violations,
+                )
+                if fval is None:
+                    continue
+                if fval < lo:
                     grid[r][c] = lo
                     violations.append(ASMAEInvariantViolation(
                         "state_bounds", "warning",
-                        f"{state_name}[{r},{c}]={val:.4f} < {lo} → clamped",
+                        f"{state_name}[{r},{c}]={fval:.4f} < {lo} → clamped",
                         auto_fixed=True,
                     ))
-                elif val > hi:
+                elif fval > hi:
                     grid[r][c] = hi
                     violations.append(ASMAEInvariantViolation(
                         "state_bounds", "warning",
-                        f"{state_name}[{r},{c}]={val:.4f} > {hi} → clamped",
+                        f"{state_name}[{r},{c}]={fval:.4f} > {hi} → clamped",
                         auto_fixed=True,
                     ))
     return violations
@@ -112,16 +201,28 @@ def _check_state_bounds(output) -> List[ASMAEInvariantViolation]:
 # ── 2. Uncertainty positive ─────────────────────────────────────────────────
 
 def _check_uncertainty_positive(output) -> List[ASMAEInvariantViolation]:
-    """All uncertainty values must be > 0."""
-    violations = []
+    """All uncertainty values must be finite and > 0; fail closed on None/NaN/Inf."""
+    violations: List[ASMAEInvariantViolation] = []
+    valid_mask = _get_valid_mask(output)
     for state_name, grid in (output.uncertainty_maps or {}).items():
         for r, row in enumerate(grid):
             for c, val in enumerate(row):
-                if val <= 0.0:
+                fval = _validate_cell_numeric(
+                    val,
+                    check_name="uncertainty_positive",
+                    label=f"uncertainty[{state_name}]",
+                    r=r,
+                    c=c,
+                    valid_mask=valid_mask,
+                    violations=violations,
+                )
+                if fval is None:
+                    continue
+                if fval <= 0.0:
                     grid[r][c] = 0.001
                     violations.append(ASMAEInvariantViolation(
                         "uncertainty_positive", "warning",
-                        f"uncertainty[{state_name}][{r},{c}]={val:.6f} ≤ 0 → set to 0.001",
+                        f"uncertainty[{state_name}][{r},{c}]={fval:.6f} ≤ 0 → set to 0.001",
                         auto_fixed=True,
                     ))
     return violations
@@ -130,23 +231,35 @@ def _check_uncertainty_positive(output) -> List[ASMAEInvariantViolation]:
 # ── 3. Confidence bounds ───────────────────────────────────────────────────
 
 def _check_confidence_bounds(output) -> List[ASMAEInvariantViolation]:
-    """Confidence values must be in [0, 1]."""
-    violations = []
+    """Confidence values must be finite and in [0, 1]; fail closed on None/NaN/Inf."""
+    violations: List[ASMAEInvariantViolation] = []
+    valid_mask = _get_valid_mask(output)
     for state_name, grid in (output.confidence_maps or {}).items():
         for r, row in enumerate(grid):
             for c, val in enumerate(row):
-                if val < 0.0:
+                fval = _validate_cell_numeric(
+                    val,
+                    check_name="confidence_bounds",
+                    label=f"confidence[{state_name}]",
+                    r=r,
+                    c=c,
+                    valid_mask=valid_mask,
+                    violations=violations,
+                )
+                if fval is None:
+                    continue
+                if fval < 0.0:
                     grid[r][c] = 0.0
                     violations.append(ASMAEInvariantViolation(
                         "confidence_bounds", "warning",
-                        f"confidence[{state_name}][{r},{c}]={val:.4f} → clamped to 0",
+                        f"confidence[{state_name}][{r},{c}]={fval:.4f} → clamped to 0",
                         auto_fixed=True,
                     ))
-                elif val > 1.0:
+                elif fval > 1.0:
                     grid[r][c] = 1.0
                     violations.append(ASMAEInvariantViolation(
                         "confidence_bounds", "warning",
-                        f"confidence[{state_name}][{r},{c}]={val:.4f} → clamped to 1",
+                        f"confidence[{state_name}][{r},{c}]={fval:.4f} → clamped to 1",
                         auto_fixed=True,
                     ))
     return violations

@@ -246,18 +246,31 @@ class ArchiveBootstrapService:
         reconcile.setdefault("rejected_windows_count", 0)
         reconcile.setdefault("quarantined_duplicates", [])
         reconcile.setdefault("excluded_scenes", [])
-        seen_scene_keys = set(reconcile.get("seen_scene_keys") or [])
-        if not seen_scene_keys:
-            try:
-                for ev in self.worldline.load_all_events(plot_id, tenant_id, namespace):
-                    if ev.get("event_type") == "OBSERVATION_QUALIFIED":
-                        oq = (ev.get("payload") or {}).get("observation_qualified") or {}
-                        sid = str(oq.get("scene_id") or "")
-                        acq = str(oq.get("acquisition_time") or "")
-                        if sid:
-                            seen_scene_keys.add(f"{sid}|{acq[:19]}")
-            except Exception:
-                pass
+        target_gh = str(geometry_hash or "").strip()
+        checkpoint_gh = str(checkpoint.geometry_hash or "").strip()
+        seen_scene_keys = (
+            set(reconcile.get("seen_scene_keys") or [])
+            if (not target_gh or not checkpoint_gh or checkpoint_gh == target_gh)
+            else set()
+        )
+        try:
+            for ev in self.worldline.load_all_events(plot_id, tenant_id, namespace):
+                if ev.get("event_type") == "OBSERVATION_QUALIFIED":
+                    oq = (ev.get("payload") or {}).get("observation_qualified") or {}
+                    ev_gh = str(oq.get("geometry_hash") or ev.get("geometry_hash") or "").strip()
+                    if target_gh and ev_gh and ev_gh != target_gh:
+                        continue
+                    sid = str(oq.get("scene_id") or "")
+                    acq = str(oq.get("acquisition_time") or "")
+                    if sid:
+                        seen_scene_keys.add(f"{sid}|{acq[:19]}")
+        except Exception:
+            pass
+        if seen_scene_keys:
+            reconcile["deduplicated_scene_count"] = max(
+                len(seen_scene_keys),
+                int(reconcile.get("admitted_unique_count", 0)),
+            )
 
         cursor_dt = _parse_utc_iso(checkpoint.current_cursor)
         start_dt = _parse_utc_iso(start_iso)
@@ -370,8 +383,10 @@ class ArchiveBootstrapService:
                             reconcile["admitted_unique_count"] = int(
                                 reconcile.get("admitted_unique_count", 0)
                             ) + 1
-                            reconcile["deduplicated_scene_count"] = len(seen_scene_keys) or reconcile["admitted_unique_count"]
 
+                reconcile["deduplicated_scene_count"] = (
+                    len(seen_scene_keys) or int(reconcile.get("admitted_unique_count", 0))
+                )
                 reconcile["seen_scene_keys"] = sorted(seen_scene_keys)[-500:]
                 checkpoint.manifest_reconciliation = reconcile
 

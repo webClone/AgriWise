@@ -34,8 +34,10 @@ from .job_manifest import (
 from .evidence_capability import CapabilityPlanIdentityError
 from .code_lineage import operational_build_receipt, scientific_source_digest
 from services.agribrain.common.plot_namespace import (
+    LeaseLostError,
     PlotNamespace,
     _coerce_namespace,
+    is_placeholder_identifier,
     namespace_payload,
 )
 
@@ -48,6 +50,10 @@ LEASE_SECONDS = int(os.environ.get("ASMAE_LEASE_SECONDS", "600"))
 LAUNCH_COOLDOWN_SECONDS = 15
 RESERVATION_STALE_SECONDS = 30
 MAX_EXECUTION_ATTEMPTS = 3
+DEFAULT_ENGINE_HARD_TIMEOUT_MS = 1200000.0
+ENGINE_HARD_TIMEOUT_MS = float(
+    os.environ.get("ASMAE_MAX_EXECUTION_TIMEOUT_MS", str(DEFAULT_ENGINE_HARD_TIMEOUT_MS))
+)
 PROCESS_HARD_TIMEOUT_SECONDS = float(
     os.environ.get("ASMAE_PROCESS_HARD_TIMEOUT_SECONDS", "1800")
 )
@@ -228,10 +234,70 @@ TERMINAL_STATUSES: FrozenSet[str] = frozenset(
 _JOB_ID = re.compile(r"^(?:[0-9a-f]{24}|job_[a-zA-Z0-9_-]{8,32})$")
 
 
-class LeaseLostError(RuntimeError):
-    '''Raised when a worker no longer owns the durable commit fence.'''
+def _resolve_strict_worldline_identity(
+    *,
+    payload: Optional[Dict[str, Any]] = None,
+    context: Optional[Dict[str, Any]] = None,
+    require_evidence_set_hash: bool = False,
+) -> Tuple[Optional[Dict[str, str]], list[str]]:
+    """Resolve canonical worldline scope without ever fabricating placeholder IDs."""
+    pay = payload if isinstance(payload, dict) else {}
+    ctx = context if isinstance(context, dict) else {}
+    pns = pay.get("plot_namespace") or ctx.get("plot_namespace")
+    pns_tenant = pns.get("tenant_id") if isinstance(pns, dict) else getattr(pns, "tenant_id", "")
+    pns_farm = pns.get("farm_id") if isinstance(pns, dict) else getattr(pns, "farm_id", "")
+    pns_plot = pns.get("plot_id") if isinstance(pns, dict) else getattr(pns, "plot_id", "")
 
-    worker_lease_lost = True
+    raw_plot = str(pay.get("plot_id") or ctx.get("plot_id") or pns_plot or "").strip()
+    raw_geom = str(
+        pay.get("geometry_hash")
+        or (pay.get("scientific_identity") or {}).get("geometry_hash")
+        or ctx.get("geometry_hash")
+        or ""
+    ).strip()
+    raw_tenant = str(ctx.get("tenant_id") or pay.get("tenant_id") or pns_tenant or "").strip()
+    raw_farm = str(ctx.get("farm_id") or pay.get("farm_id") or pns_farm or "").strip()
+    raw_ns = str(ctx.get("worldline_namespace") or pay.get("worldline_namespace") or "").strip()
+
+    missing: list[str] = []
+    if is_placeholder_identifier(raw_plot):
+        missing.append("plot_id")
+    if is_placeholder_identifier(raw_geom):
+        missing.append("geometry_hash")
+    if is_placeholder_identifier(raw_tenant):
+        missing.append("tenant_id")
+
+    has_valid_farm = not is_placeholder_identifier(raw_farm)
+    if raw_ns and not is_placeholder_identifier(raw_ns):
+        eff_ns = raw_ns
+    elif has_valid_farm:
+        eff_ns = raw_farm
+    else:
+        eff_ns = ""
+        missing.append("worldline_namespace")
+
+    raw_evidence_hash = str(
+        pay.get("context_hash")
+        or (pay.get("scientific_identity") or {}).get("context_hash")
+        or pay.get("manifest_hash")
+        or ""
+    ).strip()
+    if require_evidence_set_hash and is_placeholder_identifier(raw_evidence_hash):
+        missing.append("evidence_set_hash")
+
+    if missing:
+        return None, missing
+
+    resolved: Dict[str, str] = {
+        "plot_id": raw_plot,
+        "geometry_hash": raw_geom,
+        "tenant_id": raw_tenant,
+        "farm_id": raw_farm if has_valid_farm else "",
+        "namespace": eff_ns,
+    }
+    if require_evidence_set_hash:
+        resolved["evidence_set_hash"] = raw_evidence_hash
+    return resolved, []
 
 
 @dataclass(frozen=True)
@@ -298,14 +364,18 @@ def _atomic_json(path: Path, payload: Dict[str, Any]) -> None:
 
 @contextmanager
 def _record_lock(path: Path, timeout_seconds: float = 15.0):
-    """Cross-process write lock with stale-owner recovery."""
+    """Cross-process write lock with owner-verified release and stale-owner recovery."""
     lock_path = path.with_name(path.name + ".write.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    owner_token = f"{os.getpid()}:{threading.get_ident()}:{uuid.uuid4().hex}"
     deadline = time.monotonic() + timeout_seconds
     while True:
         try:
             fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(f"{os.getpid()}:{threading.get_ident()}:{time.time()}")
+                handle.write(owner_token)
+                handle.flush()
+                os.fsync(handle.fileno())
             break
         except FileExistsError:
             try:
@@ -320,7 +390,12 @@ def _record_lock(path: Path, timeout_seconds: float = 15.0):
     try:
         yield
     finally:
-        lock_path.unlink(missing_ok=True)
+        try:
+            current_owner = lock_path.read_text(encoding="utf-8").strip()
+            if current_owner == owner_token:
+                lock_path.unlink(missing_ok=True)
+        except (FileNotFoundError, OSError):
+            pass
 
 
 def _update_job(
@@ -330,6 +405,8 @@ def _update_job(
     expected_lease_token: Any = _UNSET,
     expected_lease_generation: Optional[int] = None,
     expected_launch_token: Any = _UNSET,
+    expected_reservation_owner_token: Any = _UNSET,
+    expected_reservation_generation: Optional[int] = None,
     expected_statuses: Optional[FrozenSet[str]] = None,
     **changes: Any,
 ) -> Dict[str, Any]:
@@ -366,6 +443,17 @@ def _update_job(
             and payload.get('launch_token') != expected_launch_token
         ):
             raise LeaseLostError('worker launch token is no longer current')
+        if (
+            expected_reservation_owner_token is not _UNSET
+            and payload.get('reservation_owner_token') != expected_reservation_owner_token
+        ):
+            raise LeaseLostError('reservation owner token is no longer current')
+        if (
+            expected_reservation_generation is not None
+            and int(payload.get('reservation_generation', 0) or 0)
+            != expected_reservation_generation
+        ):
+            raise LeaseLostError('reservation generation is no longer current')
         if expected_statuses and str(payload.get('status')) not in expected_statuses:
             raise LeaseLostError(
                 f"worker cannot update terminal status {payload.get('status')}"
@@ -428,6 +516,8 @@ def _completed_compatible(
     snapshot_id = existing.get("final_snapshot_id")
     from .snapshot_store import snapshot_is_compatible
 
+    existing_tenant = str(existing.get("tenant_id") or "").strip() or None
+    existing_farm = str(existing.get("farm_id") or "").strip() or None
     if not snapshot_is_compatible(
         str(existing.get("plot_id", "")),
         geometry_hash=str(identity.get("geometry_hash", "")),
@@ -435,15 +525,25 @@ def _completed_compatible(
         crop_posterior_lineage=str(
             identity.get("crop_posterior_lineage", "")
         ),
+        tenant_id=existing_tenant,
+        farm_id=existing_farm,
     ):
         return False, "completed_job_snapshot_is_obsolete"
     if existing.get("reintegration_required"):
         from .plot_snapshot_store import load_latest_plot_snapshot
 
-        plot_snapshot = load_latest_plot_snapshot(
-            str(existing.get("plot_id", "")),
-            str(identity.get("geometry_hash", "")),
-        )
+        try:
+            existing_ns = _coerce_namespace(
+                existing.get("plot_namespace") or existing.get("plot_id", ""),
+                tenant_id=str(existing.get("tenant_id") or ""),
+                farm_id=str(existing.get("farm_id") or ""),
+            )
+            plot_snapshot = load_latest_plot_snapshot(
+                existing_ns,
+                str(identity.get("geometry_hash", "")),
+            )
+        except ValueError:
+            plot_snapshot = None
         if not plot_snapshot or plot_snapshot.get("snapshot_id") != snapshot_id:
             return False, "completed_job_downstream_snapshot_is_obsolete"
     return True, "compatible"
@@ -627,7 +727,7 @@ def latest_compatible_job(
             job_cap_hash = str(sid.get("capability_plan_hash", ""))
             if job_cap_hash != capability_plan_hash:
                 continue
-        if payload.get("superseded"):
+        if payload.get("superseded") or _canonical_status(payload.get("status")) == "superseded":
             continue
         matches.append(payload)
     if not matches:
@@ -720,7 +820,11 @@ def _enqueue_standard_job_locked(
     # Reserve a previously unseen scientific identity with O_EXCL. Other API
     # processes wait for the owner to publish the manifest/job record instead
     # of concurrently overwriting it.
+    reservation_owner_token: Optional[str] = None
+    reservation_generation: Optional[int] = None
     if not existing and not job_path.exists():
+        reservation_owner_token = uuid.uuid4().hex
+        reservation_generation = 1
         reservation = {
             "job_id": job_id,
             "plot_namespace": namespace_payload(namespace),
@@ -731,6 +835,8 @@ def _enqueue_standard_job_locked(
             "request_lineage_id": request_lineage_id,
             "status": "reserving",
             "stage": "identity_reserved",
+            "reservation_owner_token": reservation_owner_token,
+            "reservation_generation": reservation_generation,
             "created_at": _now().isoformat(),
             "updated_at": _now().isoformat(),
             "scientific_identity": identity,
@@ -745,6 +851,8 @@ def _enqueue_standard_job_locked(
             existing = reservation
             owns_reservation = True
         except OSError:
+            reservation_owner_token = None
+            reservation_generation = None
             # Windows may report EACCES/WinError 5 instead of EEXIST when
             # another thread/process has just created and is still flushing
             # the O_EXCL reservation.  It is contention only when the target
@@ -798,29 +906,38 @@ def _enqueue_standard_job_locked(
         if _reservation_is_stale(existing):
             with _record_lock(job_path):
                 current = _read_json(job_path)
-                if _reservation_is_stale(current):
+                if current and _reservation_is_stale(current):
+                    reservation_owner_token = uuid.uuid4().hex
+                    reservation_generation = int(
+                        current.get("reservation_generation", 0) or 0
+                    ) + 1
+                    now_iso = _now().isoformat()
+                    current["reservation_owner_token"] = reservation_owner_token
+                    current["reservation_generation"] = reservation_generation
+                    current["updated_at"] = now_iso
+                    current["revision"] = int(current.get("revision", 0) or 0) + 1
+                    _atomic_json(job_path, current)
                     existing = current
                     owns_reservation = True
-        for _ in range(200):
-            if owns_reservation:
-                break
-            time.sleep(0.025)
-            published = _read_json(job_path)
-            if published and published.get("status") != "reserving":
-                return enqueue_standard_job(namespace, run_id, context, config)
-        return {
-            "job_id": job_id,
-            "run_id": execution_run_id,
-            "request_lineage_id": request_lineage_id,
-            "status": "queued",
-            "stage": "identity_reserved",
-            "job_ref": str(job_path),
-            "manifest_ref": manifest_path.name,
-            "deduplicated": True,
-            "compatibility": "reservation_pending",
-            "progress_pct": 0,
-            "final_snapshot_id": None,
-        }
+        if not owns_reservation:
+            for _ in range(200):
+                time.sleep(0.025)
+                published = _read_json(job_path)
+                if published and published.get("status") != "reserving":
+                    return enqueue_standard_job(namespace, run_id, context, config)
+            return {
+                "job_id": job_id,
+                "run_id": execution_run_id,
+                "request_lineage_id": request_lineage_id,
+                "status": "queued",
+                "stage": "identity_reserved",
+                "job_ref": str(job_path),
+                "manifest_ref": manifest_path.name,
+                "deduplicated": True,
+                "compatibility": "reservation_pending",
+                "progress_pct": 0,
+                "final_snapshot_id": None,
+            }
 
     if existing.get("status") in {
         "queued",
@@ -960,6 +1077,10 @@ def _enqueue_standard_job_locked(
             identity=identity,
         )
         attempts = int(existing.get("attempts", 0) or 0)
+        fence_kwargs: Dict[str, Any] = {}
+        if owns_reservation and reservation_owner_token is not None:
+            fence_kwargs["expected_reservation_owner_token"] = reservation_owner_token
+            fence_kwargs["expected_reservation_generation"] = reservation_generation
         _update_job(
             job_path,
             mode="standard",
@@ -983,16 +1104,30 @@ def _enqueue_standard_job_locked(
             compatibility="current",
             evidence_capability_contract_version=EVIDENCE_CAPABILITY_CONTRACT_VERSION,
             capability_plan_hash=identity.get("capability_plan_hash"),
+            **fence_kwargs,
         )
+    except LeaseLostError:
+        return enqueue_standard_job(namespace, run_id, context, config)
     except Exception as exc:
-        _update_job(
-            job_path,
-            status='failed',
-            stage="manifest_publication_failed",
-            reason=str(exc),
-            retry_classification="retryable_launch",
-            recoverable=True,
-        )
+        try:
+            _update_job(
+                job_path,
+                status='failed',
+                stage="manifest_publication_failed",
+                reason=str(exc),
+                retry_classification="retryable_launch",
+                recoverable=True,
+                **(
+                    {
+                        "expected_reservation_owner_token": reservation_owner_token,
+                        "expected_reservation_generation": reservation_generation,
+                    }
+                    if owns_reservation and reservation_owner_token is not None
+                    else {}
+                ),
+            )
+        except LeaseLostError:
+            pass
         raise
     spawn_worker(job_path)
     return {
@@ -1275,12 +1410,7 @@ def _lease_expired(payload: Dict[str, Any]) -> bool:
     expires_at = _parse_timestamp(payload.get('lease_expires_at'))
     if expires_at is None:
         return True
-    if expires_at <= _now():
-        worker_pid = payload.get('worker_pid')
-        if worker_pid and is_pid_alive(int(worker_pid)):
-            return False
-        return True
-    return False
+    return expires_at <= _now()
 
 
 def _recovery_attempt_count(payload: Dict[str, Any]) -> int:
@@ -1308,27 +1438,36 @@ def _commit_job_lifecycle_event(
     try:
         saved = load_job_manifest(_manifest_for_job(job_path, payload))
         context = dict(saved.get('context') or {})
-        geometry_hash = str(
-            payload.get('geometry_hash')
-            or (saved.get('identity') or {}).get('geometry_hash')
-            or ''
+        wl_id, missing = _resolve_strict_worldline_identity(
+            payload=payload,
+            context=context,
         )
-        if not geometry_hash:
+        if wl_id is None:
+            _append_job_event(
+                job_path,
+                'worldline_lifecycle_lineage_incomplete',
+                event_type=event_type,
+                failure_lineage_incomplete=True,
+                missing_identity_fields=missing,
+            )
             return None
         from services.agribrain.world_model.canonical_worldline import (
             CanonicalWorldlineService,
         )
 
         event_time = _now().isoformat()
-        event = CanonicalWorldlineService().commit_event(
-            plot_id=str(payload.get('plot_id') or ''),
+        event = CanonicalWorldlineService(
+            root=context.get('worldline_root')
+        ).commit_event(
+            plot_id=wl_id['plot_id'],
             event_type=event_type,
-            geometry_hash=geometry_hash,
+            geometry_hash=wl_id['geometry_hash'],
             authority='DIAGNOSTIC_NO_STATE_UPDATE',
             effective_at=event_time,
             observation_or_valid_time=event_time,
-            tenant_id=str(context.get('tenant_id') or 'default_tenant'),
-            namespace=str(context.get('worldline_namespace') or 'default'),
+            tenant_id=wl_id['tenant_id'],
+            farm_id=wl_id['farm_id'] or None,
+            namespace=wl_id['namespace'],
             payload={
                 'job_id': payload.get('job_id'),
                 'run_id': payload.get('run_id'),
@@ -1600,7 +1739,14 @@ def _validate_result(
     if str(result.get("plot_id", "")) != str(payload.get("plot_id", "")):
         raise ManifestError("worker result plot identity mismatch")
     status = str(result.get("status", ""))
-    if status not in {"success", "partial", "unavailable", "error", "failed_spatial_timeout"}:
+    if status not in {
+        "success",
+        "partial",
+        "unavailable",
+        "error",
+        "failed_spatial_timeout",
+        "failed_spatial_fallback",
+    }:
         raise ManifestError(f"worker result has invalid status: {status}")
     if status in {"success", "partial"}:
         if not isinstance(result.get("plot_state_artifact"), dict):
@@ -1608,6 +1754,12 @@ def _validate_result(
         snapshot_id = result.get("snapshot_id")
         from .snapshot_store import snapshot_is_compatible
 
+        scoped_tenant = str(
+            payload.get("tenant_id") or result.get("tenant_id") or ""
+        ).strip() or None
+        scoped_farm = str(
+            payload.get("farm_id") or result.get("farm_id") or ""
+        ).strip() or None
         if not snapshot_is_compatible(
             str(payload.get("plot_id", "")),
             geometry_hash=str(identity.get("geometry_hash", "")),
@@ -1615,6 +1767,8 @@ def _validate_result(
             crop_posterior_lineage=str(
                 identity.get("crop_posterior_lineage", "")
             ),
+            tenant_id=scoped_tenant,
+            farm_id=scoped_farm,
         ):
             raise ManifestError(
                 "completed worker result has no compatible canonical snapshot"
@@ -1666,6 +1820,18 @@ def _commit_job_evidence(
     )
 
     context = dict(saved.get("context") or {})
+    wl_id, missing = _resolve_strict_worldline_identity(
+        payload=payload,
+        context=context,
+    )
+    if wl_id is None:
+        logger.warning(
+            "Skipping canonical worldline evidence commit for job %s due to incomplete identity: %s",
+            payload.get("job_id"),
+            missing,
+        )
+        result["failure_lineage_incomplete"] = True
+        return None
     valid_time = _required_scientific_valid_time(result, context, payload)
     authority = (
         str(result.get("authority_level") or "PRODUCTION_ASSIMILATED")
@@ -1673,15 +1839,18 @@ def _commit_job_evidence(
         else "DIAGNOSTIC_NO_STATE_UPDATE"
     )
     event_type = _completed_result_event_type(result)
-    event = CanonicalWorldlineService().commit_event(
-        plot_id=str(payload.get("plot_id", "")),
+    event = CanonicalWorldlineService(
+        root=context.get("worldline_root")
+    ).commit_event(
+        plot_id=wl_id["plot_id"],
         event_type=event_type,
-        geometry_hash=str(payload.get("geometry_hash", "") or ""),
+        geometry_hash=wl_id["geometry_hash"],
         authority=str(authority),
         effective_at=valid_time,
         observation_or_valid_time=valid_time,
-        tenant_id=str(context.get("tenant_id") or "default_tenant"),
-        namespace=str(context.get("worldline_namespace") or "default"),
+        tenant_id=wl_id["tenant_id"],
+        farm_id=wl_id["farm_id"] or None,
+        namespace=wl_id["namespace"],
         parent_event_ids=[
             str(value) for value in [result.get("worldline_event_id")]
             if value
@@ -1732,30 +1901,56 @@ def _completed_result_event_type(result: Dict[str, Any]) -> str:
 
 
 def _commit_job_failure_event(
-    result: Dict[str, Any], payload: Dict[str, Any], saved: Dict[str, Any]
+    result: Dict[str, Any],
+    payload: Dict[str, Any],
+    saved: Dict[str, Any],
+    *,
+    job_path: Optional[Path] = None,
 ) -> Tuple[str, Optional[str]]:
     try:
         from services.agribrain.world_model.canonical_worldline import (
             CanonicalWorldlineService,
         )
         context = dict(saved.get("context") or {})
-        valid_time = datetime.now(timezone.utc).isoformat()
         job_id = str(payload.get("job_id", ""))
         run_id = str(payload.get("run_id") or context.get("run_id") or "")
         reason = str(result.get("reason") or "execution_failed")
+        wl_id, missing = _resolve_strict_worldline_identity(
+            payload=payload,
+            context=context,
+        )
+        if wl_id is None:
+            logger.warning(
+                "Skipping canonical worldline failure commit for job %s due to incomplete identity: %s",
+                job_id,
+                missing,
+            )
+            if job_path is not None:
+                _append_job_event(
+                    job_path,
+                    "worldline_failure_lineage_incomplete",
+                    failure_lineage_incomplete=True,
+                    missing_identity_fields=missing,
+                    reason=reason,
+                )
+            return "lineage_incomplete", None
+        valid_time = _required_scientific_valid_time(result, context, payload)
         idempotency_key = (
             f"{job_id}:{run_id}:"
             f"{hashlib.sha256(reason.encode('utf-8')).hexdigest()[:16]}"
         )
-        event = CanonicalWorldlineService().commit_event(
-            plot_id=str(payload.get("plot_id", "")),
+        event = CanonicalWorldlineService(
+            root=context.get("worldline_root")
+        ).commit_event(
+            plot_id=wl_id["plot_id"],
             event_type="ASMAE_SPATIAL_REFRESH_FAILED",
-            geometry_hash=str(payload.get("geometry_hash", "") or context.get("geometry_hash") or "f750290c"),
+            geometry_hash=wl_id["geometry_hash"],
             authority="FAIL_CLOSED",
             effective_at=valid_time,
             observation_or_valid_time=valid_time,
-            tenant_id=str(context.get("tenant_id") or "default_tenant"),
-            namespace=str(context.get("worldline_namespace") or "default"),
+            tenant_id=wl_id["tenant_id"],
+            farm_id=wl_id["farm_id"] or None,
+            namespace=wl_id["namespace"],
             payload={
                 "job_id": job_id,
                 "run_id": run_id,
@@ -1826,7 +2021,14 @@ def _finalize_supervised_timeout(
     except Exception as exc:
         logger.warning("Could not load manifest for timeout lineage: %s", exc)
         saved = {}
-    _commit_job_failure_event(result, terminal, saved)
+    lineage_status, _ = _commit_job_failure_event(
+        result, terminal, saved, job_path=job_path
+    )
+    if lineage_status == "lineage_incomplete":
+        try:
+            _update_job(job_path, failure_lineage_incomplete=True)
+        except Exception:
+            pass
 
 
 def _finalize_supervised_process_exit(
@@ -1883,7 +2085,14 @@ def _finalize_supervised_process_exit(
     except Exception as exc:
         logger.warning("Could not load manifest for process crash lineage: %s", exc)
         saved = {}
-    _commit_job_failure_event(result, terminal, saved)
+    lineage_status, _ = _commit_job_failure_event(
+        result, terminal, saved, job_path=job_path
+    )
+    if lineage_status == "lineage_incomplete":
+        try:
+            _update_job(job_path, failure_lineage_incomplete=True)
+        except Exception:
+            pass
 
 
 def supervise_job(job_path: Path, launch_token: str) -> None:
@@ -1896,6 +2105,17 @@ def supervise_job(job_path: Path, launch_token: str) -> None:
         new_paths.append(current_pythonpath)
     environment["PYTHONPATH"] = os.pathsep.join(new_paths)
     environment["ASMAE_JOBS_DIR"] = str(JOBS_DIR)
+    # Reconcile in-process engine timeout strictly below supervisor hard timeout
+    # when running under normal production timeouts (>= 30s).
+    if PROCESS_HARD_TIMEOUT_SECONDS >= 30.0:
+        max_coop_ms = max(
+            1000.0,
+            (PROCESS_HARD_TIMEOUT_SECONDS - max(5.0, PROCESS_TERMINATE_GRACE_SECONDS)) * 1000.0,
+        )
+        configured_ms = float(
+            environment.get("ASMAE_MAX_EXECUTION_TIMEOUT_MS", str(DEFAULT_ENGINE_HARD_TIMEOUT_MS))
+        )
+        environment["ASMAE_MAX_EXECUTION_TIMEOUT_MS"] = str(min(configured_ms, max_coop_ms))
     started = time.monotonic()
     child = subprocess.Popen(
         [
@@ -2142,6 +2362,8 @@ def run_job(job_path: Path, launch_token: Optional[str] = None) -> None:
                         or ""
                     ),
                     snapshot_id=str(payload.get("final_snapshot_id") or ""),
+                    tenant_id=str(payload.get("tenant_id") or "").strip() or None,
+                    farm_id=str(payload.get("farm_id") or "").strip() or None,
                 )
             except SnapshotIntegrityError as exc:
                 raise ManifestError(
@@ -2307,27 +2529,54 @@ def run_job(job_path: Path, launch_token: Optional[str] = None) -> None:
                     "snapshot_ref": result.get("snapshot_ref"),
                 }
             terminal = "completed"
-        elif result_status == "partial" and is_spatial_failure:
-            # Spatial execution failed (timeout/chain integrity) — durable job is FAILED
+        elif is_spatial_failure:
+            # Spatial execution failed (timeout/fallback/chain integrity) — durable job is FAILED
             reintegration = {"status": "not_applicable"}
             terminal = "failed"
-            _commit_job_failure_event(result, payload, saved)
+            lineage_status, _ = _commit_job_failure_event(
+                result, payload, saved, job_path=job_path
+            )
+            if lineage_status == "lineage_incomplete":
+                result["failure_lineage_incomplete"] = True
             _append_job_event(
                 job_path, "worker_spatial_execution_failed",
                 status="failed", result_status=result_status,
                 failure_code=_result_diag.get("failure_code", "SPATIAL_EXECUTION_FAILURE"),
                 reason=result.get("reason") or _result_diag.get("reason"),
+                failure_lineage_incomplete=bool(result.get("failure_lineage_incomplete", False)),
             )
         elif result_status == "unavailable":
             reintegration = {"status": "not_applicable"}
             terminal = 'failed'
-            _commit_job_failure_event(result, payload, saved)
-            _append_job_event(job_path, "worker_execution_failed", status="failed", result_status=result_status, reason=result.get("reason"))
+            lineage_status, _ = _commit_job_failure_event(
+                result, payload, saved, job_path=job_path
+            )
+            if lineage_status == "lineage_incomplete":
+                result["failure_lineage_incomplete"] = True
+            _append_job_event(
+                job_path,
+                "worker_execution_failed",
+                status="failed",
+                result_status=result_status,
+                reason=result.get("reason"),
+                failure_lineage_incomplete=bool(result.get("failure_lineage_incomplete", False)),
+            )
         else:
             reintegration = {"status": "not_applicable"}
             terminal = "failed"
-            _commit_job_failure_event(result, payload, saved)
-            _append_job_event(job_path, "worker_execution_failed", status="failed", result_status=result_status, reason=result.get("reason"))
+            lineage_status, _ = _commit_job_failure_event(
+                result, payload, saved, job_path=job_path
+            )
+            if lineage_status == "lineage_incomplete":
+                result["failure_lineage_incomplete"] = True
+            _append_job_event(
+                job_path,
+                "worker_execution_failed",
+                status="failed",
+                result_status=result_status,
+                reason=result.get("reason"),
+                failure_lineage_incomplete=bool(result.get("failure_lineage_incomplete", False)),
+            )
 
         stop_heartbeat.set()
         if heartbeat_thread:
@@ -2381,6 +2630,11 @@ def run_job(job_path: Path, launch_token: Optional[str] = None) -> None:
             lease_owner=None,
             recoverable=False,
             attempt_summary=attempt_summary,
+            **(
+                {"failure_lineage_incomplete": True}
+                if result.get("failure_lineage_incomplete")
+                else {}
+            ),
         )
         _append_job_event(
             job_path,
@@ -2469,38 +2723,65 @@ def run_job(job_path: Path, launch_token: Optional[str] = None) -> None:
         )
         try:
             from services.agribrain.world_model.canonical_worldline import CanonicalWorldlineService, WorldlineEventProposal
-            svc = CanonicalWorldlineService()
-            failure_effective_at = _now().isoformat()
             failure_context = dict(saved.get("context") or {})
-            failure_valid_time = _required_scientific_valid_time(
-                {}, failure_context, current
+            wl_id, missing = _resolve_strict_worldline_identity(
+                payload=current,
+                context=failure_context,
+                require_evidence_set_hash=True,
             )
-            proposal = WorldlineEventProposal(
-                event_type="ASMAE_SPATIAL_REFRESH_FAILED",
-                payload={
-                    "job_id": current.get("job_id"),
-                    "manifest_hash": current.get("manifest_hash"),
-                    "failure_class": (
-                        "CAPABILITY_PLAN_IDENTITY_MISMATCH"
-                        if deterministic_contract_failure
-                        else "WORKER_EXECUTION_FAILURE"
-                    ),
-                    "error": str(exc),
-                    "retryable": classification == "retryable_execution",
-                },
-                geometry_version=str(current.get("geometry_hash") or "g1"),
-                evidence_set_hash=str(current.get("context_hash") or "e1"),
-                model_version="asmae_v0.5.0",
-                authority_ref="DIAGNOSTIC_NO_STATE_UPDATE",
-                observation_or_valid_time=failure_valid_time,
-            )
-            svc.commit_proposal(
-                plot_id=current.get("plot_id", "default_plot"),
-                proposal=proposal,
-                effective_at=failure_effective_at,
-                tenant_id=str(failure_context.get("tenant_id") or "default_tenant"),
-                namespace=str(failure_context.get("worldline_namespace") or "default"),
-            )
+            if wl_id is None:
+                logger.warning(
+                    "Skipping canonical worldline failure proposal for job %s due to incomplete identity: %s",
+                    current.get("job_id"),
+                    missing,
+                )
+                _append_job_event(
+                    job_path,
+                    "worker_failure_lineage_incomplete",
+                    failure_lineage_incomplete=True,
+                    missing_identity_fields=missing,
+                    error=str(exc),
+                )
+                try:
+                    _update_job(job_path, failure_lineage_incomplete=True)
+                except Exception:
+                    pass
+            else:
+                svc = CanonicalWorldlineService(
+                    root=failure_context.get("worldline_root")
+                )
+                failure_effective_at = _now().isoformat()
+                failure_valid_time = _required_scientific_valid_time(
+                    {}, failure_context, current
+                )
+                proposal = WorldlineEventProposal(
+                    event_type="ASMAE_SPATIAL_REFRESH_FAILED",
+                    payload={
+                        "job_id": current.get("job_id"),
+                        "manifest_hash": current.get("manifest_hash"),
+                        "failure_class": (
+                            "CAPABILITY_PLAN_IDENTITY_MISMATCH"
+                            if deterministic_contract_failure
+                            else "WORKER_EXECUTION_FAILURE"
+                        ),
+                        "error": str(exc),
+                        "retryable": classification == "retryable_execution",
+                    },
+                    geometry_version=wl_id["geometry_hash"],
+                    evidence_set_hash=wl_id["evidence_set_hash"],
+                    model_version="asmae_v0.5.0",
+                    authority_ref="DIAGNOSTIC_NO_STATE_UPDATE",
+                    observation_or_valid_time=failure_valid_time,
+                )
+                svc.commit_proposal(
+                    plot_id=wl_id["plot_id"],
+                    proposal=proposal,
+                    effective_at=failure_effective_at,
+                    tenant_id=wl_id["tenant_id"],
+                    farm_id=wl_id["farm_id"] or None,
+                    geometry_hash=wl_id["geometry_hash"],
+                    namespace=wl_id["namespace"],
+                )
         except Exception as event_exc:
             logger.warning("Could not record ASMAE_SPATIAL_REFRESH_FAILED event: %s", event_exc)
         logger.exception("Standard ASMAE job failed: %s", job_path)
@@ -2583,7 +2864,25 @@ def latest_job_for_plot(
 
         try:
             from services.agribrain.layer05_asmae.plot_snapshot_store import load_latest_plot_snapshot
-            head = load_latest_plot_snapshot(plot_id)
+            snapshot_ns: Optional[PlotNamespace] = None
+            if isinstance(plot_id, PlotNamespace) and plot_id.is_valid():
+                snapshot_ns = plot_id
+            elif target_tenant_id and target_farm_id and target_plot_id:
+                snapshot_ns = PlotNamespace(
+                    tenant_id=target_tenant_id,
+                    farm_id=target_farm_id,
+                    plot_id=target_plot_id,
+                )
+            elif latest_match:
+                try:
+                    snapshot_ns = _coerce_namespace(
+                        latest_match.get("plot_namespace") or target_plot_id,
+                        tenant_id=str(latest_match.get("tenant_id") or target_tenant_id or ""),
+                        farm_id=str(latest_match.get("farm_id") or target_farm_id or ""),
+                    )
+                except ValueError:
+                    snapshot_ns = None
+            head = load_latest_plot_snapshot(snapshot_ns) if snapshot_ns is not None else None
             if head and head.get("publication_job_id"):
                 pub_job_id = str(head["publication_job_id"])
                 pub_match = next((v for v in matches if str(v.get("job_id", "")) == pub_job_id), None)
@@ -2650,24 +2949,34 @@ def acquire_recovery_leader_lock(lease_seconds: int = 60) -> bool:
         )
         if doc and doc.get("leader_id") == my_id:
             try:
-                _atomic_json(lock_file, {
-                    "leader_id": my_id,
-                    "lease_expires_at": expires.isoformat(),
-                    "acquired_at": now.isoformat(),
-                })
+                with _record_lock(lock_file, timeout_seconds=5.0):
+                    _atomic_json(lock_file, {
+                        "leader_id": my_id,
+                        "lease_expires_at": expires.isoformat(),
+                        "acquired_at": now.isoformat(),
+                    })
             except Exception:
                 pass
             return True
         return False
     except Exception:
-        # Filesystem fallback
+        # Filesystem fallback with atomic O_EXCL mutual exclusion via _record_lock
         try:
-            _atomic_json(lock_file, {
-                "leader_id": my_id,
-                "lease_expires_at": expires.isoformat(),
-                "acquired_at": now.isoformat(),
-            })
-            return True
+            with _record_lock(lock_file, timeout_seconds=5.0):
+                check_now = datetime.now(timezone.utc)
+                if lock_file.exists():
+                    existing = _read_json(lock_file)
+                    if existing:
+                        exp = _parse_timestamp(existing.get("lease_expires_at"))
+                        if exp and exp > check_now and existing.get("leader_id") != my_id:
+                            return False
+                new_expires = check_now + timedelta(seconds=lease_seconds)
+                _atomic_json(lock_file, {
+                    "leader_id": my_id,
+                    "lease_expires_at": new_expires.isoformat(),
+                    "acquired_at": check_now.isoformat(),
+                })
+                return True
         except Exception:
             # Fail closed: never allow concurrent leader recovery on lock acquisition errors
             return False
@@ -2730,6 +3039,8 @@ def recover_pending_jobs(
                 old_path,
                 status="superseded",
                 stage="superseded_by_newer_run",
+                superseded=True,
+                superseded_at=_now().isoformat(),
                 superseded_by_job_id=newest_payload.get("job_id"),
                 recoverable=False,
             )

@@ -14,6 +14,7 @@ quality scores since they lack standardized QA metadata.
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -106,17 +107,28 @@ def load_external_scenes(
             quality.compute()
             runtime.qa_score = quality.overall
 
-            # Resolve spatial resolution from metadata or transform
+            # Resolve spatial resolution from metadata or canonical GDAL transform[1]
+            def _gdal_pixel_size(t: Any) -> float:
+                if isinstance(t, (list, tuple)) and len(t) >= 6:
+                    px = math.hypot(float(t[1]), float(t[4]))
+                    py = math.hypot(float(t[2]), float(t[5]))
+                    if px > 0.0 and py > 0.0:
+                        return (px + py) / 2.0
+                    if px > 0.0:
+                        return px
+                elif isinstance(t, (list, tuple)) and len(t) >= 2 and t[1]:
+                    return float(abs(t[1]))
+                return 10.0
+
             raw_res = record.get("resolution_m")
             if raw_res is not None:
                 try:
-                    resolution_m = float(raw_res)
+                    parsed_res = float(raw_res)
+                    resolution_m = parsed_res if (math.isfinite(parsed_res) and parsed_res > 0.0) else _gdal_pixel_size(transform)
                 except (ValueError, TypeError):
-                    resolution_m = float(abs(transform[0])) if transform[0] else 10.0
-            elif isinstance(transform, (list, tuple)) and len(transform) >= 2 and transform[0]:
-                resolution_m = float(abs(transform[0]))
+                    resolution_m = _gdal_pixel_size(transform)
             else:
-                resolution_m = 10.0
+                resolution_m = _gdal_pixel_size(transform)
 
             results.append({
                 "runtime": runtime,

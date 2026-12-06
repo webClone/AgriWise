@@ -457,38 +457,45 @@ def test_hashless_sensor_publication_receipt_cannot_supply_historical_availabili
 # ── TEST 7: Display-Grid Orientation Normalization ───────────────────────────
 
 def test_sire_rejects_non_north_up_or_westward_grid_orientations():
-    """SIRE rejects south-up (dy > 0) and westward (dx < 0) transforms fail-closed."""
-    # North-up, eastward: Valid (Affine convention: a=1.0 > 0, e=-1.0 < 0, b=0, d=0)
+    """SIRE rejects south-up (dy > 0), westward (dx < 0), rotated, and Rasterio-ordered transforms fail-closed."""
+    # North-up, eastward: Valid canonical GDAL 6-tuple [x0, dx, rot_x, y0, rot_y, dy]
     valid_spec = {
         "bounds": [0.0, 0.0, 100.0, 100.0],
         "width": 100,
         "height": 100,
-        "transform": [1.0, 0.0, 0.0, 0.0, -1.0, 100.0],
+        "transform": [0.0, 1.0, 0.0, 100.0, 0.0, -1.0],
         "crs": "EPSG:4326",
     }
     ok, reason = validate_spatial_grid_spec(valid_spec, 100, 100)
     assert ok is True, f"Expected valid spec, got error: {reason}"
 
-    # South-up: dy > 0 (transform[4] = 1.0)
+    # South-up: dy > 0 (transform[5] = 1.0)
     south_up_spec = copy.deepcopy(valid_spec)
-    south_up_spec["transform"][4] = 1.0
+    south_up_spec["transform"][5] = 1.0
     ok, reason = validate_spatial_grid_spec(south_up_spec, 100, 100)
     assert ok is False
     assert reason == "unsupported_grid_orientation_not_north_up"
 
-    # Westward: dx < 0 (transform[0] = -1.0)
+    # Westward: dx < 0 (transform[1] = -1.0)
     westward_spec = copy.deepcopy(valid_spec)
-    westward_spec["transform"][0] = -1.0
+    westward_spec["transform"][1] = -1.0
     ok, reason = validate_spatial_grid_spec(westward_spec, 100, 100)
     assert ok is False
     assert reason == "unsupported_grid_orientation_not_north_up"
 
-    # Rotated grid (non-zero cross-terms: b=0.5)
+    # Rotated grid (non-zero cross-terms: rot_x = 0.5 at transform[2])
     rotated_spec = copy.deepcopy(valid_spec)
-    rotated_spec["transform"][1] = 0.5
+    rotated_spec["transform"][2] = 0.5
     ok, reason = validate_spatial_grid_spec(rotated_spec, 100, 100)
     assert ok is False
     assert reason == "unsupported_grid_orientation_not_north_up"
+
+    # Rasterio Affine-ordered [dx, rx, x0, ry, dy, y0] must be rejected fail-closed
+    rasterio_ordered_spec = copy.deepcopy(valid_spec)
+    rasterio_ordered_spec["transform"] = [1.0, 0.0, 0.0, 0.0, -1.0, 100.0]
+    ok, reason = validate_spatial_grid_spec(rasterio_ordered_spec, 100, 100)
+    assert ok is False
+    assert reason in {"unsupported_grid_orientation_not_north_up", "zero_affine_determinant"}
 
 
 # ── TEST 8: Gate G3 — Exact and Latest API Consistency & Cold Restart ─────────

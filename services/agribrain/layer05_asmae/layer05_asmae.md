@@ -3,7 +3,7 @@
 ## 1. Executive Summary & Verification Status
 Layer 0.5 (ASMAE) is the core micro-zone spatial and temporal state-estimation engine of the AgriBrain architecture. It refines coarse satellite observations (10m–60m) into plot-certified learned micro-zone states using Ensemble Kalman Filtering/Smoothing (EnKF/EKS) and spatial microzone graphs.
 * **Code Integrity:** High. Pipeline orchestration and diagnostics are fully verified.
-* **Feature Gating:** Enforced by the `ASMAE_ENABLED` feature flag to prevent unauthorized production runs.
+* **Feature & Authority Gating:** Diagnostic computation is enabled by default for valid `plot_id` runs unless `ASMAE_EMERGENCY_KILL_SWITCH=true` or `ASMAE_ENABLED=false`; production authority (`production_authority_allowed`, state updates, Layer 1 export, prescription drivers) is strictly fail-closed via the rollout registry (`should_run_asmae_authority`) and scientific gates.
 * **Integration Status:** Generates weak labels for learning and certifies sub-pixel map overlays.
 
 ---
@@ -46,7 +46,7 @@ Kalman updates are clamped to the following physical boundaries daily:
 2. `lai` (index 1): Leaf Area Index $[0.0, 8.0]$
 3. `chlorophyll` (index 2): Foliar chlorophyll content $[0.0, 80.0] \text{ }\mu\text{g/cm}^2$
 4. `canopy_water` (index 3): Canopy water content (NDMI-driven) $[0.0, 1.0]$
-5. `root_zone_water` (index 4): Root-zone soil moisture VWC $[0.0, 1.0]$
+5. `root_zone_water` (index 4): Root-zone soil moisture VWC $[0.0, 0.65]$ (soil porosity bound)
 6. `surface_wetness_event` (index 5): Event-based surface water $[0.0, 1.0]$
 7. `structure` (index 6): Canopy/biomass structure (SAR VH) $[0.0, 1.0]$
 8. `bare_soil_fraction` (index 7): Exposed soil fraction $[0.0, 1.0]$
@@ -58,7 +58,7 @@ Kalman updates are clamped to the following physical boundaries daily:
 
 ### D. Resolution Selection Ladder Nyquist Gates
 Candidate resolutions evaluated: $10\text{m}, 9\text{m}, 8\text{m}, 7\text{m}, 6\text{m}, 5\text{m}, 4\text{m}, 3\text{m}, 2\text{m}, 1\text{m}$.
-Certification at $1\text{m}$ resolution requires a retrovalidation score $\ge 0.75$; intermediate resolutions require $\ge 0.50$.
+Certification thresholds (`config.py`): `RETRO_SCORE_1M_ADVISORY = 0.70`, `RETRO_SCORE_1M_THRESHOLD = 0.75`, `RETRO_SCORE_1M_CERTIFIED_DISPLAY = 0.85`, and `RETRO_SCORE_5M_THRESHOLD = 0.50`; 1m state updates additionally require external validation (no numeric threshold alone).
 
 ---
 

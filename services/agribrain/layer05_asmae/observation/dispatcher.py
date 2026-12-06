@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 import numpy as np
 
@@ -305,8 +305,19 @@ class ASMAEObservationDispatcher:
         plot_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Convert a strongly-typed ASMAEObservationPayload into an ObservationEvent and dispatch."""
-        now = datetime.now(timezone.utc)
-        is_calibrated = bool(payload.calibration_certificate_id and payload.calibration_certificate_id.strip())
+        cert_id = str(payload.calibration_certificate_id or "").strip()
+        is_calibrated = bool(cert_id)
+        raw_valid_time = (
+            payload.metadata.get("valid_time")
+            if isinstance(payload.metadata, Mapping)
+            else None
+        )
+        if isinstance(raw_valid_time, str) and raw_valid_time.strip():
+            valid_time = datetime.fromisoformat(raw_valid_time.replace("Z", "+00:00"))
+        elif isinstance(raw_valid_time, datetime):
+            valid_time = raw_valid_time
+        else:
+            valid_time = payload.knowledge_cutoff
 
         authority = AuthorityVector(
             visualization_allowed=True,
@@ -319,7 +330,7 @@ class ASMAEObservationDispatcher:
             source_family=f"MESIA_{payload.target_state_variable.upper()}",
             sensor_id=f"mesia_{payload.microzone_id}",
             acquisition_time=payload.knowledge_cutoff,
-            valid_time=now,
+            valid_time=valid_time,
             spatial_support_ref=f"microzone:{payload.microzone_id}:{payload.depth_stratum}",
             quality_ref=f"var:{payload.observation_variance:.4f}",
             observation_operator_ref=payload.forward_operator_id,
@@ -328,10 +339,13 @@ class ASMAEObservationDispatcher:
             provider="MESIA_OBSERVATORY",
             processing_level="CALIBRATED_PHYSICAL_INVERSION" if is_calibrated else "UNQUALIFIED_PROPOSAL",
         )
+        capture_manifest_id = (
+            f"{cert_id}:{payload.observation_id}" if cert_id else payload.observation_id
+        )
         return self.dispatch_event(
             event,
             plot_id=plot_id or payload.microzone_id.split("_MZ_")[0],
-            capture_manifest_id=payload.calibration_certificate_id or payload.observation_id,
+            capture_manifest_id=capture_manifest_id,
         )
 
     def lease_next_observation(

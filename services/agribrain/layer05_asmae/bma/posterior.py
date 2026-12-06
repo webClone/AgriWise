@@ -140,10 +140,15 @@ def run_bma(
         return {
             "status": "no_state_data",
             "bma_weights_source": "none",
+            "calibrated_from_holdouts": False,
+            "production_consensus_available": False,
+            "production_sufficiency_reason": "no_state_data",
             "consensus": {},
             "weights": {},
+            "bma_weights_production": {},
+            "bma_weights_shadow_raw": {},
             "per_microzone_disagreement": {},
-            "mean_disagreement": 0.0,
+            "mean_disagreement": 1.0,
         }
 
     # â”€â”€ Active ML experts â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -306,12 +311,14 @@ def run_bma(
         return {
             "status": "insufficient_experts",
             "bma_weights_source": "none",
+            "calibrated_from_holdouts": False,
+            "production_consensus_available": False,
             "consensus": {},
             "weights": {},
             "bma_weights_production": {},
             "bma_weights_shadow_raw": {},
             "per_microzone_disagreement": {},
-            "mean_disagreement": 0.0,
+            "mean_disagreement": 1.0,
             "n_experts": len(all_expert_names),
             "active_ml_experts": active_ml_experts,
             "expert_proof": candidate_proof,
@@ -324,17 +331,40 @@ def run_bma(
         raw_weights, weights_source = _compute_holdout_weights(
             expert_predictions, retro_result, means,
         )
-        if weights_source == "holdout_performance":
+        if weights_source == "holdout_performance" and raw_weights:
             bma_status = "success"
         else:
+            raw_weights = {}
+            weights_source = "uniform_fallback"
             bma_status = "no_holdout_available"
     else:
-        # Uniform fallback
-        raw_weights = {name: 1.0 / len(all_expert_names) for name in all_expert_names}
+        raw_weights = {}
         weights_source = "uniform_fallback"
         bma_status = "no_holdout_available"
 
-    # â”€â”€ Apply caps and renorm â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    if bma_status != "success":
+        return {
+            "status": bma_status,
+            "bma_weights_source": weights_source,
+            "calibrated_from_holdouts": False,
+            "production_consensus_available": False,
+            "production_sufficiency_reason": "holdout_calibration_required",
+            "consensus": {},
+            "weights": {},
+            "bma_weights_production": {},
+            "bma_weights_shadow_raw": {},
+            "per_microzone_disagreement": {},
+            "mean_disagreement": 1.0,
+            "n_experts": len(all_expert_names),
+            "active_experts": all_expert_names,
+            "active_physics_experts": active_physics_names,
+            "active_independence_keys": sorted(active_independence_keys),
+            "single_expert_cannot_certify_1m": True,
+            "active_ml_experts": active_ml_experts,
+            "expert_proof": candidate_proof,
+        }
+
+    # ── Apply caps and renorm ──────────────────────────────────────
     bma_weights_production, bma_weights_shadow_raw = _apply_caps_and_renormalize(
         raw_weights, active_ml_experts
     )
@@ -427,6 +457,8 @@ def run_bma(
     return {
         "status": bma_status,
         "bma_weights_source": weights_source,
+        "calibrated_from_holdouts": True,
+        "production_consensus_available": True,
         "consensus": consensus,
         "weights": {k: round(v, 4) for k, v in bma_weights_production.items()},
         "bma_weights_production": {k: round(v, 4) for k, v in bma_weights_production.items()},
@@ -486,9 +518,9 @@ def _compute_holdout_weights(
     else:
         logger.warning(
             "BMA: No expert_holdout_errors or holdout_observation_targets. "
-            "Falling back to uniform. This is NOT 'success'."
+            "Withholding production weights (not 'success')."
         )
-        return {name: 1.0 / len(all_expert_names) for name in all_expert_names}, "uniform_fallback"
+        return {}, "uniform_fallback"
 
     # Validate: all experts must have errors
     for name in all_expert_names:
@@ -497,7 +529,7 @@ def _compute_holdout_weights(
 
     # Softmax
     if not errors:
-        return {name: 1.0 / len(all_expert_names) for name in all_expert_names}, "uniform_fallback"
+        return {}, "uniform_fallback"
 
     min_error = min(errors.values())
     exp_weights = {}
@@ -506,7 +538,7 @@ def _compute_holdout_weights(
 
     total_w = sum(exp_weights.values())
     if total_w < 1e-10:
-        return {name: 1.0 / len(all_expert_names) for name in all_expert_names}, "uniform_fallback"
+        return {}, "uniform_fallback"
 
     weights = {name: w / total_w for name, w in exp_weights.items()}
     return weights, "holdout_performance"

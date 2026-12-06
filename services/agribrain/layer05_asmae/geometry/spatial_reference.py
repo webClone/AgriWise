@@ -236,26 +236,31 @@ def reproject_scene_to_metric(scene: Any, target_crs: str) -> Any:
                 warped[name] = value
                 continue
             mask_like = masks or _is_mask_name(name)
+            is_bool_mask = mask_like and array.dtype == np.bool_
+            src_array = array.astype(np.uint8) if is_bool_mask else array
             if mask_like:
-                destination = np.zeros((destination_height, destination_width), dtype=array.dtype)
+                dst_dtype = np.uint8 if is_bool_mask else array.dtype
+                destination = np.zeros((destination_height, destination_width), dtype=dst_dtype)
                 resampling = Resampling.nearest
                 destination_nodata = 0
+                src_nodata = None
             else:
                 destination = np.full((destination_height, destination_width), np.nan, dtype=np.float32)
                 resampling = Resampling.bilinear
                 destination_nodata = np.nan
+                src_nodata = np.nan if np.issubdtype(src_array.dtype, np.floating) else None
             reproject(
-                source=array,
+                source=src_array,
                 destination=destination,
                 src_transform=source_affine,
                 src_crs=source_crs,
                 dst_transform=destination_affine,
                 dst_crs=destination_crs,
-                src_nodata=np.nan if np.issubdtype(array.dtype, np.floating) else None,
+                src_nodata=src_nodata,
                 dst_nodata=destination_nodata,
                 resampling=resampling,
             )
-            warped[name] = destination
+            warped[name] = destination.astype(bool) if is_bool_mask else destination
         return warped
 
     cloned = copy.copy(scene)

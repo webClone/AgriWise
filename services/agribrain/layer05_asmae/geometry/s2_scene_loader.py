@@ -16,12 +16,14 @@ ASMAE uses B02-B08 as primary, B05-B8A for red-edge, B11-B12 for SWIR.
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..schema import ASMAESceneRuntime
 from ..scene_admission import scene_quality_admission
-from .mask_builder import build_mask_set
+from .mask_builder import SCL_CLOUD_SHADOW, build_mask_set
+from .spatial_reference import affine_from_gdal
 from .scene_quality import (
     SceneQualityResult,
     compute_clear_pixel_fraction,
@@ -41,6 +43,102 @@ S2_BAND_RESOLUTION_M = {
     "B8A": 20, "B09": 60, "B10": 60,
     "B11": 20, "B12": 20,
 }
+
+
+def _is_valid_transform(transform: Any) -> bool:
+    if not transform or not isinstance(transform, (list, tuple)) or len(transform) != 6:
+        return False
+    try:
+        return all(
+            isinstance(x, (int, float))
+            and not isinstance(x, bool)
+            and math.isfinite(float(x))
+            for x in transform
+        )
+    except Exception:
+        return False
+
+
+def resample_array(
+    arr: Any,
+    target_shape: Tuple[int, int],
+    *,
+    src_transform: Optional[Any] = None,
+    src_crs: Optional[str] = None,
+    dst_transform: Optional[Any] = None,
+    dst_crs: Optional[str] = None,
+    is_mask: bool = False,
+) -> Any:
+    """Resample a 2D array to ``target_shape``.
+
+    Uses affine-aware ``rasterio.warp.reproject`` when transforms and CRS are
+    available (bilinear for continuous bands, nearest for categorical masks).
+    Falls back to index-based nearest-neighbor resampling only when spatial
+    transforms/CRS are genuinely absent (e.g. unitless test fixtures).
+    """
+    import numpy as np
+
+    arr_np = np.asarray(arr)
+    if arr_np.shape == target_shape:
+        return arr_np
+
+    h_in, w_in = arr_np.shape[:2]
+    h_out, w_out = target_shape
+    if h_in <= 0 or w_in <= 0 or h_out <= 0 or w_out <= 0:
+        return arr_np
+
+    if dst_crs and _is_valid_transform(dst_transform):
+        try:
+            from rasterio.transform import Affine
+            from rasterio.warp import Resampling, reproject
+
+            dst_affine = affine_from_gdal(dst_transform)
+            if src_crs and _is_valid_transform(src_transform):
+                src_affine = affine_from_gdal(src_transform)
+                effective_src_crs = src_crs
+            else:
+                src_affine = Affine(
+                    float(dst_affine.a) * (float(w_out) / float(w_in)),
+                    float(dst_affine.b),
+                    float(dst_affine.c),
+                    float(dst_affine.d),
+                    float(dst_affine.e) * (float(h_out) / float(h_in)),
+                    float(dst_affine.f),
+                )
+                effective_src_crs = dst_crs
+
+            if is_mask:
+                src_arr = arr_np
+                destination = np.zeros(target_shape, dtype=src_arr.dtype)
+                resampling = Resampling.nearest
+                is_float = np.issubdtype(src_arr.dtype, np.floating)
+                src_nodata = np.nan if is_float else None
+                dst_nodata = np.nan if is_float else 0
+            else:
+                src_arr = np.asarray(arr_np, dtype=np.float32)
+                destination = np.full(target_shape, np.nan, dtype=np.float32)
+                resampling = Resampling.bilinear
+                src_nodata = np.nan
+                dst_nodata = np.nan
+
+            reproject(
+                source=src_arr,
+                destination=destination,
+                src_transform=src_affine,
+                src_crs=effective_src_crs,
+                dst_transform=dst_affine,
+                dst_crs=dst_crs,
+                src_nodata=src_nodata,
+                dst_nodata=dst_nodata,
+                resampling=resampling,
+            )
+            return destination
+        except Exception as exc:
+            logger.debug("Falling back to index resampling for shape %s -> %s: %s", arr_np.shape, target_shape, exc)
+
+    row_indices = np.clip((np.arange(h_out) * (h_in / h_out)).astype(np.int32), 0, h_in - 1)
+    col_indices = np.clip((np.arange(w_out) * (w_in / w_out)).astype(np.int32), 0, w_in - 1)
+    return arr_np[np.ix_(row_indices, col_indices)]
 
 
 def load_s2_scenes(
@@ -107,7 +205,10 @@ def _process_s2_package(
             logger.warning("S2 scene %s: unparseable datetime %s", scene_id, acq_dt)
             return None
 
-    crs = candidate.crs or "EPSG:4326"
+    raw_crs = getattr(candidate, "crs", None)
+    crs = str(raw_crs).strip() if raw_crs and str(raw_crs).strip() else None
+    raw_transform = getattr(candidate, "transform", None)
+    has_valid_transform = _is_valid_transform(raw_transform)
 
     qa_metrics = candidate.qa_metrics or {}
     cloud_cover = qa_metrics.get("cloud_cover")
@@ -173,6 +274,28 @@ def _process_s2_package(
 
     loaded_bands = {}
     loaded_masks = {}
+    band_transforms: Dict[str, Any] = {}
+    band_crs_map: Dict[str, str] = {}
+    raw_band_transforms = getattr(candidate, "band_transforms", {}) or {}
+    if isinstance(raw_band_transforms, dict):
+        for k, v in raw_band_transforms.items():
+            if _is_valid_transform(v):
+                band_transforms[normalize_band_key(k)] = list(v)
+
+    def _capture_geotiff_meta(key: str, path: str) -> None:
+        if key in band_transforms or not path.lower().endswith((".tif", ".tiff")):
+            return
+        try:
+            import rasterio
+            from .spatial_reference import gdal_from_affine
+
+            with rasterio.open(path) as src:
+                if src.transform is not None:
+                    band_transforms[key] = gdal_from_affine(src.transform)
+                if src.crs is not None:
+                    band_crs_map[key] = src.crs.to_string()
+        except Exception:
+            pass
 
     def is_2d_array(arr: Any) -> bool:
         try:
@@ -193,16 +316,6 @@ def _process_s2_package(
                 else:
                     loaded_bands[band] = np.asarray(arr, dtype=np.float32)
 
-    # Helper nearest-neighbor resampler
-    def resample_array(arr: np.ndarray, target_shape: tuple[int, int]) -> np.ndarray:
-        if arr.shape == target_shape:
-            return arr
-        h_in, w_in = arr.shape[:2]
-        h_out, w_out = target_shape
-        row_indices = np.clip((np.arange(h_out) * (h_in / h_out)).astype(np.int32), 0, h_in - 1)
-        col_indices = np.clip((np.arange(w_out) * (w_in / w_out)).astype(np.int32), 0, w_in - 1)
-        return arr[np.ix_(row_indices, col_indices)]
-
     # 2. Then load candidate.band_refs from RasterStore if not already loaded
     for b_name in ["B02", "B03", "B04", "B08", "B05", "B06", "B07", "B8A", "B11", "B12"]:
         if b_name not in loaded_bands:
@@ -210,6 +323,7 @@ def _process_s2_package(
             if b_path and os.path.exists(b_path):
                 try:
                     loaded_bands[b_name] = raster_store.load_band(b_path)
+                    _capture_geotiff_meta(b_name, b_path)
                 except Exception as e:
                     logger.warning("Failed to load band %s: %s", b_name, e)
 
@@ -222,6 +336,7 @@ def _process_s2_package(
                 if index_path and os.path.exists(index_path):
                     try:
                         loaded_bands[index_name] = raster_store.load_band(index_path)
+                        _capture_geotiff_meta(index_name, index_path)
                     except Exception as e:
                         logger.warning("Failed to load composite index %s: %s", index_name, e)
 
@@ -231,6 +346,7 @@ def _process_s2_package(
             if m_path and os.path.exists(m_path):
                 try:
                     loaded_masks[m_name] = raster_store.load_band(m_path)
+                    _capture_geotiff_meta(m_name, m_path)
                 except Exception as e:
                     logger.warning("Failed to load mask %s: %s", m_name, e)
 
@@ -239,6 +355,7 @@ def _process_s2_package(
         if datamask_path and os.path.exists(datamask_path):
             try:
                 loaded_masks['DATAMASK'] = raster_store.load_band(datamask_path)
+                _capture_geotiff_meta('DATAMASK', datamask_path)
             except Exception as exc:
                 logger.warning('Failed to load DATAMASK: %s', exc)
 
@@ -251,14 +368,38 @@ def _process_s2_package(
     if target_shape is None and loaded_bands:
         target_shape = next(iter(loaded_bands.values())).shape
 
-    # Resample all loaded arrays to target shape
+    # Fail closed if spatial raster lacks valid CRS or transform
+    if target_shape is not None and (not crs or not has_valid_transform):
+        logger.warning(
+            "S2 scene %s: spatial raster missing valid CRS or transform (crs=%s, valid_transform=%s)",
+            scene_id, crs, has_valid_transform,
+        )
+        return None
+
+    # Resample all loaded arrays to target shape (affine-aware when transforms/CRS exist)
     if target_shape is not None:
         for b_name, arr in list(loaded_bands.items()):
             if arr.shape != target_shape:
-                loaded_bands[b_name] = resample_array(arr, target_shape)
+                loaded_bands[b_name] = resample_array(
+                    arr,
+                    target_shape,
+                    src_transform=band_transforms.get(b_name),
+                    src_crs=band_crs_map.get(b_name, crs),
+                    dst_transform=raw_transform,
+                    dst_crs=crs,
+                    is_mask=False,
+                )
         for m_name, arr in list(loaded_masks.items()):
             if arr.shape != target_shape:
-                loaded_masks[m_name] = resample_array(arr, target_shape)
+                loaded_masks[m_name] = resample_array(
+                    arr,
+                    target_shape,
+                    src_transform=band_transforms.get(m_name),
+                    src_crs=band_crs_map.get(m_name, crs),
+                    dst_transform=raw_transform,
+                    dst_crs=crs,
+                    is_mask=True,
+                )
 
     # Calculate NDVI and EVI dynamically if required bands present, otherwise degrade
     ndvi_arr = None
@@ -384,13 +525,88 @@ def _process_s2_package(
         width = 0
         height = 0
 
-    # Reconstruct transform from candidate if available
-    transform = candidate.transform or [10.0, 0.0, 0.0, 0.0, -10.0, 0.0]
-    if not isinstance(transform, list) and not isinstance(transform, tuple):
-        transform = [10.0, 0.0, 0.0, 0.0, -10.0, 0.0]
+    mask_set = None
+    clear_fraction = None
+    effective_cloud_cover = cloud_cover
+    effective_valid_fraction = valid_fraction
+    if target_shape is not None and height > 0 and width > 0:
+        scl_grid = None
+        scl_int = None
+        if "SCL" in loaded_masks:
+            scl_raw = np.asarray(loaded_masks["SCL"], dtype=float)
+            scl_int = np.where(np.isfinite(scl_raw), scl_raw, 0).astype(np.int32)
+            scl_grid = scl_int.tolist()
+
+        ref_band_arr = (
+            loaded_bands.get("B04")
+            if "B04" in loaded_bands
+            else (
+                loaded_bands.get("B08")
+                if "B08" in loaded_bands
+                else next(
+                    (
+                        v for v in loaded_bands.values()
+                        if isinstance(v, np.ndarray) and v.ndim == 2 and v.shape == (height, width)
+                    ),
+                    None,
+                )
+            )
+        )
+        ref_band_grid = (
+            ref_band_arr.tolist()
+            if (ref_band_arr is not None and "DATAMASK" not in loaded_masks)
+            else None
+        )
+        mask_set = build_mask_set(
+            scene_id=scene_id,
+            height=height,
+            width=width,
+            cloud_cover=cloud_cover,
+            scl_grid=scl_grid,
+            reference_band=ref_band_grid,
+            usable=bool(usable),
+        )
+        if usable:
+            if scl_int is not None:
+                mask_set.shadow_mask = (scl_int != SCL_CLOUD_SHADOW).tolist()
+            if "DATAMASK" in loaded_masks:
+                dm_arr = np.asarray(loaded_masks["DATAMASK"], dtype=float)
+                dm_valid = np.isfinite(dm_arr) & (dm_arr > 0.0)
+                if ref_band_arr is not None:
+                    dm_valid &= np.isfinite(np.asarray(ref_band_arr, dtype=float))
+                mask_set.nodata_mask = dm_valid.tolist()
+            mask_set.compute_combined()
+
+        if mask_set.combined_mask is not None:
+            masks["combined_mask"] = np.asarray(mask_set.combined_mask, dtype=bool)
+        if mask_set.cloud_mask is not None:
+            masks["cloud_mask"] = np.asarray(mask_set.cloud_mask, dtype=bool)
+            if scl_grid is not None:
+                clear_fraction = float(np.mean(masks["cloud_mask"]))
+                if effective_cloud_cover is None:
+                    effective_cloud_cover = 1.0 - clear_fraction
+        if mask_set.shadow_mask is not None:
+            masks["shadow_mask"] = np.asarray(mask_set.shadow_mask, dtype=bool)
+        if mask_set.nodata_mask is not None:
+            masks["nodata_mask"] = np.asarray(mask_set.nodata_mask, dtype=bool)
+        if mask_set.polygon_mask is not None:
+            masks["polygon_mask"] = np.asarray(mask_set.polygon_mask, dtype=bool)
+
+        if mask_set.total_pixel_count > 0 and (
+            scl_grid is not None or "DATAMASK" in loaded_masks or ref_band_grid is not None
+        ):
+            if effective_valid_fraction is None:
+                effective_valid_fraction = float(mask_set.valid_fraction)
+            else:
+                effective_valid_fraction = min(
+                    float(effective_valid_fraction),
+                    float(mask_set.valid_fraction),
+                )
+        if clear_fraction is None and mask_set.total_pixel_count > 0:
+            clear_fraction = float(mask_set.valid_fraction)
 
     # Never invent a grid for a mean-only or incomplete package.
-    transform = list(candidate.transform or [])
+    transform = list(raw_transform) if has_valid_transform else []
     sun_angles = None  # Not yet available from L0
 
     runtime = ASMAESceneRuntime(
@@ -404,10 +620,12 @@ def _process_s2_package(
         bands=bands,
         masks=masks,
         sun_angles=sun_angles,
-        cloud_fraction=float(cloud_cover) if cloud_cover is not None else None,
+        cloud_fraction=float(effective_cloud_cover) if effective_cloud_cover is not None else None,
         qa_score=0.0,  # Computed below
         provenance_ref=f"s2_loader_{scene_id}",
     )
+    if mask_set is not None:
+        runtime.valid_fraction = float(mask_set.valid_fraction)
     runtime.source_reality = getattr(candidate, "reality", "unknown")
     runtime.test_override = getattr(candidate, "test_override", False)
     runtime.production_usable = getattr(candidate, "production_usable", False)
@@ -423,7 +641,11 @@ def _process_s2_package(
     runtime.holdout_proof = getattr(candidate, "holdout_proof", None) or runtime.binding_proof.get("holdout_proof")
     runtime.registration_proof = getattr(candidate, "registration_proof", None) or runtime.binding_proof.get("registration_proof")
     runtime.field_approval = getattr(candidate, "field_approval", None) or runtime.binding_proof.get("field_approval")
-    if (runtime.production_usable and runtime.product_binding != "exact_catalog_item") or (valid_fraction is not None and valid_fraction <= 0.0) or (cloud_cover is not None and cloud_cover >= 1.0):
+    if (
+        (runtime.production_usable and runtime.product_binding != "exact_catalog_item")
+        or (effective_valid_fraction is not None and effective_valid_fraction <= 0.0)
+        or (effective_cloud_cover is not None and effective_cloud_cover >= 1.0)
+    ):
         runtime.production_usable = False
         runtime.real_provider_product = False
         runtime.diagnostic_only = True
@@ -433,10 +655,10 @@ def _process_s2_package(
     # ── Compute Quality ──────────────────────────────────────────────
     quality = SceneQualityResult(scene_id=scene_id, sensor="S2")
     quality.clear_pixel_fraction = compute_clear_pixel_fraction(
-        cloud_cover, valid_fraction,
+        effective_cloud_cover, effective_valid_fraction,
     )
     quality.valid_polygon_coverage = compute_polygon_coverage(
-        valid_fraction, usable,
+        effective_valid_fraction, usable,
     )
     quality.radiometric_quality = compute_radiometric_quality(
         data_status, quality_class,
@@ -446,13 +668,13 @@ def _process_s2_package(
     )
     quality.metadata_completeness = compute_metadata_completeness(
         has_crs=bool(crs),
-        has_transform=True,
+        has_transform=has_valid_transform,
         has_acquisition_time=True,
         has_sun_angles=False,
     )
     quality.sensor_specific_quality = compute_sensor_specific_quality(
         sensor="S2",
-        cloud_cover=cloud_cover,
+        cloud_cover=effective_cloud_cover,
         ndvi_mean=ndvi_mean,
     )
     quality.compute()
@@ -470,5 +692,7 @@ def _process_s2_package(
             "band_resolutions": {
                 b: S2_BAND_RESOLUTION_M.get(b, 10) for b in band_list
             },
+            **({"mask_set": mask_set.to_dict()} if mask_set is not None else {}),
+            **({"clear_fraction": round(clear_fraction, 4)} if clear_fraction is not None else {}),
         },
     }

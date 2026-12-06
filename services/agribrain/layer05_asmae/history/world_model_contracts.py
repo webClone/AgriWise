@@ -9,6 +9,33 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+try:
+    from services.agribrain.common.plot_namespace import (
+        PLACEHOLDER_SCOPE_IDENTIFIERS,
+        DomainScopeKey,
+        LeaseClaimToken,
+        LeaseLostError,
+        PlotNamespace,
+        compute_domain_scope_hash,
+        is_placeholder_identifier,
+        resolve_and_validate_fencing_generation,
+        validate_strict_scope,
+        validate_strict_scope_identifier,
+    )
+except ImportError:
+    from common.plot_namespace import (  # type: ignore[no-redef]
+        PLACEHOLDER_SCOPE_IDENTIFIERS,
+        DomainScopeKey,
+        LeaseClaimToken,
+        LeaseLostError,
+        PlotNamespace,
+        compute_domain_scope_hash,
+        is_placeholder_identifier,
+        resolve_and_validate_fencing_generation,
+        validate_strict_scope,
+        validate_strict_scope_identifier,
+    )
+
 
 WORLD_MODEL_CONTRACT_VERSION = "asmae_world_model_v2"
 
@@ -430,9 +457,14 @@ __all__ = [
     "CropIntervalRecord",
     "DECLARATION_ONLY_CROP_AUTHORITIES",
     "DomainIdentityContract",
+    "DomainScopeKey",
     "FAILURE_CAUSE_CODES",
     "FALLBACK_TENANT_TOKENS",
+    "LeaseClaimToken",
+    "LeaseLostError",
     "ManagementLogRecord",
+    "PLACEHOLDER_SCOPE_IDENTIFIERS",
+    "PlotNamespace",
     "ScoutingRecord",
     "ScientificFailureDiagnosis",
     "SoilRevisionRecord",
@@ -440,5 +472,10 @@ __all__ = [
     "build_geographical_grid_identity",
     "canonical_domain_cache_path",
     "collision_safe_scope_token",
+    "compute_domain_scope_hash",
+    "is_placeholder_identifier",
+    "resolve_and_validate_fencing_generation",
+    "validate_strict_scope",
+    "validate_strict_scope_identifier",
     "verify_geographical_grid_alignment",
 ]

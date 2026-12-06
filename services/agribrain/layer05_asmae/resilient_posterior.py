@@ -440,7 +440,14 @@ def _propagate_archive_state(
             if (value := _first_finite(row, "temp_max_c", "temp_max", "temperature_max", "tmax")) is not None
         ]
         if state == "root_zone_water":
-            mean += (rain - et0) / 250.0
+            soil_ctx = _as_dict(getattr(inp, "soil_context", {}))
+            raw_root_depth_m = _first_finite(soil_ctx, "rooting_depth_m", "root_depth_m")
+            if raw_root_depth_m is not None and raw_root_depth_m > 0.0:
+                root_depth_mm = raw_root_depth_m * 1000.0
+            else:
+                root_depth_mm = 250.0
+                support.append("fallback_rooting_depth_250mm")
+            mean += (rain - et0) / root_depth_mm
         elif state == "canopy_water":
             mean += (rain - et0) / 160.0
         elif state == "thermal_stress" and tmax_values:

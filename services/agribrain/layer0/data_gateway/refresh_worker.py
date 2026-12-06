@@ -68,8 +68,9 @@ class DataRefreshWorker:
     This ensures the dashboard always has fresh data — no cold starts.
     """
 
-    def __init__(self, broker=None):
+    def __init__(self, broker=None, archive_scheduler=None):
         self._broker = broker
+        self._archive_scheduler = archive_scheduler
         self._thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._cycle_count = 0
@@ -118,32 +119,52 @@ class DataRefreshWorker:
                 cycle_errors += 1
                 logger.warning("[REFRESH] Error refreshing plot %s: %s", plot_id[:8], e)
 
-        # Step 3: Scheduled ASMAE archive/worldline reconciliation. This is the
-        # normal service path for the historical forward filter + RTS smoother;
-        # it is no longer confined to a pilot script.
+        # Step 3: Canonical ASMAE archive scheduling via ScheduledArchiveWorldlineService
+        # -> AutonomousLifecycleScheduler (no direct Layer 0.5 worldline mutation).
         if (
             (self._cycle_count - 1)
             % ASMAE_ARCHIVE_REFRESH_EVERY_CYCLES
             == 0
         ):
             try:
-                from layer05_asmae.history.archive_scheduler_service import (
-                    ScheduledArchiveWorldlineService,
-                )
-                self._last_asmae_archive_stats = (
-                    ScheduledArchiveWorldlineService().run_cycle()
-                )
-                cycle_errors += len(
-                    self._last_asmae_archive_stats.get("errors", [])
-                )
+                archive_svc = self._archive_scheduler
+                if archive_svc is None:
+                    try:
+                        from services.agribrain.layer05_asmae.history.archive_scheduler_service import (
+                            ScheduledArchiveWorldlineService,
+                        )
+                    except ImportError:
+                        from layer05_asmae.history.archive_scheduler_service import (
+                            ScheduledArchiveWorldlineService,
+                        )
+                    archive_svc = ScheduledArchiveWorldlineService()
+
+                raw_archive_stats = archive_svc.run_cycle()
+                if not isinstance(raw_archive_stats, dict):
+                    raise TypeError(
+                        f"Expected dict from ScheduledArchiveWorldlineService.run_cycle(), got {type(raw_archive_stats).__name__}"
+                    )
+                self._last_asmae_archive_stats = dict(raw_archive_stats)
+                archive_errors = self._last_asmae_archive_stats.get("errors")
+                if isinstance(archive_errors, list) and archive_errors:
+                    cycle_errors += len(archive_errors)
+                elif self._last_asmae_archive_stats.get("status") == "failed":
+                    cycle_errors += 1
             except Exception as archive_exc:
                 cycle_errors += 1
                 self._last_asmae_archive_stats = {
                     "status": "failed",
+                    "due": 0,
+                    "attempted": 0,
+                    "validated": 0,
+                    "rejected": 0,
+                    "acquisition_required": 0,
+                    "scheduled": 0,
+                    "errors": [{"reason": str(archive_exc)}],
                     "reason": str(archive_exc),
                 }
                 logger.warning(
-                    "[REFRESH] ASMAE archive reconciliation failed: %s",
+                    "[REFRESH] ASMAE archive scheduling failed: %s",
                     archive_exc,
                 )
 
@@ -163,6 +184,7 @@ class DataRefreshWorker:
             "sources_refreshed": cycle_refreshed,
             "errors": cycle_errors,
             "total_refreshed": self._total_refreshed,
+            "asmae_archive": self._last_asmae_archive_stats,
         }
 
         logger.info(

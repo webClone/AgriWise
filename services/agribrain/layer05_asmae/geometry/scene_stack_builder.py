@@ -364,9 +364,13 @@ def build_hybrid_scene_stack(inp: ASMAEInput) -> HybridSceneStack:
     # 1. Build real stack
     real_stack = build_real_asmae_scene_stack(inp)
     for s in real_stack.scenes:
-        s["runtime"].authority = "real"
+        rt = s.get("runtime")
+        if rt is not None:
+            rt.authority = "real" if getattr(rt, "production_usable", False) is True else "diagnostic_only"
     for s in real_stack.excluded_scenes:
-        s["runtime"].authority = "real"
+        rt = s.get("runtime")
+        if rt is not None:
+            rt.authority = "real" if getattr(rt, "production_usable", False) is True else "diagnostic_only"
     stack.real_scenes = real_stack.scenes
 
     # 2. Build experimental proxy stack
@@ -406,7 +410,11 @@ def build_hybrid_scene_stack(inp: ASMAEInput) -> HybridSceneStack:
         "scenes_proxy_count": len(stack.proxy_scenes),
         "scenes_archive_count": len(stack.archive_scenes),
         "authority_partition": {
-            "approval": [s["runtime"].scene_id for s in stack.real_scenes],
+            "approval": [
+                s["runtime"].scene_id
+                for s in stack.real_scenes
+                if getattr(s.get("runtime"), "production_usable", False) is True
+            ],
             "advisory": [s["runtime"].scene_id for s in stack.real_scenes + stack.proxy_scenes],
             "prior": [s["runtime"].scene_id for s in stack.archive_scenes]
         }

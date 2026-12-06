@@ -82,9 +82,12 @@ export interface ParcelAssessmentFetchOptions {
   snapshotId?: string;
   forceRefresh?: boolean;
   geometry?: unknown;
+  geometryHash?: string;
   cropCycleId?: string | null;
   tenantId?: string;
   farmId?: string;
+  validTime?: string;
+  knowledgeCutoffTime?: string;
   sourcePolicy?: string;
   visualIntensity?: string | number;
 }
@@ -183,9 +186,16 @@ export function ParcelAssessmentProvider({
         }
 
         const effectiveGeometry = options?.geometry !== undefined ? options.geometry : plotGeoJsonRef.current;
+        const computedGeomHash = computeGeometryHash(effectiveGeometry);
+        const effectiveGeometryHash = options?.geometryHash
+          || (computedGeomHash && computedGeomHash !== "empty_geometry" ? computedGeomHash : undefined);
         const effectiveCropCycleId = options?.cropCycleId !== undefined
           ? options.cropCycleId
           : (cropCycleIdRef.current ?? null);
+        const effectiveTenantId = options?.tenantId;
+        const effectiveFarmId = options?.farmId || farmId;
+        const effectiveValidTime = options?.validTime;
+        const effectiveKnowledgeCutoffTime = options?.knowledgeCutoffTime;
 
         const res = await fetch("/api/agribrain/surfaces/latest", {
           method: "POST",
@@ -194,6 +204,12 @@ export function ParcelAssessmentProvider({
           body: JSON.stringify({
             plotId,
             snapshotId: options?.snapshotId,
+            tenantId: effectiveTenantId,
+            farmId: effectiveFarmId,
+            geometryHash: effectiveGeometryHash,
+            cropCycleId: effectiveCropCycleId,
+            validTime: effectiveValidTime,
+            knowledgeCutoffTime: effectiveKnowledgeCutoffTime,
             sourcePolicy: options?.sourcePolicy,
             visualIntensity: options?.visualIntensity,
           }),
@@ -311,6 +327,12 @@ export function ParcelAssessmentProvider({
             body: JSON.stringify({
               plotId,
               mode: "surfaces",
+              tenantId: effectiveTenantId,
+              farmId: effectiveFarmId,
+              geometryHash: effectiveGeometryHash,
+              cropCycleId: effectiveCropCycleId,
+              validTime: effectiveValidTime,
+              knowledgeCutoffTime: effectiveKnowledgeCutoffTime,
               forceRefresh: options?.forceRefresh || false,
               sourcePolicy: options?.sourcePolicy,
               visualIntensity: options?.visualIntensity,
@@ -330,12 +352,27 @@ export function ParcelAssessmentProvider({
 
           // Latch onto validated canonical publication head
           for (let attempt = 0; attempt < 40 && isLatest(); attempt++) {
+            const pollComputedGeomHash = typeof computeGeometryHash === "function"
+              ? computeGeometryHash(effectiveGeometry)
+              : "";
+            const pollGeometryHash = options?.geometryHash
+              || (pollComputedGeomHash && pollComputedGeomHash !== "empty_geometry" ? pollComputedGeomHash : undefined);
             const pubRes = await fetch("/api/agribrain/surfaces/latest", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               cache: "no-store",
               signal: controller.signal,
-              body: JSON.stringify({ plotId }),
+              body: JSON.stringify({
+                plotId,
+                tenantId: options?.tenantId,
+                farmId: options?.farmId || farmId,
+                geometryHash: pollGeometryHash,
+                cropCycleId: effectiveCropCycleId,
+                validTime: options?.validTime,
+                knowledgeCutoffTime: options?.knowledgeCutoffTime,
+                sourcePolicy: options?.sourcePolicy,
+                visualIntensity: options?.visualIntensity,
+              }),
             });
             if (!isLatest()) return null;
             const pubJson = await pubRes.json().catch(() => ({}));

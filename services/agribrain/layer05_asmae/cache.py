@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 import uuid
@@ -20,7 +21,7 @@ from dataclasses import fields, is_dataclass
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from uuid import UUID
 
 logger = logging.getLogger(__name__)
@@ -123,8 +124,12 @@ _STALE_LOCK_SECONDS = 30.0 * 60.0
 
 def _json_bytes(value: Any) -> bytes:
     return json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
     ).encode("utf-8")
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Invalid non-finite JSON constant: {token!r}")
 
 
 def _dtype_descriptor(dtype: Any) -> Any:
@@ -316,12 +321,75 @@ def compute_source_hash(inp: ASMAEInput) -> str:
     return hashlib.sha256(_json_bytes(payload)).hexdigest()
 
 
-def get_asmae_cache_key(inp: ASMAEInput) -> str:
+def _serialize_temporal_token(value: Any) -> str:
+    if value is None or isinstance(value, (bool, dict, list, tuple, set)):
+        return ""
+    if hasattr(value, "isoformat") and not isinstance(value, str):
+        return value.isoformat()
+    return str(value).strip()
+
+
+def get_asmae_cache_key(
+    inp: ASMAEInput,
+    *,
+    tenant_id: Optional[str] = None,
+    farm_id: Optional[str] = None,
+    valid_time: Optional[Any] = None,
+    knowledge_cutoff_time: Optional[Any] = None,
+    worker_contract_version: Optional[str] = None,
+) -> str:
     """Generate composite cache key for ASMAE execution."""
     source_hash = compute_source_hash(inp)
+    replay_receipt = getattr(inp, "bitemporal_replay_receipt", None) or {}
+    replay_qp = (
+        replay_receipt.get("query_parameters")
+        if isinstance(replay_receipt, dict)
+        else {}
+    )
+    replay_qp = replay_qp if isinstance(replay_qp, dict) else {}
+
+    eff_tenant_id = str(
+        tenant_id if tenant_id is not None else getattr(inp, "tenant_id", "") or ""
+    ).strip()
+    eff_farm_id = str(
+        farm_id if farm_id is not None else getattr(inp, "farm_id", "") or ""
+    ).strip()
+    eff_start_date = _serialize_temporal_token(getattr(inp, "start_date", ""))
+    eff_end_date = _serialize_temporal_token(getattr(inp, "end_date", ""))
+    eff_valid_time = _serialize_temporal_token(
+        valid_time
+        if valid_time is not None
+        else (
+            getattr(inp, "valid_time", None)
+            or replay_qp.get("observation_valid_time")
+            or ""
+        )
+    )
+    eff_knowledge_cutoff_time = _serialize_temporal_token(
+        knowledge_cutoff_time
+        if knowledge_cutoff_time is not None
+        else (
+            getattr(inp, "knowledge_cutoff_time", None)
+            or replay_qp.get("knowledge_cutoff_time")
+            or ""
+        )
+    )
+    eff_worker_contract_version = str(
+        worker_contract_version
+        if worker_contract_version is not None
+        else getattr(inp, "worker_contract_version", "") or ""
+    ).strip()
+
     payload = {
+        "tenant_id": eff_tenant_id,
+        "farm_id": eff_farm_id,
         "plot_id": inp.plot_id,
         "geometry_hash": inp.geometry_hash,
+        "start_date": eff_start_date,
+        "end_date": eff_end_date,
+        "valid_time": eff_valid_time,
+        "knowledge_cutoff_time": eff_knowledge_cutoff_time,
+        "worker_contract_version": eff_worker_contract_version,
         "model_version": ASMAE_VERSION,
         "cache_schema_version": ASMAE_CACHE_SCHEMA_VERSION,
         "hash_schema_version": ASMAE_HASH_SCHEMA_VERSION,
@@ -385,7 +453,7 @@ def get_asmae_cache_key(inp: ASMAEInput) -> str:
             "vv_calibration_db": -10.0
         }
     }
-    payload_str = json.dumps(payload, sort_keys=True, default=str)
+    payload_str = json.dumps(payload, sort_keys=True, default=str, allow_nan=False)
     return hashlib.sha256(payload_str.encode("utf-8")).hexdigest()
 
 
@@ -450,7 +518,7 @@ def _atomic_json_write(path: str, payload: Dict[str, Any]) -> None:
     temp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp"
     try:
         with open(temp_path, "x", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2, ensure_ascii=False, default=str)
+            json.dump(payload, handle, indent=2, ensure_ascii=False, default=str, allow_nan=False)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_path, path)
@@ -471,35 +539,461 @@ def _artifact_path(rel_ref: str) -> str:
     return resolved
 
 
-def save_ht_matrix_artifact(operator_id: str, h_matrix: Any) -> str:
-    """Save H_t sparse matrix to disk as .npz.
+_HT_MATRIX_META_SCHEMA_VERSION = "asmae_ht_matrix_artifact_v2"
+_SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
-    Returns the relative artifact reference.
+
+def _safe_scope_segment(value: Optional[str], fallback: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return fallback
+    if ".." in raw or "/" in raw or "\\" in raw:
+        raise ValueError(f"path traversal detected in artifact scope segment: {raw!r}")
+    slug = re.sub(r"[^A-Za-z0-9._-]", "_", raw)[:24]
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    return f"{slug}_{digest}"
+
+
+def _safe_operator_filename_token(operator_id: str) -> str:
+    raw = str(operator_id or "").strip()
+    if not raw or ".." in raw or "/" in raw or "\\" in raw:
+        raise ValueError(f"invalid operator_id: {operator_id!r}")
+    if _SAFE_FILENAME_RE.match(raw):
+        return raw
+    slug = re.sub(r"[^A-Za-z0-9._-]", "_", raw)[:32]
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    return f"{slug}_{digest}"
+
+
+def _ht_matrix_identity(h_matrix: Any) -> Tuple[str, Any, List[int], int, str]:
+    """Extract canonical representation, shape, nnz, and exact content SHA-256 for H_t."""
+    if hasattr(h_matrix, "tocsr"):
+        csr = h_matrix.tocsr().copy()
+        csr.sort_indices()
+        shape = [int(csr.shape[0]), int(csr.shape[1])]
+        nnz = int(csr.nnz)
+        content_sha256 = stable_value_hash({
+            "kind": "csr",
+            "shape": shape,
+            "data": csr.data,
+            "indices": csr.indices,
+            "indptr": csr.indptr,
+        })
+        return "csr", csr, shape, nnz, content_sha256
+    arr = np.ascontiguousarray(np.asarray(h_matrix))
+    if arr.dtype.hasobject:
+        raise ValueError("H_t matrix object dtype is forbidden")
+    shape = [int(d) for d in arr.shape]
+    nnz = int(arr.size)
+    content_sha256 = stable_value_hash({
+        "kind": "dense",
+        "shape": shape,
+        "data": arr,
+    })
+    return "dense", arr, shape, nnz, content_sha256
+
+
+def _verify_ht_matrix_npz_and_sidecar(
+    full_path: str,
+    meta_path: str,
+    *,
+    expected_operator_id: Optional[str] = None,
+    expected_shape: Optional[Sequence[int]] = None,
+    expected_kind: Optional[str] = None,
+    expected_content_sha256: Optional[str] = None,
+    expected_scope: Optional[Dict[str, str]] = None,
+) -> bool:
+    """Verify .npz bytes, pickle-free deserialization, shape, content SHA-256, and metadata sidecar."""
+    if not os.path.isfile(full_path) or not os.path.isfile(meta_path):
+        return False
+    try:
+        with open(meta_path, "r", encoding="utf-8") as handle:
+            meta = json.load(handle)
+        if not isinstance(meta, dict):
+            return False
+        if meta.get("schema_version") != _HT_MATRIX_META_SCHEMA_VERSION:
+            return False
+        if expected_operator_id is not None and meta.get("operator_id") != str(expected_operator_id):
+            return False
+        if expected_kind is not None and meta.get("matrix_kind") != expected_kind:
+            return False
+        if expected_shape is not None and meta.get("shape") != [int(d) for d in expected_shape]:
+            return False
+        if expected_content_sha256 is not None and meta.get("content_sha256") != expected_content_sha256:
+            return False
+        if expected_scope is not None:
+            for k, v in expected_scope.items():
+                if str(meta.get(k) or "") != str(v or ""):
+                    return False
+        if os.path.getsize(full_path) != meta.get("size_bytes"):
+            return False
+        if _file_sha256(full_path) != meta.get("file_sha256"):
+            return False
+
+        stored_kind = meta.get("matrix_kind")
+        stored_shape = meta.get("shape")
+        stored_content_hash = meta.get("content_sha256")
+        if not isinstance(stored_shape, list) or not stored_content_hash:
+            return False
+
+        with safe_np_load(full_path) as data:
+            if stored_kind == "csr":
+                required_keys = {"data", "indices", "indptr", "shape"}
+                if not required_keys.issubset(set(data.files)):
+                    return False
+                loaded_shape = [int(d) for d in data["shape"].tolist()]
+                if loaded_shape != stored_shape:
+                    return False
+                recomputed = stable_value_hash({
+                    "kind": "csr",
+                    "shape": loaded_shape,
+                    "data": data["data"],
+                    "indices": data["indices"],
+                    "indptr": data["indptr"],
+                })
+                if recomputed != stored_content_hash:
+                    return False
+            elif stored_kind == "dense":
+                if "data" not in data.files:
+                    return False
+                arr = data["data"]
+                if arr.dtype.hasobject:
+                    return False
+                loaded_shape = [int(d) for d in arr.shape]
+                if loaded_shape != stored_shape:
+                    return False
+                recomputed = stable_value_hash({
+                    "kind": "dense",
+                    "shape": loaded_shape,
+                    "data": arr,
+                })
+                if recomputed != stored_content_hash:
+                    return False
+            else:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def verify_ht_matrix_artifact(
+    rel_ref: str,
+    *,
+    operator_id: Optional[str] = None,
+    expected_shape: Optional[Sequence[int]] = None,
+    expected_content_sha256: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    farm_id: Optional[str] = None,
+    plot_id: Optional[str] = None,
+    geometry_hash: Optional[str] = None,
+) -> bool:
+    """Independently verify a persisted H_t operator artifact and its metadata sidecar."""
+    if not HAS_NUMPY_SCIPY or not rel_ref:
+        return False
+    try:
+        full_path = _artifact_path(rel_ref)
+    except ValueError:
+        return False
+    expected_scope = None
+    if any(v is not None for v in (tenant_id, farm_id, plot_id, geometry_hash)):
+        expected_scope = {
+            "tenant_id": str(tenant_id or "").strip(),
+            "farm_id": str(farm_id or "").strip(),
+            "plot_id": str(plot_id or "").strip(),
+            "geometry_hash": str(geometry_hash or "").strip(),
+        }
+    return _verify_ht_matrix_npz_and_sidecar(
+        full_path,
+        f"{full_path}.meta.json",
+        expected_operator_id=operator_id,
+        expected_shape=expected_shape,
+        expected_content_sha256=expected_content_sha256,
+        expected_scope=expected_scope,
+    )
+
+
+def save_ht_matrix_artifact(
+    operator_id: str,
+    h_matrix: Any,
+    *,
+    tenant_id: Optional[str] = None,
+    farm_id: Optional[str] = None,
+    plot_id: Optional[str] = None,
+    geometry_hash: Optional[str] = None,
+) -> str:
+    """Atomically save H_t sparse/dense matrix to disk as .npz with integrity metadata sidecar.
+
+    Namespaces under tenant/farm/plot/geometry when any scope parameter is provided,
+    writes via O_EXCL temp + fsync + os.replace under lock, and verifies existing
+    .npz + sidecar integrity rather than trusting path existence alone.
     """
     if not HAS_NUMPY_SCIPY or h_matrix is None:
         return ""
 
     ensure_cache_directories_exist()
-    rel_ref = f"asmae_operators/ht_{operator_id}.npz"
-    full_path = os.path.join(ARTIFACTS_DIR, rel_ref)
-
     try:
-        # Check if already exists to avoid redundant writes
-        if os.path.exists(full_path):
-            return rel_ref
+        safe_op_token = _safe_operator_filename_token(operator_id)
+        t_clean = str(tenant_id or "").strip()
+        f_clean = str(farm_id or "").strip()
+        p_clean = str(plot_id or "").strip()
+        g_clean = str(geometry_hash or "").strip()
 
-        # scipy sparse matrices can be saved directly
-        if hasattr(h_matrix, "tocsr"):
-            sp.save_npz(full_path, h_matrix.tocsr())
+        if any((t_clean, f_clean, p_clean, g_clean)):
+            t_seg = _safe_scope_segment(t_clean, "unscoped_tenant")
+            f_seg = _safe_scope_segment(f_clean, "unscoped_farm")
+            p_seg = _safe_scope_segment(p_clean, "unscoped_plot")
+            g_seg = _safe_scope_segment(g_clean, "unscoped_geom")
+            rel_ref = f"asmae_operators/{t_seg}/{f_seg}/{p_seg}/{g_seg}/ht_{safe_op_token}.npz"
         else:
-            # Fallback if numpy array
-            np.savez_compressed(full_path, data=h_matrix)
-        logger.info("Saved H_t matrix to %s", full_path)
+            rel_ref = f"asmae_operators/ht_{safe_op_token}.npz"
+
+        full_path = _artifact_path(rel_ref)
+        meta_path = f"{full_path}.meta.json"
+        matrix_kind, canonical_matrix, matrix_shape, matrix_nnz, content_sha256 = _ht_matrix_identity(h_matrix)
+        expected_scope = {
+            "tenant_id": t_clean,
+            "farm_id": f_clean,
+            "plot_id": p_clean,
+            "geometry_hash": g_clean,
+        }
+
+        with _cache_key_lock(full_path):
+            if os.path.exists(full_path):
+                if _verify_ht_matrix_npz_and_sidecar(
+                    full_path,
+                    meta_path,
+                    expected_operator_id=str(operator_id),
+                    expected_shape=matrix_shape,
+                    expected_kind=matrix_kind,
+                    expected_content_sha256=content_sha256,
+                    expected_scope=expected_scope,
+                ):
+                    return rel_ref
+                logger.warning(
+                    "Existing H_t matrix artifact %s failed integrity verification; rewriting atomically",
+                    full_path,
+                )
+
+            had_valid_prior = (
+                os.path.isfile(full_path)
+                and os.path.isfile(meta_path)
+                and _verify_ht_matrix_npz_and_sidecar(full_path, meta_path)
+            )
+            prior_npz_bytes: Optional[bytes] = None
+            prior_meta_bytes: Optional[bytes] = None
+            if had_valid_prior:
+                with open(full_path, "rb") as handle:
+                    prior_npz_bytes = handle.read()
+                with open(meta_path, "rb") as handle:
+                    prior_meta_bytes = handle.read()
+
+            os.makedirs(os.path.dirname(full_path), exist_ok=True)
+            unique_suffix = f"{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}"
+            temp_path = f"{full_path}.{unique_suffix}.tmp"
+            temp_meta_path = f"{meta_path}.{unique_suffix}.tmp"
+            backup_npz_path = f"{full_path}.{unique_suffix}.bak.tmp"
+            backup_meta_path = f"{meta_path}.{unique_suffix}.bak.tmp"
+            npz_replaced = False
+            meta_replaced = False
+
+            def _restore_file(target: str, backup: str, raw_bytes: Optional[bytes]) -> None:
+                if os.path.isfile(backup):
+                    try:
+                        os.replace(backup, target)
+                        return
+                    except OSError:
+                        pass
+                if raw_bytes is not None:
+                    with open(target, "wb") as restore_handle:
+                        restore_handle.write(raw_bytes)
+                        restore_handle.flush()
+                        os.fsync(restore_handle.fileno())
+
+            try:
+                # Phase 1: Stage and fsync the new .npz + staged .meta.json and verify before touching live files
+                descriptor = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                with os.fdopen(descriptor, "wb") as handle:
+                    if matrix_kind == "csr":
+                        sp.save_npz(handle, canonical_matrix)
+                    else:
+                        np.savez_compressed(handle, data=canonical_matrix)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                file_sha256 = _file_sha256(temp_path)
+                size_bytes = os.path.getsize(temp_path)
+
+                meta_payload = {
+                    "schema_version": _HT_MATRIX_META_SCHEMA_VERSION,
+                    "operator_id": str(operator_id),
+                    "ref": rel_ref,
+                    "matrix_kind": matrix_kind,
+                    "shape": matrix_shape,
+                    "nnz": matrix_nnz,
+                    "content_sha256": content_sha256,
+                    "file_sha256": file_sha256,
+                    "size_bytes": size_bytes,
+                    "tenant_id": t_clean,
+                    "farm_id": f_clean,
+                    "plot_id": p_clean,
+                    "geometry_hash": g_clean,
+                }
+                with open(temp_meta_path, "x", encoding="utf-8") as handle:
+                    json.dump(meta_payload, handle, indent=2, ensure_ascii=False, default=str, allow_nan=False)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+
+                if not _verify_ht_matrix_npz_and_sidecar(
+                    temp_path,
+                    temp_meta_path,
+                    expected_operator_id=str(operator_id),
+                    expected_shape=matrix_shape,
+                    expected_kind=matrix_kind,
+                    expected_content_sha256=content_sha256,
+                    expected_scope=expected_scope,
+                ):
+                    raise IOError(f"Pre-commit verification failed for staged H_t matrix artifact {full_path}")
+
+                # Preserve valid prior pair in same-directory backups for atomic rollback on mid-commit failure
+                if had_valid_prior and prior_npz_bytes is not None and prior_meta_bytes is not None:
+                    with open(backup_npz_path, "xb") as handle:
+                        handle.write(prior_npz_bytes)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    with open(backup_meta_path, "xb") as handle:
+                        handle.write(prior_meta_bytes)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+
+                # Phase 2: Commit .npz and .meta.json with strict rollback on any failure
+                os.replace(temp_path, full_path)
+                npz_replaced = True
+                _atomic_json_write(meta_path, meta_payload)
+                meta_replaced = True
+
+                if not _verify_ht_matrix_npz_and_sidecar(
+                    full_path,
+                    meta_path,
+                    expected_operator_id=str(operator_id),
+                    expected_shape=matrix_shape,
+                    expected_kind=matrix_kind,
+                    expected_content_sha256=content_sha256,
+                    expected_scope=expected_scope,
+                ):
+                    raise IOError(f"Post-write verification failed for H_t matrix artifact {full_path}")
+
+                logger.info("Saved verified H_t matrix to %s", full_path)
+                return rel_ref
+            except Exception:
+                if npz_replaced or meta_replaced:
+                    if had_valid_prior:
+                        try:
+                            if npz_replaced:
+                                _restore_file(full_path, backup_npz_path, prior_npz_bytes)
+                            if meta_replaced or not _verify_ht_matrix_npz_and_sidecar(full_path, meta_path):
+                                _restore_file(meta_path, backup_meta_path, prior_meta_bytes)
+                        except Exception as rollback_exc:
+                            logger.error(
+                                "Failed to roll back prior H_t matrix artifact %s: %s",
+                                full_path,
+                                rollback_exc,
+                            )
+                    else:
+                        for partial in (full_path, meta_path):
+                            try:
+                                os.unlink(partial)
+                            except FileNotFoundError:
+                                pass
+                            except OSError:
+                                pass
+                raise
+            finally:
+                for leftover in (temp_path, temp_meta_path, backup_npz_path, backup_meta_path):
+                    try:
+                        os.unlink(leftover)
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        pass
     except Exception as e:
         logger.error("Failed to save H_t matrix: %s", e)
         return ""
 
-    return rel_ref
+
+def _prepare_raster_for_npz(key: str, grid: Any) -> Tuple[Any, Optional[Any]]:
+    """Validate 2D raster and separate masked/None cells into a boolean mask with finite data."""
+    if np.ma.is_masked(grid) or isinstance(grid, np.ma.MaskedArray):
+        data_part = np.asarray(grid.data)
+        mask_part = np.asarray(np.ma.getmaskarray(grid), dtype=bool)
+        if data_part.dtype.hasobject:
+            data_part = np.asarray(data_part, dtype=np.float64)
+        if data_part.ndim != 2:
+            raise ValueError(f"raster {key} is not 2D: {data_part.shape}")
+        if mask_part.shape != data_part.shape:
+            mask_part = np.broadcast_to(mask_part, data_part.shape).copy()
+        if np.issubdtype(data_part.dtype, np.floating):
+            unmasked = ~mask_part
+            if np.any(~np.isfinite(data_part[unmasked])):
+                raise ValueError(f"raster {key} contains non-finite unmasked values")
+            data_part = np.where(mask_part, 0.0, data_part)
+        return np.ascontiguousarray(data_part), np.ascontiguousarray(mask_part)
+
+    if isinstance(grid, (list, tuple)):
+        if not grid or not all(isinstance(row, (list, tuple)) for row in grid):
+            raise ValueError(f"raster {key} is not a 2D grid")
+        n_cols = len(grid[0])
+        if any(len(row) != n_cols for row in grid):
+            raise ValueError(f"raster {key} has ragged rows")
+        has_mask = False
+        mask_rows: List[List[bool]] = []
+        data_rows: List[List[float]] = []
+        for row in grid:
+            m_row: List[bool] = []
+            d_row: List[float] = []
+            for cell in row:
+                if cell is None:
+                    has_mask = True
+                    m_row.append(True)
+                    d_row.append(0.0)
+                elif isinstance(cell, bool):
+                    m_row.append(False)
+                    d_row.append(float(cell))
+                else:
+                    fval = float(cell)
+                    if math.isinf(fval):
+                        raise ValueError(f"raster {key} contains Inf/-Inf")
+                    if math.isnan(fval):
+                        has_mask = True
+                        m_row.append(True)
+                        d_row.append(0.0)
+                    else:
+                        m_row.append(False)
+                        d_row.append(fval)
+            mask_rows.append(m_row)
+            data_rows.append(d_row)
+        if has_mask:
+            data_arr = np.asarray(data_rows, dtype=np.float64)
+            mask_arr = np.asarray(mask_rows, dtype=bool)
+            return np.ascontiguousarray(data_arr), np.ascontiguousarray(mask_arr)
+
+    array = np.asarray(grid)
+    if array.dtype.hasobject:
+        return _prepare_raster_for_npz(key, array.tolist())
+    if array.ndim != 2:
+        raise ValueError(f"raster {key} is not 2D: {array.shape}")
+    if not (
+        np.issubdtype(array.dtype, np.bool_)
+        or np.issubdtype(array.dtype, np.integer)
+        or np.issubdtype(array.dtype, np.floating)
+    ):
+        raise TypeError(f"unsupported raster dtype {array.dtype}")
+    if np.issubdtype(array.dtype, np.floating):
+        if np.any(np.isinf(array)):
+            raise ValueError(f"raster {key} contains Inf/-Inf")
+        if np.any(np.isnan(array)):
+            mask_part = np.isnan(array)
+            data_part = np.where(mask_part, 0.0, array)
+            return np.ascontiguousarray(data_part), np.ascontiguousarray(mask_part)
+    return np.ascontiguousarray(array), None
 
 
 def save_rasters_artifact(cache_key: str, raster_dict: Dict[str, Any]) -> str:
@@ -515,30 +1009,10 @@ def save_rasters_artifact(cache_key: str, raster_dict: Dict[str, Any]) -> str:
     try:
         arrays_to_save: Dict[str, Any] = {}
         for key, grid in sorted(raster_dict.items(), key=lambda pair: str(pair[0])):
-            if np.ma.is_masked(grid) or isinstance(grid, np.ma.MaskedArray):
-                data_part = np.asarray(grid.data)
-                mask_part = np.asarray(np.ma.getmaskarray(grid), dtype=bool)
-                if data_part.dtype.hasobject:
-                    data_part = np.asarray(data_part, dtype=np.float64)
-                if data_part.ndim != 2:
-                    raise ValueError(f"raster {key} is not 2D: {data_part.shape}")
-                if mask_part.shape != data_part.shape:
-                    mask_part = np.broadcast_to(mask_part, data_part.shape).copy()
-                arrays_to_save[str(key)] = np.ascontiguousarray(data_part)
-                arrays_to_save[f"__mask__{key}"] = np.ascontiguousarray(mask_part)
-            else:
-                array = np.asarray(grid)
-                if array.dtype.hasobject:
-                    array = np.asarray(grid, dtype=np.float64)
-                if array.ndim != 2:
-                    raise ValueError(f"raster {key} is not 2D: {array.shape}")
-                if not (
-                    np.issubdtype(array.dtype, np.bool_)
-                    or np.issubdtype(array.dtype, np.integer)
-                    or np.issubdtype(array.dtype, np.floating)
-                ):
-                    raise TypeError(f"unsupported raster dtype {array.dtype}")
-                arrays_to_save[str(key)] = np.ascontiguousarray(array)
+            data_part, mask_part = _prepare_raster_for_npz(str(key), grid)
+            arrays_to_save[str(key)] = data_part
+            if mask_part is not None:
+                arrays_to_save[f"__mask__{key}"] = mask_part
         if not arrays_to_save:
             return ""
         with open(temp_path, "xb") as handle:
@@ -569,6 +1043,8 @@ def _raster_artifact_manifest(rel_ref: str, cache_key: str) -> Dict[str, Any]:
             array = data[key]
             if array.dtype.hasobject or array.ndim != 2:
                 raise ValueError(f"invalid cached raster {key}: {array.dtype} {array.shape}")
+            if np.issubdtype(array.dtype, np.floating) and np.any(np.isinf(array)):
+                raise ValueError(f"cached raster {key} contains Inf/-Inf")
             entry = {
                 "shape": list(array.shape),
                 "dtype": str(array.dtype),
@@ -592,10 +1068,18 @@ def _raster_artifact_manifest(rel_ref: str, cache_key: str) -> Dict[str, Any]:
 
 
 def _grid_to_lists(array: Any) -> List[List[Optional[float]]]:
-    return [
-        [None if isinstance(value, float) and not math.isfinite(value) else value for value in row]
-        for row in array.tolist()
-    ]
+    rows: List[List[Optional[float]]] = []
+    for row in array.tolist():
+        clean_row: List[Optional[float]] = []
+        for value in row:
+            if isinstance(value, float) and not math.isfinite(value):
+                if math.isinf(value):
+                    raise ValueError(f"Non-finite infinite value in cached raster: {value!r}")
+                clean_row.append(None)
+            else:
+                clean_row.append(value)
+        rows.append(clean_row)
+    return rows
 
 
 def _load_validated_rasters(
@@ -723,7 +1207,41 @@ def load_rasters_from_artifact(rel_ref: str) -> Dict[str, List[List[Optional[flo
         return {}
 
 
-def serialize_and_cache_asmae(inp: ASMAEInput, output_dict: Dict[str, Any]) -> bool:
+def _validate_cacheable_raster(key: str, grid: Any) -> None:
+    """Reject unmasked non-finite floats so cache HIT and MISS never diverge."""
+    if np is not None and (np.ma.is_masked(grid) or isinstance(grid, np.ma.MaskedArray)):
+        data_part = np.asarray(grid.data)
+        mask_part = np.asarray(np.ma.getmaskarray(grid), dtype=bool)
+        if np.issubdtype(data_part.dtype, np.floating) and np.any(~np.isfinite(data_part[~mask_part])):
+            raise ValueError(f"unmasked non-finite float in raster {key}")
+        return
+    if isinstance(grid, (list, tuple)):
+        for row in grid:
+            if not isinstance(row, (list, tuple)):
+                raise ValueError(f"raster {key} is not 2D")
+            for cell in row:
+                if cell is None:
+                    continue
+                if isinstance(cell, bool):
+                    raise TypeError(f"unsupported bool cell in raster {key}")
+                if not math.isfinite(float(cell)):
+                    raise ValueError(f"non-finite float in raster {key}: {cell!r}")
+        return
+    if np is not None and isinstance(grid, np.ndarray):
+        if np.issubdtype(grid.dtype, np.floating) and not np.all(np.isfinite(grid)):
+            raise ValueError(f"non-finite float in raster {key}")
+
+
+def serialize_and_cache_asmae(
+    inp: ASMAEInput,
+    output_dict: Dict[str, Any],
+    *,
+    tenant_id: Optional[str] = None,
+    farm_id: Optional[str] = None,
+    valid_time: Optional[Any] = None,
+    knowledge_cutoff_time: Optional[Any] = None,
+    worker_contract_version: Optional[str] = None,
+) -> bool:
     """Atomically publish a JSON/NPZ pair without mutating ``output_dict``.
 
     JSON is the final commit point. A raster write or validation failure leaves
@@ -755,7 +1273,14 @@ def serialize_and_cache_asmae(inp: ASMAEInput, output_dict: Dict[str, Any]) -> b
         logger.warning("Refusing to commit failed/rejected/fallback ASMAE spatial result to canonical cache for %s", inp.plot_id)
         return False
 
-    cache_key = get_asmae_cache_key(inp)
+    cache_key = get_asmae_cache_key(
+        inp,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        valid_time=valid_time,
+        knowledge_cutoff_time=knowledge_cutoff_time,
+        worker_contract_version=worker_contract_version,
+    )
     policy = inp.source_policy or "satellite"
     artifact_key = f"{cache_key}_{policy}"
     cache_path = os.path.join(CACHE_DIR, f"{artifact_key}.json")
@@ -769,7 +1294,9 @@ def serialize_and_cache_asmae(inp: ASMAEInput, output_dict: Dict[str, Any]) -> b
                 if isinstance(field_value, dict):
                     cache_payload[field_name] = {}
                     for variable, grid in field_value.items():
-                        rasters_to_extract[f"{field_name}__{variable}"] = grid
+                        full_key = f"{field_name}__{variable}"
+                        _validate_cacheable_raster(full_key, grid)
+                        rasters_to_extract[full_key] = grid
 
             cache_payload.pop("_asmae_cache_commit", None)
             cache_payload["rasters_artifact_ref"] = ""
@@ -779,27 +1306,31 @@ def serialize_and_cache_asmae(inp: ASMAEInput, output_dict: Dict[str, Any]) -> b
                 raster_ref = save_rasters_artifact(artifact_key, rasters_to_extract)
                 if not raster_ref:
                     raise IOError("ASMAE raster artifact publication failed")
-                raster_manifest = _raster_artifact_manifest(raster_ref, artifact_key)
-                cache_payload["rasters_artifact_ref"] = raster_ref
-
-            # Hash the exact JSON representation that readers will receive;
-            # tuples and NumPy scalars must not change identity during dump.
-            persisted_payload = json.loads(json.dumps(cache_payload, default=str))
-            payload_hash = stable_value_hash(persisted_payload)
-            persisted_payload["_asmae_cache_commit"] = {
-                "schema_version": ASMAE_CACHE_COMMIT_SCHEMA_VERSION,
-                "cache_schema_version": ASMAE_CACHE_SCHEMA_VERSION,
-                "hash_schema_version": ASMAE_HASH_SCHEMA_VERSION,
-                "state_support_policy_version": STATE_SUPPORT_POLICY_VERSION,
-                "committed": True,
-                "cache_key": cache_key,
-                "artifact_key": artifact_key,
-                "source_policy": policy,
-                "payload_sha256": payload_hash,
-                "rasters_required": bool(rasters_to_extract),
-                "raster_artifact": raster_manifest,
-            }
             try:
+                if raster_ref:
+                    raster_manifest = _raster_artifact_manifest(raster_ref, artifact_key)
+                    cache_payload["rasters_artifact_ref"] = raster_ref
+
+                # Hash the exact JSON representation that readers will receive;
+                # tuples and NumPy scalars must not change identity during dump.
+                persisted_payload = json.loads(
+                    json.dumps(cache_payload, default=str, allow_nan=False),
+                    parse_constant=_reject_json_constant,
+                )
+                payload_hash = stable_value_hash(persisted_payload)
+                persisted_payload["_asmae_cache_commit"] = {
+                    "schema_version": ASMAE_CACHE_COMMIT_SCHEMA_VERSION,
+                    "cache_schema_version": ASMAE_CACHE_SCHEMA_VERSION,
+                    "hash_schema_version": ASMAE_HASH_SCHEMA_VERSION,
+                    "state_support_policy_version": STATE_SUPPORT_POLICY_VERSION,
+                    "committed": True,
+                    "cache_key": cache_key,
+                    "artifact_key": artifact_key,
+                    "source_policy": policy,
+                    "payload_sha256": payload_hash,
+                    "rasters_required": bool(rasters_to_extract),
+                    "raster_artifact": raster_manifest,
+                }
                 _atomic_json_write(cache_path, persisted_payload)
             except Exception as write_exc:
                 if raster_ref:
@@ -815,9 +1346,24 @@ def serialize_and_cache_asmae(inp: ASMAEInput, output_dict: Dict[str, Any]) -> b
         return False
 
 
-def deserialize_cached_asmae(inp: ASMAEInput) -> Optional[Dict[str, Any]]:
+def deserialize_cached_asmae(
+    inp: ASMAEInput,
+    *,
+    tenant_id: Optional[str] = None,
+    farm_id: Optional[str] = None,
+    valid_time: Optional[Any] = None,
+    knowledge_cutoff_time: Optional[Any] = None,
+    worker_contract_version: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     """Return a fully validated current-schema cache hit, else a clean miss."""
-    cache_key = get_asmae_cache_key(inp)
+    cache_key = get_asmae_cache_key(
+        inp,
+        tenant_id=tenant_id,
+        farm_id=farm_id,
+        valid_time=valid_time,
+        knowledge_cutoff_time=knowledge_cutoff_time,
+        worker_contract_version=worker_contract_version,
+    )
     policy = inp.source_policy or "satellite"
     artifact_key = f"{cache_key}_{policy}"
     cache_path = os.path.join(CACHE_DIR, f"{artifact_key}.json")
@@ -827,7 +1373,7 @@ def deserialize_cached_asmae(inp: ASMAEInput) -> Optional[Dict[str, Any]]:
             if not os.path.isfile(cache_path):
                 return None
             with open(cache_path, "r", encoding="utf-8") as handle:
-                output_dict = json.load(handle)
+                output_dict = json.load(handle, parse_constant=_reject_json_constant)
             if not isinstance(output_dict, dict):
                 raise ValueError("cache JSON root is not an object")
 

@@ -8,7 +8,8 @@ an expert unavailable rather than a pass-through model.
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from datetime import date, datetime, timezone
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ..config import N_STATES, STATE_BOUNDS, STATE_NAMES
 
@@ -180,32 +181,188 @@ def _find_numeric(value: Any, aliases: Iterable[str]) -> Optional[float]:
     return None
 
 
+_TS_KEYS = (
+    "source_timestamp",
+    "acquired_at",
+    "timestamp",
+    "date",
+    "as_of",
+    "valid_time",
+    "observed_at",
+    "day",
+)
+
+
+def _parse_utc_ts(raw: Any) -> Optional[Tuple[datetime, bool]]:
+    """Parse date/datetime into (UTC datetime, is_date_only)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, datetime):
+        dt = raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc), False
+    if isinstance(raw, date):
+        return datetime.combine(raw, datetime.min.time(), tzinfo=timezone.utc), True
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        is_date_only = ("T" not in text and " " not in text and ":" not in text and len(text) <= 10)
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc), is_date_only
+        except ValueError:
+            try:
+                d = date.fromisoformat(text[:10])
+                return datetime.combine(d, datetime.min.time(), tzinfo=timezone.utc), True
+            except ValueError:
+                return None
+    return None
+
+
+def _find_numeric_with_timestamp(
+    value: Any,
+    aliases: Iterable[str],
+) -> Tuple[Optional[float], Optional[Tuple[datetime, bool]]]:
+    """BFS search for first matching numeric value and its closest enclosing timestamp."""
+    if not isinstance(value, Mapping):
+        return None, None
+    alias_set = {item.lower() for item in aliases}
+    queue: List[Tuple[Mapping[str, Any], Optional[Tuple[datetime, bool]]]] = [(value, None)]
+    while queue:
+        current, inherited_ts = queue.pop(0)
+        local_ts = inherited_ts
+        for tk in _TS_KEYS:
+            if tk in current:
+                parsed = _parse_utc_ts(current[tk])
+                if parsed is not None:
+                    local_ts = parsed
+                    break
+        for key, item in current.items():
+            if str(key).lower() in alias_set:
+                found = _finite(item)
+                if found is not None:
+                    return found, local_ts
+            if isinstance(item, Mapping):
+                queue.append((item, local_ts))
+    return None, None
+
+
+def _extract_anchored_weather_rows(
+    raw_weather: Any,
+    root_initial_ts: Optional[Tuple[datetime, bool]],
+    target_ts: Optional[Tuple[datetime, bool]],
+) -> List[Dict[str, Any]]:
+    """Filter weather rows strictly to (root_initial_time, forecast_target_time] when anchored."""
+    tagged_rows: List[Tuple[Optional[Tuple[datetime, bool]], Dict[str, Any]]] = []
+    if isinstance(raw_weather, Mapping):
+        for day_key, item in raw_weather.items():
+            if not isinstance(item, Mapping):
+                continue
+            row = dict(item)
+            row_ts = None
+            for tk in _TS_KEYS:
+                if tk in row:
+                    row_ts = _parse_utc_ts(row[tk])
+                    if row_ts is not None:
+                        break
+            if row_ts is None:
+                row_ts = _parse_utc_ts(str(day_key)[:10])
+            tagged_rows.append((row_ts, row))
+    elif isinstance(raw_weather, (list, tuple)):
+        for item in raw_weather:
+            if not isinstance(item, Mapping):
+                continue
+            row = dict(item)
+            row_ts = None
+            for tk in _TS_KEYS:
+                if tk in row:
+                    row_ts = _parse_utc_ts(row[tk])
+                    if row_ts is not None:
+                        break
+            tagged_rows.append((row_ts, row))
+
+    if root_initial_ts is None and target_ts is None:
+        return [row for _, row in tagged_rows]
+
+    filtered: List[Dict[str, Any]] = []
+    root_dt, root_date_only = root_initial_ts if root_initial_ts is not None else (None, False)
+    tgt_dt, tgt_date_only = target_ts if target_ts is not None else (None, False)
+    for row_ts, row in tagged_rows:
+        if row_ts is None:
+            # Fail closed on undated weather rows when causal anchor window is active
+            continue
+        r_dt, r_date_only = row_ts
+        if root_dt is not None:
+            if r_date_only or root_date_only:
+                if r_dt.date() <= root_dt.date():
+                    continue
+            elif r_dt <= root_dt:
+                continue
+        if tgt_dt is not None:
+            if r_date_only or tgt_date_only:
+                if r_dt.date() > tgt_dt.date():
+                    continue
+            elif r_dt > tgt_dt:
+                continue
+        filtered.append(row)
+    return filtered
+
+
 def _water_balance(nodes: List[str], context: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
-    weather = _records(context.get("weather_daily_series", {}))
+    raw_weather = context.get("weather_daily_series", {})
+    if not raw_weather:
+        return None
+    soil = context.get("soil_context", {}) or {}
+    root_initial, root_ts_from_soil = _find_numeric_with_timestamp(
+        soil, ("root_zone_water", "soil_moisture", "sm_10_40"),
+    )
+    field_capacity_observed = _find_numeric(soil, ("field_capacity", "theta_fc"))
+    wilting_observed = _find_numeric(soil, ("wilting_point", "theta_wp"))
+    if root_initial is None and field_capacity_observed is None and wilting_observed is None:
+        return None
+
+    root_initial_ts = _parse_utc_ts(context.get("root_initial_time")) or root_ts_from_soil
+    target_ts = (
+        _parse_utc_ts(context.get("forecast_target_time"))
+        or _parse_utc_ts(context.get("target_time"))
+        or _parse_utc_ts(context.get("cutoff_time"))
+        or _parse_utc_ts(context.get("as_of"))
+    )
+    if target_ts is None:
+        scene_times = [
+            parsed
+            for scene in (context.get("scenes", []) or [])
+            if (parsed := _parse_utc_ts(getattr(scene, "acquisition_time", None))) is not None
+        ]
+        if scene_times:
+            target_ts = max(scene_times, key=lambda item: item[0])
+
+    weather = _extract_anchored_weather_rows(raw_weather, root_initial_ts, target_ts)
     if not weather:
         return None
+
     rainfall = sum(
-        value for row in weather
+        max(0.0, value) for row in weather
         if (value := _find_numeric(row, ("precipitation_mm", "precipitation", "rainfall_mm", "rain"))) is not None
     )
     et0 = sum(
-        value for row in weather
+        max(0.0, value) for row in weather
         if (value := _find_numeric(row, ("et0_mm", "et0", "evapotranspiration"))) is not None
     )
     tmax = [
         value for row in weather
         if (value := _find_numeric(row, ("temp_max_c", "temp_max", "temperature_max", "tmax"))) is not None
     ]
-    soil = context.get("soil_context", {}) or {}
-    root_initial = _find_numeric(soil, ("root_zone_water", "soil_moisture", "sm_10_40"))
-    field_capacity_observed = _find_numeric(soil, ("field_capacity", "theta_fc"))
-    wilting_observed = _find_numeric(soil, ("wilting_point", "theta_wp"))
-    if root_initial is None and field_capacity_observed is None and wilting_observed is None:
-        return None
-    field_capacity = field_capacity_observed or 0.35
-    wilting = wilting_observed or 0.12
+    field_capacity = _clip("root_zone_water", field_capacity_observed if field_capacity_observed is not None else 0.35)
+    wilting = _clip("root_zone_water", wilting_observed if wilting_observed is not None else 0.12)
+    if field_capacity < wilting:
+        field_capacity = max(field_capacity, wilting)
     if root_initial is None:
         root_initial = (field_capacity + wilting) / 2.0
+    else:
+        root_initial = _clip("root_zone_water", root_initial)
     rooting_depth = _find_numeric(soil, ("rooting_depth", "root_depth_m")) or 0.4
     soil_depth_mm = max(50.0, rooting_depth * 1000.0)
     delta_theta = (rainfall - et0) / soil_depth_mm
@@ -216,13 +373,13 @@ def _water_balance(nodes: List[str], context: Mapping[str, Any]) -> Optional[Dic
     values: Dict[str, float] = {
         "root_zone_water": root,
         "canopy_water": canopy,
-        "surface_wetness_event": min(1.0, rainfall / max(10.0 + et0, 1.0)),
+        "surface_wetness_event": _clip("surface_wetness_event", rainfall / max(10.0 + et0, 1.0)),
     }
     if tmax:
         crop = context.get("crop_context", {}) or {}
         optimum = _find_numeric(crop, ("t_opt", "optimal_temperature")) or 25.0
         maximum = max(_find_numeric(crop, ("t_max", "maximum_temperature")) or 40.0, optimum + 1.0)
-        values["thermal_stress"] = (max(tmax) - optimum) / (maximum - optimum)
+        values["thermal_stress"] = _clip("thermal_stress", (max(tmax) - optimum) / (maximum - optimum))
     return {
         "predictions": _prediction(nodes, values),
         "target_states": list(values),
