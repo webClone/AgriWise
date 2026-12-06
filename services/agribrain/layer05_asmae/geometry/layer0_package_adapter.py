@@ -320,9 +320,9 @@ def adapt_layer0_package_to_scene_candidate(
     if os.environ.get("ASMAE_TEST_OVERRIDE") == "true" and reality == "real_raster":
         reality = "test_fixture_raster"
 
-    # Extract QA
+    # Extract QA — fail closed on missing QA (never fabricate favorable defaults)
     qa_metrics = {}
-    scalar_usable = True
+    scalar_usable = None
     if packets:
         first = packets[0]
         if isinstance(first, dict):
@@ -332,24 +332,33 @@ def adapt_layer0_package_to_scene_candidate(
             
         if isinstance(data, dict):
             qa_metrics["cloud_cover"] = data.get("cloud_cover", _attr(pkg, "cloud_cover", None))
-            qa_metrics["data_status"] = data.get("data_status", "observed")
-            scalar_usable = data.get("usable", True)
+            qa_metrics["data_status"] = data.get("data_status", None)
+            scalar_usable = data.get("usable", None)
             qa_metrics["scalar_summary_usable"] = scalar_usable
             qa_metrics["orbit_direction"] = data.get("orbit_direction")
 
     qa_obj = _attr(pkg, "qa", None)
     if qa_obj:
         qc = _attr(qa_obj, "quality_class", None)
-        qa_metrics["quality_class"] = _attr(qc, "value", "good") if qc else "good"
-        qa_metrics["valid_fraction"] = _attr(qa_obj, "valid_fraction", 1.0)
-        qa_metrics["usable"] = bool(_attr(qa_obj, "usable", True))
+        qa_metrics["quality_class"] = (
+            _attr(qc, "value", qc) if qc is not None else "unknown"
+        )
+        qa_metrics["valid_fraction"] = _attr(qa_obj, "valid_fraction", None)
+        raw_usable = _attr(qa_obj, "usable", None)
+        qa_metrics["usable"] = bool(raw_usable) if raw_usable is not None else None
         qa_metrics["raster_scene_usable"] = qa_metrics["usable"]
     else:
-        quality = _attr(pkg, "quality", {}) or {}
-        qa_metrics["quality_class"] = quality.get("quality_class", "good") if isinstance(quality, dict) else "good"
-        qa_metrics["valid_fraction"] = quality.get("valid_fraction", 1.0) if isinstance(quality, dict) else 1.0
-        qa_metrics["usable"] = bool(quality.get("usable", True)) if isinstance(quality, dict) else True
+        quality = _attr(pkg, "quality", None)
+        q_dict = quality if isinstance(quality, dict) else {}
+        qc_val = q_dict.get("quality_class")
+        qa_metrics["quality_class"] = qc_val if qc_val else "unknown"
+        qa_metrics["valid_fraction"] = q_dict.get("valid_fraction", None)
+        raw_usable = q_dict.get("usable", None)
+        qa_metrics["usable"] = bool(raw_usable) if raw_usable is not None else None
         qa_metrics["raster_scene_usable"] = qa_metrics["usable"]
+    qa_metrics["qa_missing"] = (
+        qa_metrics["valid_fraction"] is None and qa_metrics["usable"] is None
+    )
 
     return ASMAESceneCandidate(
         source=source,

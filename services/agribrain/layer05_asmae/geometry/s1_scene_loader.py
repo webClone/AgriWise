@@ -133,10 +133,10 @@ def _process_s1_package(
     has_valid_transform = _is_valid_transform(raw_transform)
 
     qa_metrics = candidate.qa_metrics or {}
-    data_status = qa_metrics.get("data_status", "observed")
-    usable = qa_metrics.get("usable", True)
-    quality_class = qa_metrics.get("quality_class", "good")
-    valid_fraction = qa_metrics.get("valid_fraction", 1.0)
+    data_status = qa_metrics.get("data_status")
+    usable = qa_metrics.get("usable")
+    quality_class = qa_metrics.get("quality_class") or "unknown"
+    valid_fraction = qa_metrics.get("valid_fraction")
     orbit_direction = qa_metrics.get("orbit_direction")
 
     scalar_obs = candidate.scalar_observations or {}
@@ -377,14 +377,27 @@ def _process_s1_package(
         runtime.production_usable = False
         runtime.real_provider_product = False
         runtime.diagnostic_only = True
+    effective_valid_fraction = valid_fraction
+    if effective_valid_fraction is None and "VV" in loaded_bands:
+        vv_arr = np.asarray(loaded_bands["VV"], dtype=float)
+        if vv_arr.size > 0:
+            effective_valid_fraction = float(np.mean(np.isfinite(vv_arr)))
     units_contract_valid = all(
         value is not None
         for name, value in (("VV", vv_is_db), ("VH", vh_is_db))
         if name in loaded_bands
     )
-    if loaded_bands and not units_contract_valid:
+    if (
+        (loaded_bands and not units_contract_valid)
+        or (usable is False)
+        or (effective_valid_fraction is None)
+        or (effective_valid_fraction <= 0.0)
+        or (usable is None and "VV" not in loaded_bands)
+    ):
         runtime.production_usable = False
+        runtime.real_provider_product = False
         runtime.diagnostic_only = True
+        runtime.authority = "diagnostic"
     elif runtime.production_usable and runtime.source_reality in ("real_raster", "real_provider_raster", "provider_observation"):
         runtime.authority = "real"
     runtime.sar_units = {
@@ -396,9 +409,9 @@ def _process_s1_package(
 
     # Quality
     quality = SceneQualityResult(scene_id=scene_id, sensor="S1")
-    quality.clear_pixel_fraction = 1.0  # SAR is cloud-independent
+    quality.clear_pixel_fraction = 1.0 if effective_valid_fraction is not None else 0.0
     quality.valid_polygon_coverage = compute_polygon_coverage(
-        valid_fraction, usable,
+        effective_valid_fraction, usable,
     )
     quality.radiometric_quality = compute_radiometric_quality(
         data_status, quality_class,

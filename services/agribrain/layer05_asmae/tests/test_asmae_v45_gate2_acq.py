@@ -3394,3 +3394,220 @@ def test_v45_edge4_normalize_resolution_m_non_finite_raises_content_integrity_er
             bands=["B04", "B08"],
         )
 
+
+def test_v45_ir01_lease_renewal_heartbeat_and_no_pre_cas_projection_on_stale_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """V45-IR-01: Sequential batch downloads renew leases pre-download and during long calls;
+    if lease is lost before mark_downloaded CAS, zero plot_projections are created (only harmless orphan blob)."""
+    obs_store = ContentAddressedObservationStore(
+        tmp_path / "obs_ir01",
+        max_storage_bytes=50_000_000,
+        min_free_disk_gb=0.0,
+    )
+    queue = PersistentAcquisitionQueue(tmp_path / "queue_ir01.sqlite3")
+    scene_store = _DummySceneStore(tmp_path / "scenes_ir01")
+
+    pid = "S2A_MSIL2A_20250615T103021_N0509_R108_T31SDA"
+    acq_iso = "2025-06-15T10:30:21Z"
+    fresh_ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    manifest_path = tmp_path / "ir01_manifest.json"
+    save_catalogue_manifest(
+        manifest_path,
+        _build_scoped_frozen_manifest(
+            plot_id="afroun_ir01",
+            tenant_id="t1",
+            farm_id="f1",
+            geometry_hash="gh_ir01",
+            polygon_geojson=_old_polygon(),
+            verified_covered_windows=[{"start_date": "2025-06-01", "end_date": "2025-06-30"}],
+            discovered_at=fresh_ts,
+            items=[
+                {
+                    "scene_id": pid,
+                    "provider_product_id": pid,
+                    "sensor": "sentinel2",
+                    "acquisition_datetime": acq_iso,
+                    "cloud_cover": 8.0,
+                    "collection": "sentinel-2-l2a",
+                }
+            ],
+            start_date="2025-06-01",
+            end_date="2025-06-30",
+        ),
+    )
+
+    tar_bytes = _build_mock_cdse_tar_bytes(sensor="S2", provider_product_id=pid)
+
+    def _mock_post(url: str, *, json: Dict[str, Any], headers: Dict[str, Any], timeout: float):
+        time.sleep(0.08)
+        return _MockHTTPResponse(200, tar_bytes)
+
+    downloader = CDSEProcessBandDownloader(
+        obs_store,
+        token_fn=lambda: "tok-ir01",
+        http_post_fn=_mock_post,
+    )
+
+    renew_calls: List[str] = []
+    orig_renew = queue.renew_job_lease
+
+    def _tracked_renew(job_id: str, owner_token: str, fencing_generation: int, lease_ttl_seconds: float = 300.0):
+        renew_calls.append(str(job_id))
+        return orig_renew(job_id, owner_token, fencing_generation, lease_ttl_seconds=lease_ttl_seconds)
+
+    monkeypatch.setattr(queue, "renew_job_lease", _tracked_renew)
+
+    adapter1 = SatelliteCatalogueAcquisitionAdapter(
+        catalogue_client=CopernicusCDSECatalogueClient(
+            http_post_fn=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("manifest used"))
+        ),
+        default_polygon_geojson=_old_polygon(),
+        query_external_catalog=True,
+        download_fn=downloader.download_item,
+        default_refresh_weather=False,
+        manifest_path=manifest_path,
+        acquisition_queue=queue,
+        observation_store=obs_store,
+        tenant_id="t1",
+        farm_id="f1",
+        max_downloads_per_cycle=1,
+    )
+    res_ok = adapter1.reconcile_and_discover(
+        plot_id="afroun_ir01",
+        polygon_geojson=_old_polygon(),
+        scene_store=scene_store,
+        worldline_events=[],
+        geometry_hash="gh_ir01",
+        tenant_id="t1",
+        farm_id="f1",
+        start_date="2025-06-01",
+        end_date="2025-06-30",
+        query_external_catalog=True,
+    )
+    assert len(renew_calls) >= 1
+    assert res_ok["downloaded_scene_ids"] == [pid]
+    with obs_store._connect() as conn:
+        proj_ok = conn.execute(
+            "SELECT * FROM plot_projections WHERE plot_id = ?;",
+            ("afroun_ir01",),
+        ).fetchall()
+    assert len(proj_ok) == 1
+
+    # 2. Stale-worker lease loss mid-download: download runs slow while competing worker bumps generation
+    pid2 = "S2A_MSIL2A_20250620T103021_N0509_R108_T31SDA"
+    tar_bytes2 = _build_mock_cdse_tar_bytes(sensor="S2", provider_product_id=pid2)
+    manifest_path2 = tmp_path / "ir01_manifest2.json"
+    save_catalogue_manifest(
+        manifest_path2,
+        _build_scoped_frozen_manifest(
+            plot_id="afroun_ir01_stale",
+            tenant_id="t1",
+            farm_id="f1",
+            geometry_hash="gh_ir01_stale",
+            polygon_geojson=_old_polygon(),
+            verified_covered_windows=[{"start_date": "2025-06-01", "end_date": "2025-06-30"}],
+            discovered_at=fresh_ts,
+            items=[
+                {
+                    "scene_id": pid2,
+                    "provider_product_id": pid2,
+                    "sensor": "sentinel2",
+                    "acquisition_datetime": "2025-06-20T10:30:21Z",
+                    "cloud_cover": 5.0,
+                    "collection": "sentinel-2-l2a",
+                }
+            ],
+            start_date="2025-06-01",
+            end_date="2025-06-30",
+        ),
+    )
+
+    def _slow_post_stolen(url: str, *, json: Dict[str, Any], headers: Dict[str, Any], timeout: float):
+        with sqlite3.connect(str(queue.db_path)) as conn:
+            conn.execute(
+                "UPDATE acquisition_jobs SET owner_token = 'thief_worker', fencing_generation = fencing_generation + 5 WHERE provider_product_id = ?;",
+                (pid2,),
+            )
+            conn.commit()
+        return _MockHTTPResponse(200, tar_bytes2)
+
+    downloader2 = CDSEProcessBandDownloader(
+        obs_store,
+        token_fn=lambda: "tok-ir01",
+        http_post_fn=_slow_post_stolen,
+    )
+    adapter2 = SatelliteCatalogueAcquisitionAdapter(
+        catalogue_client=CopernicusCDSECatalogueClient(
+            http_post_fn=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("manifest used"))
+        ),
+        default_polygon_geojson=_old_polygon(),
+        query_external_catalog=True,
+        download_fn=downloader2.download_item,
+        default_refresh_weather=False,
+        manifest_path=manifest_path2,
+        acquisition_queue=queue,
+        observation_store=obs_store,
+        tenant_id="t1",
+        farm_id="f1",
+        max_downloads_per_cycle=1,
+    )
+    with pytest.raises(LeaseLostError):
+        adapter2.reconcile_and_discover(
+            plot_id="afroun_ir01_stale",
+            polygon_geojson=_old_polygon(),
+            scene_store=_DummySceneStore(tmp_path / "scenes_ir01_stale"),
+            worldline_events=[],
+            geometry_hash="gh_ir01_stale",
+            tenant_id="t1",
+            farm_id="f1",
+            start_date="2025-06-01",
+            end_date="2025-06-30",
+            query_external_catalog=True,
+        )
+    # Zero unauthorized plot projections created for stale worker!
+    with obs_store._connect() as conn:
+        proj_stale = conn.execute(
+            "SELECT * FROM plot_projections WHERE plot_id = ?;",
+            ("afroun_ir01_stale",),
+        ).fetchall()
+    assert proj_stale == []
+
+
+def test_v45d_catalogue_cloud_prioritization_vs_parcel_qa(tmp_path: Path):
+    """Default max_s2_cloud_cover=95.0 distinguishes tile cloud from parcel QA and prioritizes clearer scenes."""
+    queue = PersistentAcquisitionQueue(tmp_path / "cloud_prio.sqlite3")
+    manifest = {
+        "manifest_sha256": "cp01",
+        "items": [
+            {
+                "scene_id": "S2_CLOUDY_60",
+                "provider_product_id": "S2_CLOUDY_60.SAFE",
+                "sensor": "sentinel2",
+                "acquisition_datetime": "2025-05-01T10:30:00Z",
+                "cloud_cover": 60.0,
+            },
+            {
+                "scene_id": "S2_CLEAR_5",
+                "provider_product_id": "S2_CLEAR_5.SAFE",
+                "sensor": "sentinel2",
+                "acquisition_datetime": "2025-05-01T10:30:00Z",
+                "cloud_cover": 5.0,
+            },
+            {
+                "scene_id": "S2_OVERCAST_98",
+                "provider_product_id": "S2_OVERCAST_98.SAFE",
+                "sensor": "sentinel2",
+                "acquisition_datetime": "2025-05-06T10:30:00Z",
+                "cloud_cover": 98.0,
+            },
+        ],
+    }
+    res = queue.enqueue_from_manifest("afroun", "gh_afroun", manifest)
+    assert res["enqueued_count"] == 2
+    assert res["rejected_quality_count"] == 1
+
+    claimed = queue.claim_next_batch("afroun", limit=2)
+    assert [c["scene_id"] for c in claimed] == ["S2_CLEAR_5", "S2_CLOUDY_60"]
+
+

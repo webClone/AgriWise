@@ -3665,7 +3665,7 @@
       "contradictions": [],
       "dependencies": [],
       "baseline_disposition": "CONFIRMED",
-      "v45_resolution_note": "Remediated across V4.5 Gates 1-3 & V45-R (TASK185-GEO-03); verified by Gate 1/2/3 verifiers and awaiting final Q4 run."
+      "v45_resolution_note": "Reopened in V4.5 acceptance delta (Item C) and remediated fail-closed across geometry/layer0_package_adapter.py (no fabricated 1.0/good/True defaults; emits None/unknown/qa_missing), geometry/scene_quality.py (compute_clear_pixel_fraction, compute_polygon_coverage, compute_radiometric_quality return 0.0 on unknown QA), geometry/s2_scene_loader.py, and geometry/s1_scene_loader.py (demote missing-QA non-raster-proof scenes to diagnostic_only=True, production_usable=False); verified by targeted surgical regression suite (152 passed, 0 failed)."
     },
     {
       "id": "TASK185-GEO-04",
@@ -3883,6 +3883,28 @@
       "lines": "1285-1291",
       "summary": "put_product honors caller-supplied provider content_sha256 (CDSEProcessBandDownloader precedence) alongside per-band checksums.",
       "v45_resolution_note": "Intentional compatibility with CDSEProcessBandDownloader; per-band SHA-256 verified via checksums.json.",
+      "confidence": "HIGH"
+    },
+    {
+      "id": "V45-IR-01",
+      "severity": "HIGH",
+      "disposition": "REMEDIATED_AND_VERIFIED",
+      "scientific_impact": "Stale acquisition worker could materialize plot_projections before mark_downloaded CAS or lose lease during multi-item/slow CDSE downloads.",
+      "file": "services/agribrain/layer05_asmae/history/archive_completeness.py",
+      "lines": "3892-4030",
+      "summary": "reconcile_and_discover claimed batches without per-item lease renewal or background heartbeat during blocking downloads, and CDSEProcessBandDownloader called materialize_for_plot before mark_downloaded CAS.",
+      "v45_resolution_note": "Added defer_materialization=True + materialize_downloaded_item + set_materialized_dir (preserving STATUS_DOWNLOADED) in acquisition_queue.py, plus pre-download renew_job_lease, background renewal heartbeat thread, lease_lost_evt pre-CAS abort, and post-CAS materialization in archive_completeness.py; verified by 152/152 targeted suite and live CDSE Afroun batch (4 lease renewals).",
+      "confidence": "HIGH"
+    },
+    {
+      "id": "V45-ACQ-CLOUD-01",
+      "severity": "MEDIUM",
+      "disposition": "REMEDIATED_AND_VERIFIED",
+      "scientific_impact": "Default 35% catalogue-wide tile cloud cover rejected historical Sentinel-2 scenes that could contain clear plot pixels over the parcel footprint.",
+      "file": "services/agribrain/layer05_asmae/history/acquisition_queue.py",
+      "lines": "486, 570-571, 599-607",
+      "summary": "PersistentAcquisitionQueue.enqueue_from_manifest defaulted max_s2_cloud_cover to 35.0 at catalogue admission rather than separating tile cloud prioritization from parcel-level SCL/DATAMASK QA.",
+      "v45_resolution_note": "Updated default max_s2_cloud_cover to 95.0 (preserving explicit caller limits) and increased priority cloud_penalty to -0.5 * cloud_cover so clearer catalogue scenes download first within bounded budgets while parcel-level QA remains enforced post-download; verified by 152/152 targeted suite.",
       "confidence": "HIGH"
     }
   ],

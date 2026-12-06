@@ -103,10 +103,12 @@ def compute_clear_pixel_fraction(
 ) -> float:
     """Compute clear pixel fraction from cloud cover and valid fraction.
 
-    Uses the minimum of (1 - cloud_cover) and valid_fraction.
+    Fail closed when either cloud_cover or valid_fraction is unknown (returns 0.0).
     """
-    cc = 0.0 if cloud_cover is None else float(cloud_cover)
-    vf = 1.0 if valid_fraction is None else float(valid_fraction)
+    if cloud_cover is None or valid_fraction is None:
+        return 0.0
+    cc = float(cloud_cover)
+    vf = float(valid_fraction)
 
     # Normalize cloud_cover: if > 1, assume it's a percentage
     if cc > 1.0:
@@ -121,10 +123,10 @@ def compute_polygon_coverage(
     valid_fraction: Optional[float],
     usable: Optional[bool],
 ) -> float:
-    """Estimate how much of the polygon is covered by valid observations."""
-    if usable is False:
+    """Estimate how much of the polygon is covered by valid observations (0.0 if unknown)."""
+    if usable is False or valid_fraction is None:
         return 0.0
-    vf = 0.5 if valid_fraction is None else float(valid_fraction)
+    vf = float(valid_fraction)
     return max(0.0, min(1.0, vf))
 
 
@@ -134,7 +136,7 @@ def compute_radiometric_quality(
 ) -> float:
     """Score radiometric quality from data status and quality class.
 
-    'observed' > 'estimated' > 'interpolated' > 'gap_filled'
+    'observed' > 'estimated' > 'interpolated' > 'gap_filled'; unknown defaults to 0.0.
     """
     status_scores = {
         "observed": 1.0,
@@ -153,8 +155,8 @@ def compute_radiometric_quality(
         "bad": 0.1,
     }
 
-    s = status_scores.get(str(data_status).lower(), 0.5)
-    q = quality_scores.get(str(quality_class).lower(), 0.7)
+    s = status_scores.get(str(data_status).lower(), 0.0) if data_status is not None else 0.0
+    q = quality_scores.get(str(quality_class).lower(), 0.0) if quality_class is not None else 0.0
     return round((s + q) / 2.0, 4)
 
 

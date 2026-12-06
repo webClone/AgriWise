@@ -2944,6 +2944,7 @@ def _invoke_download_fn(
     geometry_hash: str = "",
     tenant_id: str = "",
     farm_id: str = "",
+    defer_materialization: bool = False,
 ) -> Any:
     sig = inspect.signature(fn)
     params = sig.parameters
@@ -2959,6 +2960,8 @@ def _invoke_download_fn(
         kwargs["tenant_id"] = tenant_id
     if has_varkw or "farm_id" in params:
         kwargs["farm_id"] = farm_id
+    if defer_materialization and (has_varkw or "defer_materialization" in params):
+        kwargs["defer_materialization"] = True
     return fn(item, target_root, **kwargs)
 
 
@@ -3890,6 +3893,7 @@ class SatelliteCatalogueAcquisitionAdapter:
                         consecutive_prospective_only_cycles=self._consecutive_prospective_only_cycles,
                     )
                 worker_owner_token = f"reconcile_{os.getpid()}_{uuid.uuid4().hex}"
+                eff_lease_ttl = 300.0
                 claimed_jobs = (
                     eff_queue.claim_next_batch(
                         plot_id,
@@ -3898,6 +3902,7 @@ class SatelliteCatalogueAcquisitionAdapter:
                         tenant_id=eff_tenant_id or None,
                         farm_id=eff_farm_id or None,
                         owner_token=worker_owner_token,
+                        lease_ttl_seconds=eff_lease_ttl,
                     )
                     if target_root is not None and eff_max_downloads > 0
                     else []
@@ -3909,23 +3914,78 @@ class SatelliteCatalogueAcquisitionAdapter:
                         if pid_key:
                             catalog_items_by_pid[pid_key] = cat_it
 
+                can_renew_lease = callable(getattr(eff_queue, "renew_job_lease", None))
+                dl_owner_obj = getattr(eff_download_fn, "__self__", eff_download_fn)
+                materialize_fn = getattr(dl_owner_obj, "materialize_downloaded_item", None)
+                supports_deferred_mat = callable(materialize_fn)
+                lease_heartbeat_seconds = max(0.05, min(30.0, float(eff_lease_ttl) / 3.0))
+
                 for job in claimed_jobs:
                     sid = str(job.get("scene_id") or job.get("provider_product_id") or "")
                     pid = str(job.get("provider_product_id") or sid)
                     job_owner_token = job.get("owner_token") or worker_owner_token
                     job_fencing_generation = job.get("fencing_generation")
                     dl_item = {**catalog_items_by_pid.get(pid, {}), **job}
+                    stop_heartbeat = threading.Event()
+                    lease_lost_evt = threading.Event()
+                    heartbeat_err: List[BaseException] = []
+                    heartbeat_thread: Optional[threading.Thread] = None
                     try:
-                        dl_out = _invoke_download_fn(
-                            eff_download_fn,
-                            dl_item,
-                            target_root,
-                            polygon_geojson=polygon_geojson,
-                            plot_id=plot_id,
-                            geometry_hash=eff_geometry_hash,
-                            tenant_id=eff_tenant_id,
-                            farm_id=eff_farm_id,
-                        )
+                        # Renew lease BEFORE starting each download (critical for multi-item batches)
+                        if can_renew_lease and job_owner_token and job_fencing_generation is not None:
+                            eff_queue.renew_job_lease(
+                                str(job["job_id"]),
+                                owner_token=str(job_owner_token),
+                                fencing_generation=int(job_fencing_generation),
+                                lease_ttl_seconds=eff_lease_ttl,
+                            )
+
+                            def _renew_loop() -> None:
+                                while not stop_heartbeat.wait(lease_heartbeat_seconds):
+                                    try:
+                                        eff_queue.renew_job_lease(
+                                            str(job["job_id"]),
+                                            owner_token=str(job_owner_token),
+                                            fencing_generation=int(job_fencing_generation),
+                                            lease_ttl_seconds=eff_lease_ttl,
+                                        )
+                                    except BaseException as hb_exc:
+                                        heartbeat_err.append(hb_exc)
+                                        lease_lost_evt.set()
+                                        return
+
+                            heartbeat_thread = threading.Thread(
+                                target=_renew_loop,
+                                name=f"acq-lease-hb-{str(job['job_id'])[:8]}",
+                                daemon=True,
+                            )
+                            heartbeat_thread.start()
+
+                        try:
+                            dl_out = _invoke_download_fn(
+                                eff_download_fn,
+                                dl_item,
+                                target_root,
+                                polygon_geojson=polygon_geojson,
+                                plot_id=plot_id,
+                                geometry_hash=eff_geometry_hash,
+                                tenant_id=eff_tenant_id,
+                                farm_id=eff_farm_id,
+                                defer_materialization=supports_deferred_mat,
+                            )
+                        finally:
+                            stop_heartbeat.set()
+                            if heartbeat_thread is not None:
+                                heartbeat_thread.join(timeout=5.0)
+
+                        if lease_lost_evt.is_set():
+                            # Abort before CAS & before plot projection; any put_product blob is harmless orphan content.
+                            if heartbeat_err and type(heartbeat_err[0]).__name__ == "LeaseLostError":
+                                raise heartbeat_err[0]
+                            raise RuntimeError(
+                                f"LeaseLostError: lease_lost_during_download:job_id={job['job_id']}"
+                            )
+
                         if dl_out is not None and dl_out is not False:
                             is_dl_mapping = isinstance(dl_out, Mapping)
                             dl_ts = _opt_utc_iso(
@@ -3952,6 +4012,19 @@ class SatelliteCatalogueAcquisitionAdapter:
                                 owner_token=job_owner_token,
                                 fencing_generation=job_fencing_generation,
                             )
+                            if (
+                                supports_deferred_mat
+                                and is_dl_mapping
+                                and isinstance(dl_out.get("materialization_args"), Mapping)
+                            ):
+                                post_cas_mat = materialize_fn(dl_out, target_root)
+                                if callable(getattr(eff_queue, "set_materialized_dir", None)):
+                                    eff_queue.set_materialized_dir(
+                                        str(job["job_id"]),
+                                        str(post_cas_mat),
+                                        owner_token=job_owner_token,
+                                        fencing_generation=job_fencing_generation,
+                                    )
                             downloaded_scene_ids.append(sid)
                             for k_dl in (_canonical_scene_key(sid), _canonical_scene_key(pid)):
                                 if k_dl:

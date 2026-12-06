@@ -815,3 +815,49 @@ def test_v45q_deterministic_hashing_and_serialization_reject_nan_inf_and_preserv
     out_inf_diag = ASMAEOutput(diagnostics={"retro_score": float("inf")})
     with pytest.raises(ValueError):
         out_inf_diag.content_hash()
+
+
+def test_v45c_missing_qa_does_not_receive_favorable_defaults_or_production_usability():
+    """TASK185-GEO-03 reopened: missing QA must not yield 1.0/0.5/good/True or production_usable=True."""
+    from services.agribrain.layer05_asmae.geometry.layer0_package_adapter import (
+        adapt_layer0_package_to_scene_candidate,
+    )
+    from services.agribrain.layer05_asmae.geometry.s2_scene_loader import (
+        _process_s2_package,
+    )
+    from services.agribrain.layer05_asmae.geometry.scene_quality import (
+        compute_clear_pixel_fraction,
+        compute_polygon_coverage,
+        compute_radiometric_quality,
+    )
+
+    assert compute_clear_pixel_fraction(None, None) == 0.0
+    assert compute_clear_pixel_fraction(10.0, None) == 0.0
+    assert compute_clear_pixel_fraction(None, 0.9) == 0.0
+    assert compute_polygon_coverage(None, None) == 0.0
+    assert compute_radiometric_quality(None, "unknown") == 0.0
+
+    raw_pkg = {
+        "scene_id": "S2_MISSING_QA_01",
+        "source": "sentinel2",
+        "reality": "real_raster",
+        "acquisition_datetime": "2026-05-01T10:30:00Z",
+        "product_binding": "exact_catalog_item",
+        "provider_product_id": "S2A_MISSING_QA_01",
+        "production_usable": True,
+        "diagnostic_only": False,
+        "packets": [{"ndvi_mean": 0.45}],
+    }
+    cand = adapt_layer0_package_to_scene_candidate(raw_pkg, "sentinel2")
+    assert cand.qa_metrics["valid_fraction"] is None
+    assert cand.qa_metrics["usable"] is None
+    assert cand.qa_metrics["quality_class"] == "unknown"
+    assert cand.qa_metrics["qa_missing"] is True
+
+    loaded = _process_s2_package(cand, [])
+    assert loaded is not None
+    rt = loaded["runtime"]
+    assert rt.production_usable is False
+    assert rt.diagnostic_only is True
+    assert rt.authority == "diagnostic"
+

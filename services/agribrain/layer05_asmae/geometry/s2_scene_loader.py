@@ -212,10 +212,10 @@ def _process_s2_package(
 
     qa_metrics = candidate.qa_metrics or {}
     cloud_cover = qa_metrics.get("cloud_cover")
-    data_status = qa_metrics.get("data_status", "observed")
-    usable = qa_metrics.get("usable", True)
-    quality_class = qa_metrics.get("quality_class", "good")
-    valid_fraction = qa_metrics.get("valid_fraction", 1.0)
+    data_status = qa_metrics.get("data_status")
+    usable = qa_metrics.get("usable")
+    quality_class = qa_metrics.get("quality_class") or "unknown"
+    valid_fraction = qa_metrics.get("valid_fraction")
     
     scalar_obs = candidate.scalar_observations or {}
     ndvi_mean = scalar_obs.get("ndvi_mean")
@@ -564,9 +564,9 @@ def _process_s2_package(
             cloud_cover=cloud_cover,
             scl_grid=scl_grid,
             reference_band=ref_band_grid,
-            usable=bool(usable),
+            usable=(usable is not False),
         )
-        if usable:
+        if usable is not False:
             if scl_int is not None:
                 mask_set.shadow_mask = (scl_int != SCL_CLOUD_SHADOW).tolist()
             if "DATAMASK" in loaded_masks:
@@ -592,9 +592,11 @@ def _process_s2_package(
         if mask_set.polygon_mask is not None:
             masks["polygon_mask"] = np.asarray(mask_set.polygon_mask, dtype=bool)
 
-        if mask_set.total_pixel_count > 0 and (
-            scl_grid is not None or "DATAMASK" in loaded_masks or ref_band_grid is not None
-        ):
+        has_raster_mask_proof = (
+            mask_set.total_pixel_count > 0
+            and (scl_grid is not None or "DATAMASK" in loaded_masks or ref_band_grid is not None)
+        )
+        if has_raster_mask_proof:
             if effective_valid_fraction is None:
                 effective_valid_fraction = float(mask_set.valid_fraction)
             else:
@@ -602,8 +604,12 @@ def _process_s2_package(
                     float(effective_valid_fraction),
                     float(mask_set.valid_fraction),
                 )
+        else:
+            has_raster_mask_proof = False
         if clear_fraction is None and mask_set.total_pixel_count > 0:
             clear_fraction = float(mask_set.valid_fraction)
+    else:
+        has_raster_mask_proof = False
 
     # Never invent a grid for a mean-only or incomplete package.
     transform = list(raw_transform) if has_valid_transform else []
@@ -643,12 +649,16 @@ def _process_s2_package(
     runtime.field_approval = getattr(candidate, "field_approval", None) or runtime.binding_proof.get("field_approval")
     if (
         (runtime.production_usable and runtime.product_binding != "exact_catalog_item")
-        or (effective_valid_fraction is not None and effective_valid_fraction <= 0.0)
+        or (usable is False)
+        or (effective_valid_fraction is None)
+        or (effective_valid_fraction <= 0.0)
         or (effective_cloud_cover is not None and effective_cloud_cover >= 1.0)
+        or (usable is None and not has_raster_mask_proof)
     ):
         runtime.production_usable = False
         runtime.real_provider_product = False
         runtime.diagnostic_only = True
+        runtime.authority = "diagnostic"
     elif runtime.production_usable and runtime.source_reality in ("real_raster", "real_provider_raster", "provider_observation"):
         runtime.authority = "real"
 

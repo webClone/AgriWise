@@ -483,7 +483,7 @@ class PersistentAcquisitionQueue:
         *,
         local_scene_ids: Iterable[str] = (),
         observation_store: Optional[ContentAddressedObservationStore] = None,
-        max_s2_cloud_cover: float = 35.0,
+        max_s2_cloud_cover: float = 95.0,
         max_attempts: int = 4,
         tenant_id: Optional[str] = None,
         farm_id: Optional[str] = None,
@@ -567,7 +567,7 @@ class PersistentAcquisitionQueue:
             else:
                 year_score = max(0.0, 500.0 - float(yr - 2020) * 10.0)
             gap_bonus = min(500.0, gap_days * 2.0)
-            cloud_penalty = -0.01 * float(rec["cloud_cover"]) if (rec["sensor"] == "sentinel2" and rec["cloud_cover"] is not None) else 0.0
+            cloud_penalty = -0.5 * float(rec["cloud_cover"]) if (rec["sensor"] == "sentinel2" and rec["cloud_cover"] is not None) else 0.0
             rec["priority_score"] = round(year_score + gap_bonus + cloud_penalty, 6)
 
         now_iso = _utc_now_iso()
@@ -1232,6 +1232,25 @@ class PersistentAcquisitionQueue:
             ),
         )
 
+    def set_materialized_dir(
+        self,
+        job_id: str,
+        materialized_dir: str,
+        *,
+        owner_token: Optional[str] = None,
+        fencing_generation: Optional[int] = None,
+    ) -> None:
+        """Record materialized_dir on an already-CAS-downloaded job without altering DOWNLOADED status."""
+        self._transition_job_cas(
+            job_id,
+            new_status=None,
+            dynamic_status_fn=lambda r: str(r["status"]),
+            allowed_from_statuses=(STATUS_DOWNLOADED, STATUS_VERIFIED, STATUS_MATERIALIZED),
+            owner_token=owner_token,
+            fencing_generation=fencing_generation,
+            set_clauses=(("materialized_dir = ?", str(materialized_dir)),),
+        )
+
     def mark_verified(
         self,
         job_id: str,
@@ -1752,6 +1771,37 @@ class CDSEProcessBandDownloader:
                 units[bu] = "linear_power"
         return units
 
+    def materialize_downloaded_item(
+        self,
+        dl_out: Mapping[str, Any],
+        target_root: Path,
+    ) -> Path:
+        """Materialize a previously put_product()-persisted item ONLY after CAS admission succeeds."""
+        mat_args = dl_out.get("materialization_args")
+        if not isinstance(mat_args, Mapping):
+            raise ValueError("missing_materialization_args")
+        return self.observation_store.materialize_for_plot(
+            plot_id=str(mat_args["plot_id"]),
+            geometry_hash=str(mat_args["geometry_hash"]),
+            sensor=str(mat_args["sensor"]),
+            provider_product_id=str(mat_args["provider_product_id"]),
+            target_scene_store_dir=Path(target_root),
+            tenant_id=str(mat_args.get("tenant_id") or ""),
+            farm_id=str(mat_args.get("farm_id") or ""),
+            extraction_id=str(mat_args["extraction_id"]),
+            extraction_request_hash=str(mat_args["extraction_request_hash"]),
+            acquisition_datetime=str(mat_args["acquisition_datetime"]),
+            crs=str(mat_args["crs"]),
+            affine_transform=list(mat_args["affine_transform"]),
+            width=int(mat_args["width"]),
+            height=int(mat_args["height"]),
+            bbox=list(mat_args["bbox"]),
+            pixel_resolution_m=float(mat_args["pixel_resolution_m"]),
+            resampling_method=str(mat_args["resampling_method"]),
+            operator_version=str(mat_args["operator_version"]),
+            qa_policy=mat_args.get("qa_policy"),
+        )
+
     def download_item(
         self,
         item: Mapping[str, Any],
@@ -1767,6 +1817,7 @@ class CDSEProcessBandDownloader:
         resampling_method: Optional[str] = None,
         operator_version: Optional[str] = None,
         qa_policy: Optional[Any] = None,
+        defer_materialization: bool = False,
     ) -> Dict[str, Any]:
         """Download or extraction-qualified deduplicate-materialize one S1/S2 scene into ``target_root``."""
         raw_sensor = item.get("sensor") or item.get("source") or item.get("collection") or item.get("scene_id")
@@ -1893,27 +1944,30 @@ class CDSEProcessBandDownloader:
             qa_policy=eff_qa_policy,
             require_exact_extraction=True,
         )
+        mat_args = {
+            "plot_id": eff_plot_id,
+            "geometry_hash": eff_gh,
+            "sensor": sensor,
+            "provider_product_id": provider_product_id,
+            "tenant_id": eff_tenant,
+            "farm_id": eff_farm,
+            "extraction_id": extraction_id,
+            "extraction_request_hash": extraction_request_hash,
+            "acquisition_datetime": acq_iso,
+            "crs": eff_crs,
+            "affine_transform": transform,
+            "width": W,
+            "height": H,
+            "bbox": bbox,
+            "pixel_resolution_m": eff_pixel_res_m,
+            "resampling_method": eff_resampling,
+            "operator_version": eff_op_version,
+            "qa_policy": eff_qa_policy,
+        }
         if existing is not None:
-            mat_dir = self.observation_store.materialize_for_plot(
-                plot_id=eff_plot_id,
-                geometry_hash=eff_gh,
-                sensor=sensor,
-                provider_product_id=provider_product_id,
+            mat_dir = None if defer_materialization else self.observation_store.materialize_for_plot(
                 target_scene_store_dir=Path(target_root),
-                tenant_id=eff_tenant,
-                farm_id=eff_farm,
-                extraction_id=extraction_id,
-                extraction_request_hash=extraction_request_hash,
-                acquisition_datetime=acq_iso,
-                crs=eff_crs,
-                affine_transform=transform,
-                width=W,
-                height=H,
-                bbox=bbox,
-                pixel_resolution_m=eff_pixel_res_m,
-                resampling_method=eff_resampling,
-                operator_version=eff_op_version,
-                qa_policy=eff_qa_policy,
+                **mat_args,
             )
             parcel_obs_id = compute_parcel_observation_id(
                 tenant_id=eff_tenant,
@@ -1933,7 +1987,8 @@ class CDSEProcessBandDownloader:
                 "parcel_observation_id": parcel_obs_id,
                 "deduplicated_hit": True,
                 "http_request_performed": False,
-                "materialized_dir": str(mat_dir),
+                "materialized_dir": str(mat_dir) if mat_dir is not None else None,
+                "materialization_args": mat_args if defer_materialization else None,
                 "byte_size": int(existing["byte_size"]),
                 "content_sha256": existing["content_sha256"],
             }
@@ -2126,7 +2181,7 @@ class CDSEProcessBandDownloader:
             "band_units": band_units,
         }
 
-        # 8. Persist into extraction-keyed ContentAddressedObservationStore & materialize for plot
+        # 8. Persist into extraction-keyed ContentAddressedObservationStore (and defer plot projection if requested)
         put_res = self.observation_store.put_product(
             sensor=sensor,
             provider_product_id=provider_product_id,
@@ -2151,26 +2206,9 @@ class CDSEProcessBandDownloader:
             extraction_request_hash=extraction_request_hash,
             requested_bands=requested_bands,
         )
-        mat_dir = self.observation_store.materialize_for_plot(
-            plot_id=eff_plot_id,
-            geometry_hash=eff_gh,
-            sensor=sensor,
-            provider_product_id=provider_product_id,
+        mat_dir = None if defer_materialization else self.observation_store.materialize_for_plot(
             target_scene_store_dir=Path(target_root),
-            tenant_id=eff_tenant,
-            farm_id=eff_farm,
-            extraction_id=extraction_id,
-            extraction_request_hash=extraction_request_hash,
-            acquisition_datetime=acq_iso,
-            crs=eff_crs,
-            affine_transform=transform,
-            width=W,
-            height=H,
-            bbox=bbox,
-            pixel_resolution_m=eff_pixel_res_m,
-            resampling_method=eff_resampling,
-            operator_version=eff_op_version,
-            qa_policy=eff_qa_policy,
+            **mat_args,
         )
         parcel_obs_id = compute_parcel_observation_id(
             tenant_id=eff_tenant,
@@ -2191,7 +2229,8 @@ class CDSEProcessBandDownloader:
             "parcel_observation_id": parcel_obs_id,
             "deduplicated_hit": bool(put_res["deduplicated_hit"]),
             "http_request_performed": True,
-            "materialized_dir": str(mat_dir),
+            "materialized_dir": str(mat_dir) if mat_dir is not None else None,
+            "materialization_args": mat_args if defer_materialization else None,
             "byte_size": int(put_res["byte_size"]),
             "content_sha256": put_res["content_sha256"],
             "exact_product_binding": exact_binding,
